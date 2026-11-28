@@ -4,8 +4,8 @@
  * Strict TypeScript: ZERO `any`.
  */
 
-export const DELIVERY_PARTNER_PHOTO_MAX_SIZE_BYTES = 10 * 1024 * 1024; // 10MB (matches project upload policy)
-export const DELIVERY_PARTNER_PHOTO_MAX_SIZE_LABEL = '10MB';
+export const DELIVERY_PARTNER_PHOTO_MAX_SIZE_BYTES = 4 * 1024 * 1024; // 4MB (safe under Vercel's 4.5MB serverless request body limit with multipart overhead)
+export const DELIVERY_PARTNER_PHOTO_MAX_SIZE_LABEL = '4MB';
 
 export const DELIVERY_PARTNER_PHOTO_ALLOWED_MIME_TYPES = [
   'image/jpeg',

@@ -76,6 +76,88 @@ import {
   Loader2,
 } from 'lucide-react';
 import { RiderPhotoUploadField } from '@/components/admin/delivery-partners/RiderPhotoUploadField';
+import { validateRiderPhotoFileMeta } from '@/lib/delivery-partner-photo-validation';
+
+interface ParsedDeliveryPartnerResponse {
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
+const UPLOAD_REJECTED_FALLBACK_MESSAGE =
+  'Image too large or upload rejected by server. Please use an image under 4 MB.';
+
+function sanitizeServerText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  // Never render raw HTML pages or stack traces in the UI
+  if (/<(?:!doctype|html|head|body|title|pre|script)\b/i.test(trimmed)) {
+    return undefined;
+  }
+  const firstLine = trimmed.split(/\r?\n/)[0]?.trim() || '';
+  if (!firstLine) return undefined;
+  return firstLine.length > 220 ? `${firstLine.slice(0, 217)}...` : firstLine;
+}
+
+async function parseDeliveryPartnerApiResponse(
+  response: Response,
+  options: { hadPhoto: boolean; fallbackError: string }
+): Promise<ParsedDeliveryPartnerResponse> {
+  let rawText = '';
+  try {
+    rawText = await response.text();
+  } catch {
+    rawText = '';
+  }
+
+  let parsed: { success?: unknown; message?: unknown; error?: unknown } | null = null;
+  if (rawText.trim().length > 0) {
+    try {
+      const candidate = JSON.parse(rawText) as unknown;
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate as { success?: unknown; message?: unknown; error?: unknown };
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (parsed) {
+    const isSuccess = response.ok && parsed.success === true;
+    const cleanMessage = sanitizeServerText(parsed.message);
+    const cleanError = sanitizeServerText(parsed.error);
+
+    if (isSuccess) {
+      return { ok: true, message: cleanMessage };
+    }
+
+    const resolvedError =
+      cleanError === 'photo_upload_unreadable'
+        ? cleanMessage || 'Photo file could not be read. Please re-upload the image.'
+        : cleanError ||
+          cleanMessage ||
+          (response.status === 413 ? UPLOAD_REJECTED_FALLBACK_MESSAGE : options.fallbackError);
+
+    return { ok: false, error: resolvedError };
+  }
+
+  if (response.status === 413 || (!response.ok && options.hadPhoto)) {
+    return { ok: false, error: UPLOAD_REJECTED_FALLBACK_MESSAGE };
+  }
+
+  if (!response.ok) {
+    if (response.status === 502) {
+      return { ok: false, error: 'Upload service temporarily unavailable. Please try again.' };
+    }
+    return { ok: false, error: options.fallbackError };
+  }
+
+  return {
+    ok: false,
+    error: 'Unexpected response from server. Please refresh and verify before trying again.',
+  };
+}
 
 export default function AdminDeliveryPartnersPage() {
   const [activeTab, setActiveTab] = useState<'partners' | 'map' | 'assignments' | 'cod'>('partners');
@@ -299,6 +381,23 @@ export default function AdminDeliveryPartnersPage() {
   };
 
   const handleSelectAddRiderPhoto = (file: File) => {
+    const validation = validateRiderPhotoFileMeta({
+      name: file.name,
+      type: file.type,
+      size: file.size,
+    });
+    if (!validation.valid) {
+      const errMsg = validation.error || 'Invalid image file.';
+      setSelectedRiderPhoto(null);
+      replaceAddPreviewUrl(null);
+      setUploadError(errMsg);
+      setAddModalError(errMsg);
+      if (riderPhotoInputRef.current) {
+        riderPhotoInputRef.current.value = '';
+      }
+      return;
+    }
+
     setSelectedRiderPhoto(file);
     setUploadError(null);
     setAddModalError(null);
@@ -340,6 +439,23 @@ export default function AdminDeliveryPartnersPage() {
   };
 
   const handleSelectEditRiderPhoto = (file: File) => {
+    const validation = validateRiderPhotoFileMeta({
+      name: file.name,
+      type: file.type,
+      size: file.size,
+    });
+    if (!validation.valid) {
+      const errMsg = validation.error || 'Invalid image file.';
+      setEditSelectedRiderPhoto(null);
+      replaceEditPreviewUrl(null);
+      setEditUploadError(errMsg);
+      setEditModalError(errMsg);
+      if (editRiderPhotoInputRef.current) {
+        editRiderPhotoInputRef.current.value = '';
+      }
+      return;
+    }
+
     setEditSelectedRiderPhoto(file);
     setEditPhotoRemoved(false);
     setEditUploadError(null);
@@ -384,6 +500,21 @@ export default function AdminDeliveryPartnersPage() {
       return;
     }
 
+    if (selectedRiderPhoto) {
+      const photoValidation = validateRiderPhotoFileMeta({
+        name: selectedRiderPhoto.name,
+        type: selectedRiderPhoto.type,
+        size: selectedRiderPhoto.size,
+      });
+      if (!photoValidation.valid) {
+        const errMsg = photoValidation.error || 'Invalid rider photo selected.';
+        setUploadError(errMsg);
+        setAddModalError(errMsg);
+        showFeedback('error', errMsg);
+        return;
+      }
+    }
+
     createSubmittingRef.current = true;
     setIsUploading(true);
     setAddModalError(null);
@@ -406,13 +537,12 @@ export default function AdminDeliveryPartnersPage() {
         body: formData,
       });
 
-      const result = (await response.json()) as {
-        success?: boolean;
-        message?: string;
-        error?: string;
-      };
+      const result = await parseDeliveryPartnerApiResponse(response, {
+        hadPhoto: Boolean(selectedRiderPhoto),
+        fallbackError: 'Failed to register delivery partner.',
+      });
 
-      if (!response.ok || !result.success) {
+      if (!result.ok) {
         const errMsg = result.error || 'Failed to register delivery partner.';
         setAddModalError(errMsg);
         showFeedback('error', errMsg);
@@ -457,6 +587,21 @@ export default function AdminDeliveryPartnersPage() {
       return;
     }
 
+    if (editSelectedRiderPhoto) {
+      const photoValidation = validateRiderPhotoFileMeta({
+        name: editSelectedRiderPhoto.name,
+        type: editSelectedRiderPhoto.type,
+        size: editSelectedRiderPhoto.size,
+      });
+      if (!photoValidation.valid) {
+        const errMsg = photoValidation.error || 'Invalid rider photo selected.';
+        setEditUploadError(errMsg);
+        setEditModalError(errMsg);
+        showFeedback('error', errMsg);
+        return;
+      }
+    }
+
     updateSubmittingRef.current = true;
     setIsUpdatingPartner(true);
     setEditModalError(null);
@@ -485,13 +630,12 @@ export default function AdminDeliveryPartnersPage() {
         body: formData,
       });
 
-      const result = (await response.json()) as {
-        success?: boolean;
-        message?: string;
-        error?: string;
-      };
+      const result = await parseDeliveryPartnerApiResponse(response, {
+        hadPhoto: Boolean(editSelectedRiderPhoto),
+        fallbackError: 'Failed to update partner.',
+      });
 
-      if (!response.ok || !result.success) {
+      if (!result.ok) {
         const errMsg = result.error || 'Failed to update partner.';
         setEditModalError(errMsg);
         showFeedback('error', errMsg);

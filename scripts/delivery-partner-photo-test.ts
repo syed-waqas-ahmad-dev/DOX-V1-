@@ -162,8 +162,8 @@ async function runTests() {
     size: DELIVERY_PARTNER_PHOTO_MAX_SIZE_BYTES + 1,
   });
   assert(
-    !oversizedResult.valid && (oversizedResult.error || '').includes('10MB'),
-    'Rejects oversized image file (> 10MB)'
+    !oversizedResult.valid && (oversizedResult.error || '').includes('4MB'),
+    'Rejects oversized image file (> 4MB)'
   );
 
   // Track mocked Cloudinary uploader invocations

@@ -14,6 +14,8 @@ import { DELIVERY_PARTNER_CLOUDINARY_FOLDER } from '@/lib/delivery-partner-photo
 export interface CloudinaryRiderPhotoResult {
   secureUrl: string;
   publicId: string;
+  bytes?: number;
+  format?: string;
 }
 
 /**
@@ -71,6 +73,8 @@ export async function uploadRiderPhotoBufferToCloudinary(
         resolve({
           secureUrl: result.secure_url,
           publicId: result.public_id,
+          bytes: typeof result.bytes === 'number' ? result.bytes : buffer.length,
+          format: typeof result.format === 'string' ? result.format : undefined,
         });
       }
     );

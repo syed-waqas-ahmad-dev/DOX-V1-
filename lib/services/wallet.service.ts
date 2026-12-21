@@ -341,7 +341,7 @@ export async function addCreditInternal(
   referenceId?: string,
   status: TransactionStatus = TransactionStatus.COMPLETED,
   session?: mongoose.ClientSession
-): Promise<ActionResult<{ balance: number; transaction: IWalletTransaction }>> {
+): Promise<ActionResult<{ balance: number; balanceBefore: number; transaction: IWalletTransaction }>> {
   try {
     if (!userId || typeof userId !== 'string' || !userId.trim()) {
       return errorResponse('Invalid user ID: identifier is required.');
@@ -360,6 +360,7 @@ export async function addCreditInternal(
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot adjust wallet balance.');
       }
+      const balanceBefore = MockDb.getWalletBalance(cleanUserId);
       const res = MockDb.adjustWallet(cleanUserId, Math.abs(amount), amount >= 0 ? 'credit' : 'debit', description, referenceId);
       try {
         revalidatePath('/dashboard/referrals');
@@ -369,6 +370,7 @@ export async function addCreditInternal(
       }
       return successResponse({
         balance: res.balance,
+        balanceBefore,
         transaction: res.tx as IWalletTransaction,
       });
     }
@@ -390,24 +392,48 @@ export async function addCreditInternal(
           }).session(currentSession || null);
           if (existingTx) {
             const user = await User.findById(cleanUserId).select('walletBalance').session(currentSession || null).lean();
+            const currentBal = user?.walletBalance || 0;
+            const balanceAfterTx =
+              typeof existingTx.balanceAfter === 'number' ? existingTx.balanceAfter : currentBal;
+            const signedDelta =
+              existingTx.type === 'debit' ? -(existingTx.amount || 0) : (existingTx.amount || 0);
+            const balanceBefore = Math.max(0, balanceAfterTx - signedDelta);
             return successResponse({
-              balance: user?.walletBalance || 0,
+              balance: currentBal,
+              balanceBefore,
               transaction: JSON.parse(JSON.stringify(existingTx)),
             });
           }
         }
 
-        const updatedUser = await User.findByIdAndUpdate(
-          cleanUserId,
+        const absAmount = Math.abs(amount);
+        const userFilter =
+          amount < 0
+            ? { _id: new Types.ObjectId(cleanUserId), walletBalance: { $gte: absAmount } }
+            : { _id: new Types.ObjectId(cleanUserId) };
+
+        const preUser = await User.findOneAndUpdate(
+          userFilter,
           { $inc: { walletBalance: amount } },
-          { returnDocument: 'after', session: currentSession || undefined }
+          { returnDocument: 'before', session: currentSession || undefined }
         );
 
-        if (!updatedUser) {
+        if (!preUser) {
+          if (amount < 0) {
+            const userCheck = await User.findById(cleanUserId)
+              .select('walletBalance')
+              .session(currentSession || null)
+              .lean();
+            if (!userCheck) {
+              return errorResponse('User account not found.');
+            }
+            return errorResponse(`Insufficient wallet balance. Available: PKR ${userCheck.walletBalance || 0}`);
+          }
           return errorResponse('User account not found.');
         }
 
-        const newBalance = Math.max(0, updatedUser.walletBalance || 0);
+        const balanceBefore = Math.max(0, preUser.walletBalance || 0);
+        const newBalance = Math.max(0, (preUser.walletBalance || 0) + amount);
 
         let transaction;
         try {
@@ -443,6 +469,7 @@ export async function addCreditInternal(
 
         return successResponse({
           balance: newBalance,
+          balanceBefore,
           transaction: JSON.parse(JSON.stringify(transaction)),
         });
       },
@@ -463,7 +490,7 @@ export async function deductCreditInternal(
   description: string,
   referenceId?: string,
   session?: mongoose.ClientSession
-): Promise<ActionResult<{ balance: number; transaction: IWalletTransaction }>> {
+): Promise<ActionResult<{ balance: number; balanceBefore: number; transaction: IWalletTransaction }>> {
   try {
     if (!userId || typeof userId !== 'string' || !userId.trim()) {
       return errorResponse('Invalid user ID: identifier is required.');
@@ -482,9 +509,9 @@ export async function deductCreditInternal(
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot deduct wallet balance.');
       }
-      const current = MockDb.getWalletBalance(cleanUserId);
-      if (current < amount) {
-        return errorResponse(`Insufficient wallet balance. Available: PKR ${current}`);
+      const balanceBefore = MockDb.getWalletBalance(cleanUserId);
+      if (balanceBefore < amount) {
+        return errorResponse(`Insufficient wallet balance. Available: PKR ${balanceBefore}`);
       }
       const res = MockDb.adjustWallet(cleanUserId, amount, 'debit', description, referenceId);
       try {
@@ -495,6 +522,7 @@ export async function deductCreditInternal(
       }
       return successResponse({
         balance: res.balance,
+        balanceBefore,
         transaction: res.tx as IWalletTransaction,
       });
     }
@@ -516,21 +544,26 @@ export async function deductCreditInternal(
           }).session(currentSession || null);
           if (existingTx) {
             const user = await User.findById(cleanUserId).select('walletBalance').session(currentSession || null).lean();
+            const currentBal = user?.walletBalance || 0;
+            const balanceAfterTx =
+              typeof existingTx.balanceAfter === 'number' ? existingTx.balanceAfter : currentBal;
+            const balanceBefore = Math.max(0, balanceAfterTx + (existingTx.amount || 0));
             return successResponse({
-              balance: user?.walletBalance || 0,
+              balance: currentBal,
+              balanceBefore,
               transaction: JSON.parse(JSON.stringify(existingTx)),
             });
           }
         }
 
         // Atomic Balance Deduction: Update only if walletBalance is sufficient ($gte: amount)
-        const updatedUser = await User.findOneAndUpdate(
+        const preUser = await User.findOneAndUpdate(
           { _id: new Types.ObjectId(cleanUserId), walletBalance: { $gte: amount } },
           { $inc: { walletBalance: -amount } },
-          { returnDocument: 'after', session: currentSession || undefined }
+          { returnDocument: 'before', session: currentSession || undefined }
         );
 
-        if (!updatedUser) {
+        if (!preUser) {
           const userCheck = await User.findById(cleanUserId).select('walletBalance').session(currentSession || null).lean();
           if (!userCheck) {
             return errorResponse('User account not found.');
@@ -539,7 +572,8 @@ export async function deductCreditInternal(
           return errorResponse(`Insufficient wallet balance. Available: PKR ${currentBal}`);
         }
 
-        const newBalance = Math.max(0, updatedUser.walletBalance || 0);
+        const balanceBefore = Math.max(0, preUser.walletBalance || 0);
+        const newBalance = Math.max(0, (preUser.walletBalance || 0) - amount);
 
         let transaction;
         try {
@@ -574,6 +608,7 @@ export async function deductCreditInternal(
 
         return successResponse({
           balance: newBalance,
+          balanceBefore,
           transaction: JSON.parse(JSON.stringify(transaction)),
         });
       },

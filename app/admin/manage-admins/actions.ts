@@ -8,8 +8,7 @@
  * Strict TypeScript: ZERO `any`.
  */
 
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { Types } from 'mongoose';
 import { verifySuperAdminAuth } from '@/lib/auth-guard';
 import { connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { User } from '@/models/User';
@@ -17,7 +16,8 @@ import bcrypt from 'bcryptjs';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { CreateAdminSchema, type CreateAdminInput } from '@/lib/validators/manage-admins';
-import { UserRole, Department } from '@/types';
+import { UserRole } from '@/types';
+import { handleActionError } from '@/lib/error-handler';
 
 export type { CreateAdminInput } from '@/lib/validators/manage-admins';
 
@@ -96,11 +96,10 @@ export async function getAdminsList(): Promise<{
       data: sanitizedList,
     };
   } catch (err: unknown) {
-    const errorMsg =
-      err instanceof Error ? err.message : 'Failed to retrieve admins list';
+    const handled = handleActionError(err);
     return {
       success: false,
-      error: errorMsg,
+      error: handled.success ? 'An unexpected error occurred. Please try again.' : handled.error,
     };
   }
 }
@@ -219,11 +218,10 @@ export async function createAdmin(
       };
     }
 
-    const errorMsg =
-      err instanceof Error ? err.message : 'Failed to create administrator.';
+    const handled = handleActionError(err);
     return {
       success: false,
-      error: errorMsg,
+      error: handled.success ? 'An unexpected error occurred. Please try again.' : handled.error,
     };
   }
 }
@@ -266,11 +264,18 @@ export async function deleteAdmin(
     }
     const validAdminId = parsedResult.data;
 
-    // Reject demo accounts
+    // Reject demo accounts or malformed ObjectIds
     if (validAdminId.startsWith('mock-')) {
       return {
         success: false,
         error: 'Demo administrator accounts cannot be deleted.',
+      };
+    }
+
+    if (!Types.ObjectId.isValid(validAdminId)) {
+      return {
+        success: false,
+        error: 'Invalid administrator ID format.',
       };
     }
 
@@ -343,11 +348,10 @@ export async function deleteAdmin(
       };
     }
 
-    const errorMsg =
-      err instanceof Error ? err.message : 'Failed to delete administrator.';
+    const handled = handleActionError(err);
     return {
       success: false,
-      error: errorMsg,
+      error: handled.success ? 'An unexpected error occurred. Please try again.' : handled.error,
     };
   }
 }

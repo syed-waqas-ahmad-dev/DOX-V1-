@@ -78,3 +78,55 @@ export function isValidCoordinatePair(lat: unknown, lng: unknown): boolean {
   );
 }
 
+/**
+ * Free Haversine Distance calculation in kilometers
+ */
+export function calculateHaversineDistance(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  const R = 6371; // Earth radius in km
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 10) / 10;
+}
+
+/**
+ * Validates GPS latitude and longitude coordinates.
+ * Rejects non-numbers, NaN, positive/negative Infinity,
+ * and values outside standard WGS-84 ranges:
+ * - Latitude: -90 <= lat <= 90
+ * - Longitude: -180 <= lng <= 180
+ */
+export function validateGpsCoordinates(
+  lat: unknown,
+  lng: unknown
+): { valid: boolean; error?: string } {
+  if (typeof lat !== 'number' || typeof lng !== 'number') {
+    return { valid: false, error: 'Coordinates must be valid numbers.' };
+  }
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return {
+      valid: false,
+      error: 'Coordinates must be finite numbers (NaN and Infinity are not allowed).',
+    };
+  }
+  if (lat < -90 || lat > 90) {
+    return { valid: false, error: 'Latitude out of range: must be between -90 and 90 degrees.' };
+  }
+  if (lng < -180 || lng > 180) {
+    return { valid: false, error: 'Longitude out of range: must be between -180 and 180 degrees.' };
+  }
+  return { valid: true };
+}
+
+

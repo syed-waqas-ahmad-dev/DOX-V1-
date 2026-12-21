@@ -8,6 +8,7 @@
 import { getServerSession } from 'next-auth';
 import { redirect } from 'next/navigation';
 import { authOptions } from '@/lib/auth';
+import { verifySuperAdminAuth } from '@/lib/auth-guard';
 import { getAboutPageData, getGalleryItems } from '@/app/admin/about/actions';
 import { AboutAdminManager } from '@/components/admin/about/AboutAdminManager';
 import type { IAboutPage } from '@/models/AboutPage';
@@ -16,10 +17,12 @@ export const dynamic = 'force-dynamic';
 
 export default async function AdminAboutPage() {
   const session = await getServerSession(authOptions);
+  if (!session?.user?.id || session.user.revoked) {
+    redirect('/login');
+  }
 
-  // Strict Super Admin RBAC Check
-  if (!session || !session.user || session.user.role !== 'super_admin') {
-    console.log('DEBUG SERVER SESSION:', session?.user);
+  const auth = await verifySuperAdminAuth();
+  if (!auth.authorized) {
     redirect('/admin');
   }
 

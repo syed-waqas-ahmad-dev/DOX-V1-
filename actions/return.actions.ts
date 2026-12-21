@@ -3,6 +3,8 @@
 /**
  * @file actions/return.actions.ts
  * @description Server actions for 7-Day Size Exchange and Return Merchandise Authorizations (RMA).
+ * Enforces delivered-order eligibility, 7-day return window, duplicate return blocking,
+ * and verified email ownership for guest orders.
  * Strict TypeScript: ZERO `any`.
  */
 
@@ -11,15 +13,25 @@ import { ReturnRequest } from '@/models/ReturnRequest';
 import { Order } from '@/models/Order';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
 import { handleActionError } from '@/lib/error-handler';
-import { ReturnReason, ReturnStatus, PaymentMethod, Department, type IReturnRequest, type CreateReturnInput } from '@/types';
+import { sanitizeUserComment } from '@/lib/sanitize';
+import {
+  ReturnReason,
+  ReturnStatus,
+  PaymentMethod,
+  OrderStatus,
+  Department,
+  UserRole,
+  type IReturnRequest,
+  type CreateReturnInput,
+} from '@/types';
+import crypto from 'node:crypto';
 import { Types } from 'mongoose';
-
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
-import { UserRole } from '@/types';
+import { verifyDepartmentAuth, verifyElevatedAdminAuth } from '@/lib/auth-guard';
 
-// In-memory returns store for offline / mock mode
+const RETURN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
 declare global {
   var __oxMockReturns: IReturnRequest[] | undefined;
 }
@@ -46,6 +58,29 @@ if (!global.__oxMockReturns) {
   global.__oxMockReturns = mockReturns;
 }
 
+function validateReturnImageUrls(images?: string[]): { valid: boolean; urls: string[]; error?: string } {
+  if (!Array.isArray(images)) return { valid: true, urls: [] };
+  if (images.length > 6) {
+    return { valid: false, urls: [], error: 'Maximum 6 evidence images are allowed.' };
+  }
+  const clean: string[] = [];
+  for (const raw of images) {
+    if (typeof raw !== 'string') {
+      return { valid: false, urls: [], error: 'Invalid return image URL.' };
+    }
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== 'https:') {
+        return { valid: false, urls: [], error: 'Only secure HTTPS image URLs are allowed.' };
+      }
+      clean.push(parsed.toString());
+    } catch {
+      return { valid: false, urls: [], error: 'Invalid return image URL.' };
+    }
+  }
+  return { valid: true, urls: clean };
+}
+
 export async function createReturnRequest(
   input: CreateReturnInput
 ): Promise<ActionResult<{ rmaNumber: string; status: string }>> {
@@ -57,26 +92,41 @@ export async function createReturnRequest(
       session = null;
     }
 
-    const sessionUser = session?.user as { id?: string; email?: string; role?: string } | undefined;
-    const isElevatedAdmin = isElevatedAdminRole(sessionUser?.role);
+    const sessionUser = session?.user as
+      | { id?: string; email?: string; role?: string; isEmailVerified?: boolean; revoked?: boolean }
+      | undefined;
+
+    const cleanSessionUserId = typeof sessionUser?.id === 'string' ? sessionUser.id.trim() : '';
+    if (!sessionUser || sessionUser.revoked || !cleanSessionUserId || !Types.ObjectId.isValid(cleanSessionUserId)) {
+      return errorResponse('Unauthenticated: Please sign in to submit a return request.');
+    }
+
+    const imgCheck = validateReturnImageUrls(input.images);
+    if (!imgCheck.valid) {
+      return errorResponse(imgCheck.error || 'Invalid return image URLs.');
+    }
+
+    const cleanDescription = sanitizeUserComment(
+      input.detailedReason || input.comments || 'Customer return request'
+    );
 
     await connectToDatabase();
 
-    const randomCode = Math.floor(1000 + Math.random() * 9000);
+    const randomCode = crypto.randomBytes(4).toString('hex').toUpperCase();
     const rmaNumber = `RMA-${new Date().getFullYear()}-${randomCode}`;
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot submit return request.');
       }
       const newReturn: IReturnRequest = {
         _id: new Types.ObjectId(),
         orderId: new Types.ObjectId(),
-        userId: input.orderNumber.startsWith('GUEST') ? null : new Types.ObjectId('660e1234567890abcdef1000'),
+        userId: new Types.ObjectId(cleanSessionUserId),
         orderItemId: new Types.ObjectId(),
         reason: input.reason,
-        description: input.comments || 'Size exchange request',
-        images: input.images || [],
+        description: cleanDescription || 'Size exchange request',
+        images: imgCheck.urls,
         status: ReturnStatus.APPROVED,
         refundAmount: 0,
         refundMethod: PaymentMethod.COD,
@@ -97,34 +147,58 @@ export async function createReturnRequest(
       return errorResponse(`Order "${input.orderNumber}" not found. Please verify your invoice receipt.`);
     }
 
-    // Verify ownership or admin clearance
-    if (!isElevatedAdmin) {
-      const orderUserId = order.userId?.toString();
-      const orderGuestEmail = order.guestEmail?.toLowerCase().trim();
-      const sessionEmail = sessionUser?.email?.toLowerCase().trim();
+    // Verify ownership or live-verified elevated admin clearance
+    const orderUserId = order.userId?.toString();
+    const orderGuestEmail = order.guestEmail?.toLowerCase().trim();
+    const sessionEmail = sessionUser?.email?.toLowerCase().trim();
 
-      if (orderUserId) {
-        if (!sessionUser || orderUserId !== sessionUser.id) {
-          return errorResponse('Unauthorized: You can only request returns for your own orders.');
-        }
-      } else if (orderGuestEmail) {
-        // For guest orders, verify email matches session or provided guest details
-        if (!sessionUser || sessionEmail !== orderGuestEmail) {
-          return errorResponse('Unauthorized: Email mismatch for this guest order return request.');
-        }
-      } else {
-        return errorResponse('Unauthorized: Order ownership could not be verified.');
+    const ownsRegisteredOrder = Boolean(orderUserId && orderUserId === cleanSessionUserId);
+    const ownsGuestOrder = Boolean(
+      !orderUserId &&
+        orderGuestEmail &&
+        sessionUser.isEmailVerified &&
+        sessionEmail === orderGuestEmail
+    );
+
+    if (!ownsRegisteredOrder && !ownsGuestOrder) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse('Unauthorized: You do not have permission to request a return for this order.');
       }
     }
 
+    // Enforce delivered status and 7-day return window
+    if (order.status !== OrderStatus.DELIVERED) {
+      return errorResponse('Returns and exchanges can only be requested after the order has been delivered.');
+    }
+
+    const deliveryAnchor = order.deliveredAt ? new Date(order.deliveredAt) : new Date(order.updatedAt);
+    if (Date.now() - deliveryAnchor.getTime() > RETURN_WINDOW_MS) {
+      return errorResponse('The 7-day return and exchange window for this order has expired.');
+    }
+
+    // Prevent duplicate active/processed returns on the same order
+    const duplicateReturn = await ReturnRequest.findOne({
+      orderId: order._id,
+      status: { $ne: ReturnStatus.REJECTED },
+    })
+      .select('_id')
+      .lean();
+
+    if (duplicateReturn) {
+      return errorResponse('A return or exchange request has already been submitted for this order.');
+    }
+
     const firstItem = order.orderItems[0];
+    const returnOwnerUserId =
+      order.userId || (ownsGuestOrder ? new Types.ObjectId(cleanSessionUserId) : null);
     const created = await ReturnRequest.create({
       orderId: order._id,
-      userId: order.userId,
+      userId: returnOwnerUserId,
       orderItemId: firstItem ? firstItem._id : new Types.ObjectId(),
       reason: input.reason,
-      description: input.comments || 'Customer return request',
-      images: input.images || [],
+      description: cleanDescription || 'Customer return request',
+      images: imgCheck.urls,
       status: ReturnStatus.PENDING,
       refundAmount: order.totalAmount,
       refundMethod: order.paymentMethod,
@@ -160,14 +234,17 @@ export async function getUserReturns(): Promise<ActionResult<IReturnRequest[]>> 
       return successResponse(JSON.parse(JSON.stringify(returns)));
     }
 
-    // Path B: Customer (Self View Only)
-    if (auth.role === UserRole.CUSTOMER && auth.userId) {
+    // Path B: Authenticated Non-Returns Account (Self View Only — own purchases)
+    if (auth.role && auth.role !== UserRole.RIDER && auth.userId) {
       await connectToDatabase();
       if (!isDatabaseConnected()) {
         if (!canUseMockDatabase()) {
           return errorResponse('Database connection unavailable.');
         }
-        return successResponse(mockReturns.filter(r => r.userId?.toString() === auth.userId));
+        return successResponse(mockReturns.filter((r) => r.userId?.toString() === auth.userId));
+      }
+      if (!Types.ObjectId.isValid(auth.userId)) {
+        return errorResponse('Invalid user identifier.');
       }
       const returns = await ReturnRequest.find({ userId: new Types.ObjectId(auth.userId) })
         .sort({ createdAt: -1 })
@@ -175,7 +252,7 @@ export async function getUserReturns(): Promise<ActionResult<IReturnRequest[]>> 
       return successResponse(JSON.parse(JSON.stringify(returns)));
     }
 
-    // Path C: Deny (Unauthenticated, Other Departments, or Riders)
+    // Path C: Deny (Unauthenticated or Riders)
     return errorResponse(auth.error || 'Unauthorized: You do not have permission to view return requests.');
   } catch (error: unknown) {
     return handleActionError(error);

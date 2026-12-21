@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { apiErrorResponse } from '@/lib/api-error';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { connectToDatabase } from '@/lib/db/connect';
+import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Wishlist } from '@/models/Wishlist';
 import { Product } from '@/models/Product';
 
@@ -13,7 +14,7 @@ async function handleGetWishlist() {
     session = null;
   }
 
-  if (!session?.user) {
+  if (!session?.user?.id || session.user.revoked) {
     return NextResponse.json(
       { success: false, error: 'Unauthorized: Authentication required to view wishlist.' },
       { status: 401 }
@@ -22,8 +23,14 @@ async function handleGetWishlist() {
 
   const userId = session.user.id;
 
-  const conn = await connectToDatabase();
-  if (!conn) {
+  await connectToDatabase();
+  if (!isDatabaseConnected()) {
+    if (!canUseMockDatabase()) {
+      return NextResponse.json(
+        { success: false, items: [], error: 'Database connection unavailable.' },
+        { status: 503 }
+      );
+    }
     return NextResponse.json({ success: true, items: [] });
   }
 
@@ -46,8 +53,10 @@ export async function GET(req: NextRequest) {
   try {
     return await handleGetWishlist();
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to list wishlist items';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'GET /api/wishlist/list',
+      publicMessage: 'Failed to list wishlist items.',
+    });
   }
 }
 
@@ -55,7 +64,9 @@ export async function POST(req: NextRequest) {
   try {
     return await handleGetWishlist();
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to list wishlist items';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/wishlist/list',
+      publicMessage: 'Failed to list wishlist items.',
+    });
   }
 }

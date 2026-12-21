@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { canUseMockDatabase, connectToDatabase } from '@/lib/db/connect';
+import { apiErrorResponse } from '@/lib/api-error';
+import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Cart } from '@/models/Cart';
 import { Product } from '@/models/Product';
 import { resolveCartIdentity, attachGuestCartCookie } from '@/lib/cart-session';
@@ -8,8 +9,8 @@ async function handleGetCart(req: NextRequest, providedUserId: string | null) {
   const { userId, newGuestCookieId, unauthorizedResponse } = await resolveCartIdentity(req, providedUserId);
   if (unauthorizedResponse) return unauthorizedResponse;
 
-  const conn = await connectToDatabase();
-  if (!conn) {
+  await connectToDatabase();
+  if (!isDatabaseConnected()) {
     if (!canUseMockDatabase()) {
       return NextResponse.json(
         { success: false, items: [], error: 'Database connection unavailable.' },
@@ -42,8 +43,10 @@ export async function GET(req: NextRequest) {
     const userId = searchParams.get('userId');
     return await handleGetCart(req, userId);
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to list cart items';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'GET /api/cart/list',
+      publicMessage: 'Failed to list cart items.',
+    });
   }
 }
 
@@ -53,7 +56,9 @@ export async function POST(req: NextRequest) {
     const userId = body?.userId;
     return await handleGetCart(req, userId);
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to list cart items';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/cart/list',
+      publicMessage: 'Failed to list cart items.',
+    });
   }
 }

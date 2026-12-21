@@ -9,6 +9,7 @@
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { verifySuperAdminAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
 import { UserRole } from '@/types';
 import fs from 'fs';
 import path from 'path';
@@ -117,8 +118,10 @@ export async function GET() {
       environment: process.env.NODE_ENV || 'development',
     });
   } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : 'Failed to retrieve environment configuration';
-    return NextResponse.json({ success: false, error: msg }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'GET /api/admin/env',
+      publicMessage: 'Failed to retrieve environment configuration.',
+    });
   }
 }
 
@@ -186,7 +189,9 @@ export async function POST(req: NextRequest) {
       totalKeys: FINAL_12_KEYS.length,
     });
   } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : 'Failed to update environment configuration';
-    return NextResponse.json({ success: false, error: msg }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/admin/env',
+      publicMessage: 'Failed to update environment configuration.',
+    });
   }
 }

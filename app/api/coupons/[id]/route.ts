@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole } from '@/lib/auth-guard';
+import { Types } from 'mongoose';
+import { verifyElevatedAdminAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Coupon } from '@/models/Coupon';
 import { MockDb } from '@/lib/db/mock-store';
@@ -10,21 +10,15 @@ import { revalidatePath } from 'next/cache';
 export const dynamic = 'force-dynamic';
 
 export async function DELETE(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-
-    if (!session?.user || !isElevatedAdminRole((session.user as { role?: string }).role)) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return NextResponse.json(
-        { success: false, error: 'Unauthorized: Administrative clearance required to delete coupons.' },
-        { status: 401 }
+        { success: false, error: auth.error || 'Unauthorized: Administrative clearance required to delete coupons.' },
+        { status: auth.userId ? 403 : 401 }
       );
     }
 
@@ -37,7 +31,7 @@ export async function DELETE(
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return NextResponse.json(
           { success: false, error: 'Database connection unavailable.' },
           { status: 503 }
@@ -46,6 +40,10 @@ export async function DELETE(
       const ok = MockDb.deleteCoupon(id);
       revalidatePath('/admin');
       return NextResponse.json({ success: true, message: 'Coupon deleted successfully', deleted: ok });
+    }
+
+    if (!Types.ObjectId.isValid(id)) {
+      return NextResponse.json({ success: false, error: 'Invalid coupon ID format' }, { status: 400 });
     }
 
     const deleted = await Coupon.findByIdAndDelete(id);
@@ -57,27 +55,23 @@ export async function DELETE(
 
     return NextResponse.json({ success: true, message: 'Coupon deleted successfully' });
   } catch (error: unknown) {
-    const err = error instanceof Error ? error.message : 'Failed to delete coupon';
-    return NextResponse.json({ success: false, error: err }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'DELETE /api/coupons/[id]',
+      publicMessage: 'Failed to delete coupon.',
+    });
   }
 }
 
 export async function GET(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-
-    if (!session?.user || !isElevatedAdminRole((session.user as { role?: string }).role)) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return NextResponse.json(
-        { success: false, error: 'Unauthorized: Administrative clearance required to inspect coupons.' },
-        { status: 401 }
+        { success: false, error: auth.error || 'Unauthorized: Administrative clearance required to inspect coupons.' },
+        { status: auth.userId ? 403 : 401 }
       );
     }
 
@@ -85,7 +79,7 @@ export async function GET(
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return NextResponse.json(
           { success: false, error: 'Database connection unavailable.' },
           { status: 503 }
@@ -95,10 +89,20 @@ export async function GET(
       return NextResponse.json({ success: true, data: coupon });
     }
 
+    if (!Types.ObjectId.isValid(id)) {
+      return NextResponse.json({ success: false, error: 'Invalid coupon ID format' }, { status: 400 });
+    }
+
     const coupon = await Coupon.findById(id).lean();
+    if (!coupon) {
+      return NextResponse.json({ success: false, error: 'Coupon not found' }, { status: 404 });
+    }
+
     return NextResponse.json({ success: true, data: coupon });
   } catch (error: unknown) {
-    const err = error instanceof Error ? error.message : 'Failed to get coupon';
-    return NextResponse.json({ success: false, error: err }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'GET /api/coupons/[id]',
+      publicMessage: 'Failed to retrieve coupon.',
+    });
   }
 }

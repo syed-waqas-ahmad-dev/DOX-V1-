@@ -1,17 +1,18 @@
 import { getServerSession } from 'next-auth';
 import { redirect } from 'next/navigation';
 import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole } from '@/lib/auth-guard';
+import { verifyElevatedAdminAuth } from '@/lib/auth-guard';
 import AdminCustomersClient from './AdminCustomersClient';
 
 export default async function AdminCustomersPage() {
   const session = await getServerSession(authOptions);
 
-  if (!session?.user) {
+  if (!session?.user?.id || session.user.revoked) {
     redirect('/login');
   }
 
-  if (!isElevatedAdminRole(session.user.role)) {
+  const auth = await verifyElevatedAdminAuth();
+  if (!auth.authorized) {
     redirect('/admin?error=unauthorized');
   }
 

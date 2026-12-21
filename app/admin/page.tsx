@@ -1,37 +1,35 @@
 import { getServerSession } from 'next-auth';
 import { redirect } from 'next/navigation';
 import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
+import { isElevatedAdminRole, verifyAdminConsoleAuth } from '@/lib/auth-guard';
 import { User } from '@/models/User';
 import { connectToDatabase } from '@/lib/db/connect';
-import { UserRole, Department } from '@/types';
+import { UserRole } from '@/types';
 import AdminDashboardClient from './AdminDashboardClient';
 
 export default async function AdminDashboardPage() {
   const session = await getServerSession(authOptions);
 
-  if (!session?.user) {
+  if (!session?.user?.id || session.user.revoked) {
     redirect('/login');
   }
 
-  const role = session.user.role as UserRole;
+  const auth = await verifyAdminConsoleAuth();
+  if (!auth.authorized || !auth.userId || !auth.role) {
+    redirect('/my-account');
+  }
 
-  if (isElevatedAdminRole(role)) {
+  if (isElevatedAdminRole(auth.role)) {
     return (
       <AdminDashboardClient
-        userRole={role}
+        userRole={auth.role}
         userDepartment={null}
         userPermissions={[]}
       />
     );
   }
 
-  if (role === UserRole.MANAGER || (role as string) === 'manager') {
-    const auth = await verifyDepartmentAuth();
-    if (!auth.authorized || !auth.department || !auth.userId) {
-      redirect('/my-account');
-    }
-
+  if (auth.role === UserRole.MANAGER && auth.department) {
     await connectToDatabase();
     const userDoc = await User.findById(auth.userId).select('permissions').lean();
     const permissions = Array.isArray(userDoc?.permissions) ? (userDoc.permissions as string[]) : [];

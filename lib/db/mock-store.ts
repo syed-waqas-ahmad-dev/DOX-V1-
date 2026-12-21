@@ -1432,6 +1432,7 @@ export const MockDb = {
       totalDeliveries: 0,
       rating: 5.0,
       isDeleted: false,
+      tokenVersion: 0,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       ...partnerData,
@@ -1443,9 +1444,12 @@ export const MockDb = {
   updateDeliveryPartner(id: string, updates: any): IDeliveryPartner | null {
     const idx = mockStore.deliveryPartners.findIndex((p) => p._id?.toString() === id || p._id === id);
     if (idx === -1) return null;
+    const prevTokenVersion = mockStore.deliveryPartners[idx].tokenVersion ?? 0;
+    const hasPasswordChange = typeof updates.password === 'string' && updates.password.trim().length > 0;
     mockStore.deliveryPartners[idx] = {
       ...mockStore.deliveryPartners[idx],
       ...updates,
+      tokenVersion: hasPasswordChange ? prevTokenVersion + 1 : prevTokenVersion,
       updatedAt: new Date().toISOString(),
     };
     if (typeof updates.walletDelta === 'number') {
@@ -1465,6 +1469,8 @@ export const MockDb = {
     if (idx === -1) return false;
     mockStore.deliveryPartners[idx].isDeleted = true;
     mockStore.deliveryPartners[idx].status = DeliveryPartnerStatus.INACTIVE;
+    mockStore.deliveryPartners[idx].tokenVersion =
+      (mockStore.deliveryPartners[idx].tokenVersion ?? 0) + 1;
     return true;
   },
 
@@ -1645,7 +1651,19 @@ export const MockDb = {
     );
   },
 
-  getUserById(userId: string): { _id: string; role: string; department?: string | null; permissions?: string[]; isDeleted?: boolean } | null {
+  getUserById(userId: string): {
+    _id: string;
+    name?: string;
+    email?: string;
+    password?: string;
+    isEmailVerified?: boolean;
+    role: string;
+    department?: string | null;
+    permissions?: string[];
+    isDeleted?: boolean;
+    isActive?: boolean;
+    tokenVersion?: number;
+  } | null {
     if (!mockStore.users) {
       mockStore.users = [
         {
@@ -1733,11 +1751,48 @@ export const MockDb = {
     return found || null;
   },
 
-  addUser(user: any): any {
+  getAllUsers(): Array<{
+    _id: string;
+    name?: string;
+    email?: string;
+    password?: string;
+    isEmailVerified?: boolean;
+    role: string;
+    department?: string | null;
+    permissions?: string[];
+    isDeleted?: boolean;
+    isActive?: boolean;
+    tokenVersion?: number;
+  }> {
     if (!mockStore.users) {
-      mockStore.users = [];
+      this.getUserById('660e1234567890abcdef1000');
     }
-    mockStore.users.push(user);
+    return (mockStore.users || []) as Array<{
+      _id: string;
+      name?: string;
+      email?: string;
+      password?: string;
+      isEmailVerified?: boolean;
+      role: string;
+      department?: string | null;
+      permissions?: string[];
+      isDeleted?: boolean;
+      isActive?: boolean;
+      tokenVersion?: number;
+    }>;
+  },
+
+  addUser(user: any): any {
+    const existingUsers = this.getAllUsers();
+    const targetId = user?._id?.toString();
+    if (targetId) {
+      const idx = existingUsers.findIndex((u: any) => (u._id?.toString?.() ?? u._id) === targetId);
+      if (idx >= 0) {
+        existingUsers[idx] = user;
+        return user;
+      }
+    }
+    existingUsers.push(user);
     return user;
   },
 };

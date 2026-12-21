@@ -111,6 +111,10 @@ const deliveryPartnerSchema = new Schema<IDeliveryPartnerDocument, DeliveryPartn
       default: false,
       index: true,
     },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
     createdByAdminId: {
       type: String,
       default: 'admin-super',

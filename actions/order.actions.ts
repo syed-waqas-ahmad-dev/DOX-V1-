@@ -8,7 +8,13 @@
  * Strict TypeScript: ZERO `any`.
  */
 
-import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
+import crypto from 'node:crypto';
+import {
+  canUseMockDatabase,
+  connectToDatabase,
+  isApprovedMockEnvironment,
+  isDatabaseConnected,
+} from '@/lib/db/connect';
 import { Order } from '@/models/Order';
 import { Product } from '@/models/Product';
 import { Coupon } from '@/models/Coupon';
@@ -16,7 +22,8 @@ import { CouponUsage } from '@/models/CouponUsage';
 import { calculateOrderTotals } from '@/lib/pricing';
 import { validateCouponRules } from '@/lib/coupon-validator';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
-import { handleActionError } from '@/lib/error-handler';
+import { z } from 'zod';
+import { AppError, handleActionError } from '@/lib/error-handler';
 import { checkoutOrderSchema, type CheckoutOrderInput } from '@/lib/validators';
 import { COD_MAX_LIMIT_WITHOUT_OTP } from '@/lib/constants';
 import { MockDb } from '@/lib/db/mock-store';
@@ -26,15 +33,31 @@ import { isValidCoordinatePair } from '@/lib/cities';
 import mongoose, { Types } from 'mongoose';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole, isAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
+import {
+  isElevatedAdminRole,
+  isAdminRole,
+  verifyDepartmentAuth,
+  verifyElevatedAdminAuth,
+} from '@/lib/auth-guard';
 import { cancelReferralInternal, completeReferralInternal } from '@/lib/services/referral.service';
 import { executeWithOptionalTransaction } from '@/lib/services/wallet.service';
 import { TrackingAttempt } from '@/models/TrackingAttempt';
 import { headers } from 'next/headers';
 import type { ITrackOrderDTO } from '@/types';
 import { generateVerificationToken, getInvoiceVerificationToken } from '@/lib/invoice';
-import { rateLimit } from '@/lib/rate-limit';
-import { signGuestOrderToken, verifyGuestOrderToken, consumeCodOtpToken, releaseCodOtpToken } from '@/lib/guest-order-token';
+import { rateLimit, extractClientIp } from '@/lib/rate-limit';
+import { escapeRegex } from '@/lib/sanitize';
+import {
+  signGuestOrderToken,
+  verifyGuestOrderToken,
+  consumeCodOtpTokenPersistent,
+  releaseCodOtpTokenPersistent,
+} from '@/lib/guest-order-token';
+
+const ORDER_RATE_LIMIT_IP_MAX = 10;
+const ORDER_RATE_LIMIT_IP_WINDOW_MS = 900000;
+const ORDER_RATE_LIMIT_PHONE_MAX = 5;
+const ORDER_RATE_LIMIT_PHONE_WINDOW_MS = 900000;
 
 interface VariantCandidate {
   _id?: Types.ObjectId | string;
@@ -292,6 +315,35 @@ function isIdempotencyDuplicateKeyError(err: unknown): boolean {
   return false;
 }
 
+function isOrderNumberDuplicateKeyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (isIdempotencyDuplicateKeyError(err)) return false;
+  const candidate = err as {
+    code?: number;
+    message?: string;
+    keyPattern?: Record<string, unknown>;
+    keyValue?: Record<string, unknown>;
+  };
+  const isDuplicateCode =
+    candidate.code === 11000 ||
+    (typeof candidate.message === 'string' && candidate.message.includes('E11000'));
+  if (!isDuplicateCode) return false;
+  if (candidate.keyPattern && 'orderNumber' in candidate.keyPattern) return true;
+  if (candidate.keyValue && 'orderNumber' in candidate.keyValue) return true;
+  return (
+    typeof candidate.message === 'string' &&
+    (candidate.message.includes('orderNumber') || candidate.message.includes('orderNumber_1'))
+  );
+}
+
+function generateCryptoOrderNumber(year: number): string {
+  return `OX-${year}-${crypto.randomInt(1000, 10000)}`;
+}
+
+function generateCryptoTrackingNumber(): string {
+  return `TCS-${crypto.randomInt(10000000, 100000000)}`;
+}
+
 function verifyIdempotencyOrderOwnership(
   existingOrder: {
     userId?: Types.ObjectId | string | null;
@@ -338,6 +390,31 @@ export async function createOrder(
 
   try {
     await connectToDatabase();
+    if (!isDatabaseConnected() && !canUseMockDatabase()) {
+      return errorResponse('Database connection unavailable. Unable to place order right now.');
+    }
+
+    let ip = 'unknown';
+    try {
+      const headerList = await headers();
+      ip = extractClientIp(headerList);
+    } catch {
+      ip = '127.0.0.1';
+    }
+
+    const ipLimit = await rateLimit(
+      `create-order:ip:${ip}`,
+      ORDER_RATE_LIMIT_IP_MAX,
+      ORDER_RATE_LIMIT_IP_WINDOW_MS
+    );
+    if (ipLimit.unavailable) {
+      if (process.env.NODE_ENV === 'production') {
+        return errorResponse('Service temporarily unavailable. Please try again later.');
+      }
+      console.warn('[createOrder] Rate limit store unavailable in non-production; continuing checkout.');
+    } else if (!ipLimit.success) {
+      return errorResponse('Too many order attempts from your connection. Please try again later.');
+    }
 
     // 1. Validate Form Input
     const validatedData = checkoutOrderSchema.parse(payload.checkoutData);
@@ -349,6 +426,23 @@ export async function createOrder(
     validatedGuestEmail = validatedData.guestEmail?.trim() || undefined;
     validatedGuestPhone = validatedData.guestPhone?.trim() || validatedData.shippingAddress.phone?.trim() || undefined;
     validatedShippingPhone = validatedData.shippingAddress.phone;
+
+    const rateLimitPhone = (validatedData.shippingAddress.phone || validatedData.guestPhone || '').trim();
+    if (rateLimitPhone) {
+      const phoneLimit = await rateLimit(
+        `create-order:phone:${rateLimitPhone}`,
+        ORDER_RATE_LIMIT_PHONE_MAX,
+        ORDER_RATE_LIMIT_PHONE_WINDOW_MS
+      );
+      if (phoneLimit.unavailable) {
+        if (process.env.NODE_ENV === 'production') {
+          return errorResponse('Service temporarily unavailable. Please try again later.');
+        }
+        console.warn('[createOrder] Rate limit store unavailable in non-production; continuing checkout.');
+      } else if (!phoneLimit.success) {
+        return errorResponse('Too many order attempts for this phone number. Please try again later.');
+      }
+    }
 
     const rawCoords = validatedData.shippingAddress.coordinates;
     if (rawCoords && !isValidCoordinatePair(rawCoords.lat, rawCoords.lng)) {
@@ -384,8 +478,10 @@ export async function createOrder(
       session = null;
     }
 
-    const sessionUser = session?.user as { id?: string; email?: string; role?: string } | undefined;
-    if (sessionUser?.id) {
+    const sessionUser = session?.user as
+      | { id?: string; email?: string; role?: string; revoked?: boolean }
+      | undefined;
+    if (sessionUser?.id && !sessionUser.revoked) {
       if (payload.userId && payload.userId !== sessionUser.id) {
         return errorResponse('Unauthorized: Session user mismatch.');
       }
@@ -504,7 +600,13 @@ export async function createOrder(
           return errorResponse('Invalid or expired promotional coupon code.');
         }
         const preSubtotal = orderItems.reduce((acc, curr) => acc + curr.price * curr.quantity, 0);
-        const couponCheck = validateCouponRules(mockCoupon, preSubtotal, mockProducts, true);
+        const couponCheck = validateCouponRules(
+          mockCoupon,
+          preSubtotal,
+          mockProducts,
+          true,
+          authoritativeUserId
+        );
         if (!couponCheck.valid) {
           return errorResponse(couponCheck.message || 'Promotional coupon is not eligible for this order.');
         }
@@ -521,7 +623,10 @@ export async function createOrder(
       const requiresOtp = pricing.totalAmount > COD_MAX_LIMIT_WITHOUT_OTP;
       if (requiresOtp) {
         const phoneToVerify = validatedData.shippingAddress.phone || validatedData.guestPhone || '';
-        const otpConsume = consumeCodOtpToken(validatedData.codOtpToken, phoneToVerify);
+        const otpConsume = await consumeCodOtpTokenPersistent(
+          validatedData.codOtpToken,
+          phoneToVerify
+        );
         if (!otpConsume.valid) {
           return errorResponse('Phone verification required for Cash on Delivery orders over PKR 10,000.');
         }
@@ -554,16 +659,19 @@ export async function createOrder(
       }
 
       const currentYear = new Date().getFullYear();
-      const randomHex = Math.floor(1000 + Math.random() * 9000);
-      const orderNumber = `OX-${currentYear}-${randomHex}`;
+      const existingOrderNumbers = new Set(MockDb.getAllOrders().map((o) => o.orderNumber));
+      let orderNumber = generateCryptoOrderNumber(currentYear);
+      for (let attempt = 0; attempt < 10 && existingOrderNumbers.has(orderNumber); attempt++) {
+        orderNumber = generateCryptoOrderNumber(currentYear);
+      }
 
       const city = validatedData.shippingAddress.city.toLowerCase();
       const courier = city.includes('lahore') || city.includes('karachi') ? Courier.TCS : Courier.LEOPARDS;
-      const trackingNumber = `TCS-${Math.floor(10000000 + Math.random() * 90000000)}`;
+      const trackingNumber = generateCryptoTrackingNumber();
 
       const newOrder = MockDb.createOrder({
         orderNumber,
-        userId: authoritativeUserId || payload.userId || 'guest',
+        userId: authoritativeUserId || null,
         guestEmail: validatedData.guestEmail || '',
         guestPhone: validatedGuestPhone || '',
         orderItems,
@@ -788,7 +896,13 @@ export async function createOrder(
         isFirstOrder = previousOrdersCount === 0;
       }
 
-      const couponCheck = validateCouponRules(couponDoc, subtotal, products, isFirstOrder);
+      const couponCheck = validateCouponRules(
+        couponDoc,
+        subtotal,
+        products,
+        isFirstOrder,
+        authoritativeUserId
+      );
       if (!couponCheck.valid) {
         return errorResponse(couponCheck.message || 'Promotional coupon is not eligible for this order.');
       }
@@ -808,29 +922,34 @@ export async function createOrder(
 
     if (requiresOtp) {
       const phoneToVerify = validatedData.shippingAddress.phone || validatedData.guestPhone || '';
-      const otpConsume = consumeCodOtpToken(validatedData.codOtpToken, phoneToVerify);
+      const otpConsume = await consumeCodOtpTokenPersistent(
+        validatedData.codOtpToken,
+        phoneToVerify
+      );
       if (!otpConsume.valid) {
         return errorResponse('Phone verification required for Cash on Delivery orders over PKR 10,000.');
       }
       consumedOtpJti = otpConsume.jti;
     }
 
-    // 6. Generate Order Number: OX-YYYY-XXXX
+    // 6. Generate Order Number: OX-YYYY-XXXX & Courier Tracking
     const currentYear = new Date().getFullYear();
-    const randomHex = Math.floor(1000 + Math.random() * 9000);
-    const orderNumber = `OX-${currentYear}-${randomHex}`;
 
     // 7. Determine Courier based on region
     const city = validatedData.shippingAddress.city.toLowerCase();
     const courier = city.includes('lahore') || city.includes('karachi') ? Courier.TCS : Courier.LEOPARDS;
 
-    const trackingNumber = `TCS-${Math.floor(10000000 + Math.random() * 90000000)}`;
+    const trackingNumber = generateCryptoTrackingNumber();
 
     // 8. Reserve Capacity, Atomically Decrement Stock FIRST, Then Create Order & Usage
-    return await executeWithOptionalTransaction(async (dbSession) => {
-      if (!dbSession || !dbSession.inTransaction()) {
-        throw new Error('Active MongoDB transaction session is required for order creation.');
-      }
+    const MAX_ORDER_NUMBER_RETRIES = 5;
+    for (let orderNumAttempt = 0; orderNumAttempt < MAX_ORDER_NUMBER_RETRIES; orderNumAttempt++) {
+      const orderNumber = generateCryptoOrderNumber(currentYear);
+      try {
+        return await executeWithOptionalTransaction(async (dbSession) => {
+          if (!dbSession || !dbSession.inTransaction()) {
+            throw new Error('Active MongoDB transaction session is required for order creation.');
+          }
 
       // 8a. Atomic Global Coupon Capacity Reservation
       if (appliedCouponDoc) {
@@ -850,7 +969,7 @@ export async function createOrder(
         );
 
         if (!reservedCoupon) {
-          throw new Error('Promotional coupon usage limit has been reached.');
+          throw new AppError('Promotional coupon usage limit has been reached.');
         }
       }
 
@@ -875,7 +994,7 @@ export async function createOrder(
         }
 
         if (!updatedProduct) {
-          throw new Error(
+          throw new AppError(
             `Insufficient stock for "${target.name}" (Size: ${target.size}${target.color ? `, Color: ${target.color}` : ''}). Another order may have claimed the remaining units.`
           );
         }
@@ -947,7 +1066,15 @@ export async function createOrder(
         requiresOtp,
         ...(guestAccessToken ? { guestAccessToken } : {}),
       });
-    });
+        });
+      } catch (txErr: unknown) {
+        if (isOrderNumberDuplicateKeyError(txErr) && orderNumAttempt < MAX_ORDER_NUMBER_RETRIES - 1) {
+          continue;
+        }
+        throw txErr;
+      }
+    }
+    return errorResponse('Unable to generate a unique order number. Please try again.');
   } catch (error: unknown) {
     if (cleanIdempotencyKey && isIdempotencyDuplicateKeyError(error) && typeof Order.findOne === 'function') {
       try {
@@ -978,7 +1105,7 @@ export async function createOrder(
         // Fall through to handleActionError if lookup also fails
       }
     }
-    releaseCodOtpToken(consumedOtpJti);
+    await releaseCodOtpTokenPersistent(consumedOtpJti);
     return handleActionError(error);
   }
 }
@@ -1039,7 +1166,12 @@ export async function getOrderById(
       return successResponse(orderObj);
     }
 
-    if (canUseMockDatabase()) {
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      isApprovedMockEnvironment() &&
+      !isDatabaseConnected() &&
+      canUseMockDatabase()
+    ) {
       const session = await getServerSession(authOptions).catch(() => null);
       if (isElevatedAdminRole((session?.user as { role?: string } | undefined)?.role)) {
         return successResponse(orderObj);
@@ -1049,10 +1181,10 @@ export async function getOrderById(
     // 3. Customer Session Ownership Verification
     const session = await getServerSession(authOptions).catch(() => null);
     const sessionUser = session?.user as
-      | { id?: string; email?: string; role?: string; isEmailVerified?: boolean }
+      | { id?: string; email?: string; role?: string; isEmailVerified?: boolean; revoked?: boolean }
       | undefined;
 
-    if (!sessionUser) {
+    if (!sessionUser || sessionUser.revoked || !sessionUser.id) {
       return errorResponse(
         'Unauthenticated: Please sign in or provide a valid access token to view order details.'
       );
@@ -1081,13 +1213,23 @@ export async function trackOrder(
   verificationValue: string
 ): Promise<ActionResult<ITrackOrderDTO>> {
   try {
-    const headerList = await headers();
-    const ip = headerList.get('x-forwarded-for') || '127.0.0.1';
+    let ip = 'unknown';
+    try {
+      const headerList = await headers();
+      ip = extractClientIp(headerList);
+    } catch {
+      ip = '127.0.0.1';
+    }
     const normalizedOrderNum = orderNumber.trim().toUpperCase();
     const normalizedVerification = verificationValue.trim().toLowerCase();
 
     if (!normalizedOrderNum || !normalizedVerification) {
       return errorResponse('Order number and verification (email/phone) are required.');
+    }
+
+    const rl = await rateLimit(`track_order_${ip}`, 20, 60000);
+    if (!rl.success) {
+      return errorResponse('Too many order tracking requests. Please try again in a minute.');
     }
 
     await connectToDatabase();
@@ -1209,14 +1351,19 @@ export async function getUserOrders(userId: string): Promise<ActionResult<IOrder
       session = null;
     }
 
-    const sessionUser = session?.user as { id?: string; role?: string } | undefined;
-    if (!sessionUser) {
+    const sessionUser = session?.user as
+      | { id?: string; role?: string; revoked?: boolean }
+      | undefined;
+    if (!sessionUser || sessionUser.revoked || !sessionUser.id) {
       return errorResponse('Unauthenticated: Please sign in to view orders.');
     }
 
-    const isElevatedAdmin = isElevatedAdminRole(sessionUser.role);
-    if (!isElevatedAdmin && userId !== sessionUser.id) {
-      return errorResponse("Unauthorized: Cannot access another customer's orders.");
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (cleanUserId !== sessionUser.id) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse("Unauthorized: Cannot access another customer's orders.");
+      }
     }
 
     await connectToDatabase();
@@ -1226,12 +1373,16 @@ export async function getUserOrders(userId: string): Promise<ActionResult<IOrder
         return errorResponse('Database connection unavailable.');
       }
       const mockOrders = MockDb.getAllOrders().filter(
-        (o) => o.userId?.toString() === userId
+        (o) => o.userId?.toString() === cleanUserId
       );
       return successResponse(mockOrders);
     }
 
-    const orders = await Order.find({ userId: new Types.ObjectId(userId) })
+    if (!Types.ObjectId.isValid(cleanUserId)) {
+      return errorResponse('Invalid user identifier.');
+    }
+
+    const orders = await Order.find({ userId: new Types.ObjectId(cleanUserId) })
       .sort({ createdAt: -1 })
       .lean();
     return successResponse(JSON.parse(JSON.stringify(orders)));
@@ -1281,13 +1432,16 @@ export async function getAllOrders(filters?: {
       query.paymentStatus = filters.paymentStatus;
     }
     if (filters?.search) {
-      const regex = new RegExp(filters.search.trim(), 'i');
-      query.$or = [
-        { orderNumber: regex },
-        { 'shippingAddress.fullName': regex },
-        { 'shippingAddress.phone': regex },
-        { trackingNumber: regex },
-      ];
+      const escapedSearch = escapeRegex(filters.search);
+      if (escapedSearch) {
+        const regex = new RegExp(escapedSearch, 'i');
+        query.$or = [
+          { orderNumber: regex },
+          { 'shippingAddress.fullName': regex },
+          { 'shippingAddress.phone': regex },
+          { trackingNumber: regex },
+        ];
+      }
     }
 
     const orders = await Order.find(query)
@@ -1302,20 +1456,24 @@ export async function getAllOrders(filters?: {
 
 export async function archiveOrder(orderId: string): Promise<ActionResult<IOrder>> {
   try {
-    const auth = await verifyDepartmentAuth();
-    if (!auth.authorized || !isElevatedAdminRole(auth.role)) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return errorResponse(auth.error || 'Unauthorized: Administrative clearance required to archive orders.');
     }
 
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot archive order.');
       }
       const updated = MockDb.archiveOrder(orderId);
       if (!updated) return errorResponse('Order not found.');
       return successResponse(updated, 'Order archived successfully.');
+    }
+
+    if (!Types.ObjectId.isValid(orderId)) {
+      return errorResponse('Invalid order ID.');
     }
 
     const order = await Order.findByIdAndUpdate(
@@ -1336,20 +1494,24 @@ export async function archiveOrder(orderId: string): Promise<ActionResult<IOrder
 
 export async function unarchiveOrder(orderId: string): Promise<ActionResult<IOrder>> {
   try {
-    const auth = await verifyDepartmentAuth();
-    if (!auth.authorized || !isElevatedAdminRole(auth.role)) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return errorResponse(auth.error || 'Unauthorized: Administrative clearance required to restore orders.');
     }
 
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot restore order.');
       }
       const updated = MockDb.unarchiveOrder(orderId);
       if (!updated) return errorResponse('Order not found.');
       return successResponse(updated, 'Order restored / unarchived successfully.');
+    }
+
+    if (!Types.ObjectId.isValid(orderId)) {
+      return errorResponse('Invalid order ID.');
     }
 
     const order = await Order.findByIdAndUpdate(
@@ -1367,6 +1529,18 @@ export async function unarchiveOrder(orderId: string): Promise<ActionResult<IOrd
     return handleActionError(error);
   }
 }
+
+const updateOrderStatusInputSchema = z
+  .object({
+    status: z.nativeEnum(OrderStatus).optional(),
+    paymentStatus: z.nativeEnum(PaymentStatus).optional(),
+    trackingNumber: z.string().trim().min(1).max(100).optional(),
+    courier: z.nativeEnum(Courier).optional(),
+  })
+  .strict()
+  .refine((obj) => Object.keys(obj).length > 0, {
+    message: 'At least one valid order update field is required.',
+  });
 
 export async function updateOrderStatus(
   orderId: string,
@@ -1387,15 +1561,48 @@ export async function updateOrderStatus(
       return errorResponse(auth.error || 'Unauthorized: Orders update clearance required.');
     }
 
+    if (typeof orderId !== 'string' || !orderId.trim()) {
+      return errorResponse('Invalid order ID.');
+    }
+
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      return errorResponse('Invalid order update payload.');
+    }
+
+    const parsedUpdates = updateOrderStatusInputSchema.safeParse(updates);
+    if (!parsedUpdates.success) {
+      return errorResponse('Invalid order update fields or unsupported keys provided.');
+    }
+
+    const cleanUpdates: {
+      status?: OrderStatus;
+      paymentStatus?: PaymentStatus;
+      trackingNumber?: string;
+      courier?: Courier;
+    } = {
+      ...(parsedUpdates.data.status !== undefined ? { status: parsedUpdates.data.status } : {}),
+      ...(parsedUpdates.data.paymentStatus !== undefined
+        ? { paymentStatus: parsedUpdates.data.paymentStatus }
+        : {}),
+      ...(parsedUpdates.data.trackingNumber !== undefined
+        ? { trackingNumber: parsedUpdates.data.trackingNumber }
+        : {}),
+      ...(parsedUpdates.data.courier !== undefined ? { courier: parsedUpdates.data.courier } : {}),
+    };
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot update order status.');
       }
-      const updated = MockDb.updateOrderStatus(orderId, updates);
+      const updated = MockDb.updateOrderStatus(orderId, cleanUpdates);
       if (!updated) return errorResponse('Order not found.');
       return successResponse(updated);
+    }
+
+    if (!Types.ObjectId.isValid(orderId)) {
+      return errorResponse('Invalid order ID.');
     }
 
     const txResult = await executeWithOptionalTransaction(async (dbSession) => {
@@ -1404,8 +1611,8 @@ export async function updateOrderStatus(
       }
 
       // Idempotent Restocking: only restock if not already restocked
-      let restockedOrderDoc: any = null;
-      if (updates.status === OrderStatus.CANCELLED || updates.status === OrderStatus.RETURNED) {
+      let restockedOrderDoc: unknown = null;
+      if (cleanUpdates.status === OrderStatus.CANCELLED || cleanUpdates.status === OrderStatus.RETURNED) {
         const orderDoc = await Order.findById(orderId).session(dbSession).lean();
         if (!orderDoc) {
           return errorResponse('Order not found.');
@@ -1443,7 +1650,7 @@ export async function updateOrderStatus(
             );
 
             if (error || !resolved) {
-              throw new Error(error || `Cannot identify variant for product "${product.name}".`);
+              throw new AppError(error || `Cannot identify variant for product "${product.name}".`);
             }
 
             itemsToRestock.push({
@@ -1458,7 +1665,7 @@ export async function updateOrderStatus(
           // Phase 2: Atomically claim isRestocked flag BEFORE incrementing stock to prevent double-restocking
           restockedOrderDoc = await Order.findOneAndUpdate(
             { _id: orderId, isRestocked: { $ne: true } },
-            { $set: { ...updates, isRestocked: true, restockedAt: new Date() } },
+            { $set: { ...cleanUpdates, isRestocked: true, restockedAt: new Date() } },
             { session: dbSession, returnDocument: 'after' }
           ).lean();
 
@@ -1494,7 +1701,7 @@ export async function updateOrderStatus(
         if (!restockedOrderDoc) {
           restockedOrderDoc = await Order.findByIdAndUpdate(
             orderId,
-            { $set: { ...updates, isRestocked: true, restockedAt: orderDoc.restockedAt || new Date() } },
+            { $set: { ...cleanUpdates, isRestocked: true, restockedAt: orderDoc.restockedAt || new Date() } },
             { session: dbSession, returnDocument: 'after' }
           ).lean();
         }
@@ -1507,7 +1714,7 @@ export async function updateOrderStatus(
         restockedOrderDoc ||
         (await Order.findByIdAndUpdate(
           orderId,
-          { $set: updates },
+          { $set: cleanUpdates },
           { session: dbSession, returnDocument: 'after' }
         ).lean());
 
@@ -1524,7 +1731,7 @@ export async function updateOrderStatus(
 
     const updatedOrder = txResult.data;
 
-    if (updates.status === OrderStatus.DELIVERED) {
+    if (cleanUpdates.status === OrderStatus.DELIVERED) {
       const targetUserId = (updatedOrder as unknown as { userId?: unknown }).userId;
       if (targetUserId) {
         try {
@@ -1536,34 +1743,38 @@ export async function updateOrderStatus(
     }
 
     // Auto-trigger customer notification only after transaction commits cleanly
-    if (updates.status) {
+    // Only emit notifications for registered users (never create shared 'guest' notifications)
+    if (cleanUpdates.status) {
       try {
         const orderNum = (updatedOrder as unknown as { orderNumber?: string }).orderNumber || 'Order';
         const rawUserId = (updatedOrder as unknown as { userId?: unknown }).userId;
-        const targetUserId = rawUserId ? rawUserId.toString() : 'guest';
-        const shipAddr = (updatedOrder as unknown as { shippingAddress?: { fullName?: string } }).shippingAddress;
-        const custName = shipAddr?.fullName || 'Customer';
+        const targetUserId = rawUserId ? rawUserId.toString() : '';
 
-        let notifTitle = `Order ${updates.status} - OX Shoes`;
-        let notifMessage = `Hello ${custName}, your order ${orderNum} status is now ${updates.status}.`;
+        if (targetUserId && Types.ObjectId.isValid(targetUserId)) {
+          const shipAddr = (updatedOrder as unknown as { shippingAddress?: { fullName?: string } }).shippingAddress;
+          const custName = shipAddr?.fullName || 'Customer';
 
-        if (updates.status === OrderStatus.SHIPPED) {
-          notifTitle = `Order ${orderNum} Dispatched! 🚚`;
-          notifMessage = `Hello ${custName}, your order ${orderNum} is Shipped via ${(updatedOrder as unknown as { courier?: string }).courier || 'TCS'} with tracking #${(updatedOrder as unknown as { trackingNumber?: string }).trackingNumber || 'assigned'}.`;
-        } else if (updates.status === OrderStatus.DELIVERED) {
-          notifTitle = `Order ${orderNum} Delivered! 🎉`;
-          notifMessage = `Hello ${custName}, your order ${orderNum} is Delivered. Thank you for choosing OX Shoes Pakistan!`;
+          let notifTitle = `Order ${updates.status} - OX Shoes`;
+          let notifMessage = `Hello ${custName}, your order ${orderNum} status is now ${updates.status}.`;
+
+          if (updates.status === OrderStatus.SHIPPED) {
+            notifTitle = `Order ${orderNum} Dispatched! 🚚`;
+            notifMessage = `Hello ${custName}, your order ${orderNum} is Shipped via ${(updatedOrder as unknown as { courier?: string }).courier || 'TCS'} with tracking #${(updatedOrder as unknown as { trackingNumber?: string }).trackingNumber || 'assigned'}.`;
+          } else if (updates.status === OrderStatus.DELIVERED) {
+            notifTitle = `Order ${orderNum} Delivered! 🎉`;
+            notifMessage = `Hello ${custName}, your order ${orderNum} is Delivered. Thank you for choosing OX Shoes Pakistan!`;
+          }
+
+          await Notification.create({
+            userId: targetUserId,
+            title: notifTitle,
+            message: notifMessage,
+            type: NotificationType.ORDER_UPDATE,
+            link: `/track?order=${orderNum}`,
+            isRead: false,
+            createdAt: new Date(),
+          });
         }
-
-        await Notification.create({
-          userId: targetUserId,
-          title: notifTitle,
-          message: notifMessage,
-          type: NotificationType.ORDER_UPDATE,
-          link: `/track?order=${orderNum}`,
-          isRead: false,
-          createdAt: new Date(),
-        });
       } catch (e) {
         console.warn('[OX Notifications] Auto-create notification error:', e);
       }
@@ -1598,17 +1809,10 @@ export async function verifyInvoiceToken(
     let ip = '127.0.0.1';
     try {
       const headerList = await headers();
-      const forwarded = headerList.get('x-forwarded-for');
-      const realIp = headerList.get('x-real-ip') || headerList.get('cf-connecting-ip');
-      if (forwarded) {
-        ip = forwarded.split(',')[0].trim();
-      } else if (realIp) {
-        ip = realIp.trim();
-      }
+      ip = extractClientIp(headerList);
     } catch {
       // In CLI test execution outside HTTP request context, default to 127.0.0.1
     }
-    // Sanitize IP key to prevent key injection attacks
     const safeIpKey = ip.replace(/[^a-zA-Z0-9_.:-]/g, '_');
     const rateLimitResult = await rateLimit(`verify_inv_${safeIpKey}`, 20, 60000);
     if (!rateLimitResult.success) {
@@ -1617,15 +1821,21 @@ export async function verifyInvoiceToken(
 
     await connectToDatabase();
 
-    let foundOrder: any = null;
+    let foundOrder: { orderNumber?: string; verificationToken?: string } | null = null;
 
     if (isDatabaseConnected()) {
       // Direct indexed lookup by persisted verificationToken ONLY (O(1) query)
-      foundOrder = await Order.findOne({ verificationToken: cleanToken }).select('orderNumber').lean();
+      foundOrder = (await Order.findOne({ verificationToken: cleanToken })
+        .select('orderNumber')
+        .lean()) as { orderNumber?: string } | null;
     } else if (canUseMockDatabase()) {
       // Intentional offline local/test MockDb lookup
       const mockOrders = MockDb.getAllOrders();
-      foundOrder = mockOrders.find((o: any) => o.verificationToken === cleanToken);
+      foundOrder =
+        mockOrders.find(
+          (o) =>
+            (o as unknown as { verificationToken?: string }).verificationToken === cleanToken
+        ) || null;
     } else {
       return errorResponse('Database connection unavailable.');
     }

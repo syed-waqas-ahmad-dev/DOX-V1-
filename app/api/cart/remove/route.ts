@@ -1,12 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { canUseMockDatabase, connectToDatabase } from '@/lib/db/connect';
+import { apiErrorResponse } from '@/lib/api-error';
+import { Types } from 'mongoose';
+import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Cart } from '@/models/Cart';
 import { resolveCartIdentity, attachGuestCartCookie } from '@/lib/cart-session';
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { userId: providedUserId, productId, size } = body;
+    const body = (await req.json().catch(() => ({}))) as {
+      userId?: unknown;
+      productId?: unknown;
+      size?: unknown;
+    };
+    const providedUserId = typeof body.userId === 'string' ? body.userId : null;
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+    const size = typeof body.size === 'string' && body.size.trim() ? body.size.trim().slice(0, 30) : undefined;
 
     if (!productId) {
       return NextResponse.json(
@@ -18,8 +26,8 @@ export async function POST(req: NextRequest) {
     const { userId, newGuestCookieId, unauthorizedResponse } = await resolveCartIdentity(req, providedUserId);
     if (unauthorizedResponse) return unauthorizedResponse;
 
-    const conn = await connectToDatabase();
-    if (!conn) {
+    await connectToDatabase();
+    if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return NextResponse.json(
           { success: false, error: 'Database connection unavailable.' },
@@ -31,6 +39,13 @@ export async function POST(req: NextRequest) {
         message: 'Removed from cart (mock mode)',
       });
       return attachGuestCartCookie(res, newGuestCookieId);
+    }
+
+    if (!Types.ObjectId.isValid(productId)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid product ID format.' },
+        { status: 400 }
+      );
     }
 
     const filter: Record<string, unknown> = { userId, productId };
@@ -46,7 +61,9 @@ export async function POST(req: NextRequest) {
     });
     return attachGuestCartCookie(res, newGuestCookieId);
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to remove item from cart';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/cart/remove',
+      publicMessage: 'Failed to remove item from cart.',
+    });
   }
 }

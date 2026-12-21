@@ -8,8 +8,8 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { UserRole } from '@/types';
-import { verifyDepartmentAuth, isElevatedAdminRole } from '@/lib/auth-guard';
+import { verifyElevatedAdminAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
 import { connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Order } from '@/models/Order';
 import { Types } from 'mongoose';
@@ -19,8 +19,8 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: NextRequest) {
   try {
     // 1. Authentication & RBAC Check
-    const auth = await verifyDepartmentAuth();
-    if (!auth.authorized || !isElevatedAdminRole(auth.role)) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return NextResponse.json(
         { success: false, error: auth.error || 'Forbidden: Administrative privileges required.' },
         { status: auth.userId ? 403 : 401 }
@@ -76,10 +76,9 @@ export async function POST(req: NextRequest) {
       order,
     });
   } catch (error: unknown) {
-    const errorMessage = error instanceof Error ? error.message : 'Failed to unarchive order';
-    return NextResponse.json(
-      { success: false, error: errorMessage },
-      { status: 500 }
-    );
+    return apiErrorResponse(error, {
+      route: 'POST /api/admin/orders/unarchive',
+      publicMessage: 'Failed to unarchive order.',
+    });
   }
 }

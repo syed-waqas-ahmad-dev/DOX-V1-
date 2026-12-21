@@ -1,12 +1,19 @@
 /**
  * @file lib/guest-order-token.ts
  * @description Cryptographically signed short-lived tokens for guest order verification
- * and COD OTP verification tokens. Uses HMAC-SHA256 with constant-time equality checks.
+ * and COD OTP verification tokens. Uses HMAC-SHA256 with constant-time equality checks
+ * and persistent MongoDB JTI replay prevention.
  * Strict TypeScript: ZERO `any`.
  */
 
 import crypto from 'crypto';
-import { canUseMockDatabase } from '@/lib/db/connect';
+import {
+  canUseMockDatabase,
+  connectToDatabase,
+  isDatabaseConfigured,
+  isDatabaseConnected,
+} from '@/lib/db/connect';
+import { ConsumedToken } from '@/models/ConsumedToken';
 
 const GUEST_ORDER_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const COD_OTP_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
@@ -168,17 +175,10 @@ function parseVerifiedCodOtpPayload(
   }
 }
 
-/**
- * Verifies that a COD OTP token is valid, unconsumed, unexpired, and belongs to the given phone number.
- */
 export function verifyCodOtpToken(token: string | undefined | null, expectedPhone: string): boolean {
   return parseVerifiedCodOtpPayload(token, expectedPhone) !== null;
 }
 
-/**
- * Atomically verifies and reserves a COD OTP token for single-use consumption.
- * Prevents concurrent or sequential replay of the same OTP token across orders.
- */
 export function consumeCodOtpToken(
   token: string | undefined | null,
   expectedPhone: string
@@ -191,12 +191,67 @@ export function consumeCodOtpToken(
   return { valid: true, jti: payload.jti };
 }
 
-/**
- * Releases a reserved COD OTP token `jti` if the order failed before persistence,
- * allowing the customer to fix a transient error without re-requesting SMS OTP.
- */
 export function releaseCodOtpToken(jti: string | undefined | null): void {
   if (jti) {
     usedCodOtpJtis.delete(jti);
+  }
+}
+
+/**
+ * Atomically verifies and reserves a COD OTP token in MongoDB (`ConsumedToken`)
+ * so tokens cannot be replayed across Vercel serverless instances.
+ */
+export async function consumeCodOtpTokenPersistent(
+  token: string | undefined | null,
+  expectedPhone: string
+): Promise<{ valid: boolean; jti?: string }> {
+  const payload = parseVerifiedCodOtpPayload(token, expectedPhone);
+  if (!payload || !payload.jti) {
+    return { valid: false };
+  }
+
+  if (isDatabaseConfigured()) {
+    try {
+      await connectToDatabase();
+      if (!isDatabaseConnected()) {
+        return { valid: false };
+      }
+
+      await ConsumedToken.create({
+        jti: payload.jti,
+        purpose: 'cod_otp',
+        expiresAt: new Date(payload.exp),
+      });
+      usedCodOtpJtis.set(payload.jti, payload.exp);
+      return { valid: true, jti: payload.jti };
+    } catch {
+      // Duplicate key (E11000) or DB error -> fail closed
+      return { valid: false };
+    }
+  }
+
+  if (!canUseMockDatabase()) {
+    return { valid: false };
+  }
+
+  usedCodOtpJtis.set(payload.jti, payload.exp);
+  return { valid: true, jti: payload.jti };
+}
+
+/**
+ * Releases a persisted JTI reservation if pre-persistence order checks fail.
+ */
+export async function releaseCodOtpTokenPersistent(jti: string | undefined | null): Promise<void> {
+  if (!jti) return;
+  usedCodOtpJtis.delete(jti);
+  if (isDatabaseConfigured()) {
+    try {
+      await connectToDatabase();
+      if (isDatabaseConnected()) {
+        await ConsumedToken.deleteOne({ jti });
+      }
+    } catch {
+      // Best-effort cleanup
+    }
   }
 }

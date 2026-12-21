@@ -1,15 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cloudinary, isCloudinaryConfigured } from '@/lib/cloudinary';
 import { verifyDepartmentAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
+import { isReadableFileEntry, validateUploadedImageBuffer } from '@/lib/image-validation';
 import { Department } from '@/types';
 
 /**
  * @file app/api/upload/route.ts
  * @description Secure server-side image upload handler using Cloudinary Signed Uploads.
- * Enforces strict authorization, folder sanitization, and file integrity checks.
+ * Enforces strict authorization, folder sanitization, and binary magic-byte file integrity checks.
+ * Strict TypeScript: ZERO `any`.
  */
 
 export const runtime = 'nodejs';
+
+const MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
+
+function sanitizeCloudinaryFolder(rawFolder: unknown): string {
+  if (typeof rawFolder !== 'string') return 'ox_products';
+  const cleaned = rawFolder
+    .replace(/\.\./g, '')
+    .replace(/[^a-zA-Z0-9_\-\/]/g, '')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .slice(0, 100);
+  return cleaned || 'ox_products';
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -23,7 +39,7 @@ export async function POST(req: NextRequest) {
     if (!auth.authorized) {
       return NextResponse.json(
         { error: auth.error || 'Unauthorized: Product write clearance required.' },
-        { status: 403 }
+        { status: auth.userId ? 403 : 401 }
       );
     }
 
@@ -31,50 +47,53 @@ export async function POST(req: NextRequest) {
     if (!isCloudinaryConfigured()) {
       console.error('[CLOUDINARY CONFIG ERROR] Server environment variables are incomplete.');
       return NextResponse.json(
-        { error: 'Cloudinary server configuration incomplete. Please verify CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET on hosting environment.' },
+        {
+          error:
+            'Cloudinary server configuration incomplete. Please verify CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET on hosting environment.',
+        },
         { status: 500 }
       );
     }
 
     // 3. Parse FormData
     const formData = await req.formData();
-    const file = formData.get('file') as File | null;
-    const rawFolder = (formData.get('folder') as string) || 'ox_products';
+    const rawFile = formData.get('file');
+    const folder = sanitizeCloudinaryFolder(formData.get('folder'));
 
-    if (!file) {
-      return NextResponse.json({ error: 'No file provided.' }, { status: 400 });
+    if (!isReadableFileEntry(rawFile)) {
+      return NextResponse.json({ error: 'No valid image file provided.' }, { status: 400 });
     }
 
-    // Sanitize folder path (allow only alphanumeric, underscores, hyphens, and slashes)
-    const folder = rawFolder.replace(/[^a-zA-Z0-9_\-\/]/g, '').replace(/\/+/g, '/').slice(0, 100) || 'ox_products';
-
-    // 4. Basic File Validation
-    const MAX_SIZE = 10 * 1024 * 1024; // 10MB
-    if (file.size > MAX_SIZE) {
+    if (rawFile.size > MAX_UPLOAD_SIZE_BYTES) {
       return NextResponse.json(
         { error: 'File size exceeds 10MB limit.' },
-        { status: 400 }
+        { status: 413 }
       );
     }
 
-    const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/avif'];
-    if (!ALLOWED_TYPES.includes(file.type)) {
-      return NextResponse.json(
-        { error: 'Invalid file type. Only JPEG, PNG, WebP, and AVIF images are allowed.' },
-        { status: 400 }
-      );
-    }
-
-    // 5. Convert File to Buffer
-    const arrayBuffer = await file.arrayBuffer();
+    // 4. Convert File to Buffer and validate magic bytes (blocks SVG/HTML/JS polyglots)
+    const arrayBuffer = await rawFile.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
-    // 6. Secure Signed Upload via SDK
+    const validation = validateUploadedImageBuffer(
+      { name: rawFile.name, type: rawFile.type, size: buffer.length },
+      buffer,
+      MAX_UPLOAD_SIZE_BYTES
+    );
+
+    if (!validation.valid) {
+      return NextResponse.json(
+        { error: validation.error || 'Invalid image file. Only JPG, PNG, WebP, and AVIF images are allowed.' },
+        { status: 400 }
+      );
+    }
+
+    // 5. Secure Signed Upload via SDK (strictly resource_type: 'image')
     return new Promise<NextResponse>((resolve) => {
       const uploadStream = cloudinary.uploader.upload_stream(
         {
           folder,
-          resource_type: 'auto',
+          resource_type: 'image',
         },
         (error, result) => {
           if (error) {
@@ -82,7 +101,7 @@ export async function POST(req: NextRequest) {
             const httpCode = typeof errObj.http_code === 'number' ? errObj.http_code : undefined;
             const rawMessage = error?.message || 'Empty response received from Cloudinary API';
             const errorName = error?.name || 'CloudinaryError';
-            
+
             const headers = (errObj.headers || {}) as Record<string, unknown>;
             const xCldError =
               (typeof errObj.x_cld_error === 'string' ? errObj.x_cld_error : undefined) ||
@@ -95,17 +114,14 @@ export async function POST(req: NextRequest) {
               x_cld_error: xCldError,
               folder,
             });
-            
-            let userFacingMessage = `Cloudinary upload failed (HTTP ${httpCode || 'unknown'}): ${rawMessage}`;
-            if (xCldError) {
-              userFacingMessage += ` [Detail: ${xCldError}]`;
-            }
 
             return resolve(
-              NextResponse.json(
-                { error: userFacingMessage },
-                { status: httpCode || 500 }
-              )
+              apiErrorResponse(error, {
+                route: 'POST /api/upload:cloudinary',
+                publicMessage: 'Image upload failed. Please try again.',
+                status: httpCode || 500,
+                includeSuccess: false,
+              })
             );
           }
 
@@ -121,7 +137,7 @@ export async function POST(req: NextRequest) {
 
       uploadStream.end(buffer);
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[UPLOAD ROUTE ERROR]', error);
     return NextResponse.json(
       { error: 'Internal server error during image upload.' },

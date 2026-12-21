@@ -7,6 +7,16 @@
 import { ZodError } from 'zod';
 import { errorResponse, type ActionResult } from './response';
 
+export class AppError extends Error {
+  public readonly fieldErrors?: Record<string, string[]>;
+
+  constructor(message: string, fieldErrors?: Record<string, string[]>) {
+    super(message);
+    this.name = 'AppError';
+    this.fieldErrors = fieldErrors;
+  }
+}
+
 export function handleActionError<T = never>(error: unknown): ActionResult<T> {
   if (error instanceof ZodError) {
     const fieldErrors: Record<string, string[]> = {};
@@ -20,9 +30,10 @@ export function handleActionError<T = never>(error: unknown): ActionResult<T> {
     return errorResponse<T>('Validation failed. Please correct the highlighted fields.', fieldErrors);
   }
 
-  if (error instanceof Error) {
-    return errorResponse<T>(error.message);
+  if (error instanceof AppError) {
+    return errorResponse<T>(error.message, error.fieldErrors);
   }
 
+  console.error('[ActionError] Unhandled internal error:', error);
   return errorResponse<T>('An unexpected error occurred. Please try again.');
 }

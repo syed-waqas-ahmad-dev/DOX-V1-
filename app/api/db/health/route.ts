@@ -1,10 +1,13 @@
 /**
  * @file app/api/db/health/route.ts
- * @description API endpoint to check MongoDB Atlas connection status and pool statistics.
+ * @description API endpoint to check MongoDB Atlas connection status.
+ * Public callers receive only minimal liveness status; full pool, host,
+ * collection, and schema diagnostics require verified Super Admin authentication.
  * Strict TypeScript: ZERO `any`.
  */
 
 import { NextResponse } from 'next/server';
+import { verifySuperAdminAuth } from '@/lib/auth-guard';
 import {
   getConnectionState,
   connectToDatabase,
@@ -19,13 +22,19 @@ export async function GET() {
   let activeCollections: string[] = [];
   let connectionError: string | null = null;
 
+  const superAdmin = await verifySuperAdminAuth().catch(() => ({
+    authorized: false,
+    userId: null,
+    role: null,
+  }));
+
   if (isDatabaseConfigured()) {
     const start = Date.now();
     try {
       const conn = await connectToDatabase();
       latencyMs = Date.now() - start;
       canConnect = Boolean(conn && mongoose.connection.readyState === 1);
-      if (canConnect && mongoose.connection.db) {
+      if (superAdmin.authorized && canConnect && mongoose.connection.db) {
         const collections = await mongoose.connection.db.listCollections().toArray();
         activeCollections = collections.map((c) => c.name);
       } else if (!canConnect) {
@@ -38,6 +47,14 @@ export async function GET() {
   }
 
   const updatedState = getConnectionState();
+
+  if (!superAdmin.authorized) {
+    return NextResponse.json({
+      status: canConnect ? 'connected' : updatedState.status,
+      connectionError: canConnect ? null : 'Database connection unavailable',
+      timestamp: new Date().toISOString(),
+    });
+  }
 
   return NextResponse.json({
     status: canConnect ? 'connected' : updatedState.status,

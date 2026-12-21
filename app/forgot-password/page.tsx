@@ -2,7 +2,7 @@
 
 /**
  * @file app/forgot-password/page.tsx
- * @description Password recovery portal dispatching reset tokens via email/SMS.
+ * @description Password recovery portal dispatching single-use reset links via Resend email.
  * Strict TypeScript: ZERO `any`.
  */
 
@@ -12,22 +12,52 @@ import { Header } from '@/components/layout/Header';
 import { AnnouncementBar } from '@/components/layout/AnnouncementBar';
 import { Footer } from '@/components/layout/Footer';
 import { Logo } from '@/components/layout/Logo';
-import { Mail, ArrowLeft, CheckCircle2 } from 'lucide-react';
+import { Mail, ArrowLeft, CheckCircle2, AlertCircle } from 'lucide-react';
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState('');
   const [submitted, setSubmitted] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!email) return;
+    const cleanEmail = email.trim();
+    if (!cleanEmail || loading) return;
 
     setLoading(true);
-    setTimeout(() => {
+    setErrorMsg(null);
+    setStatusMessage(null);
+
+    try {
+      const response = await fetch('/api/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+
+      const data = (await response.json().catch(() => ({}))) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !data.success) {
+        setErrorMsg(data.error || 'Unable to process password recovery request right now.');
+        return;
+      }
+
+      setStatusMessage(
+        data.message ||
+          'If an account exists for that email address, password recovery instructions have been submitted for delivery.'
+      );
       setSubmitted(true);
+    } catch {
+      setErrorMsg('Network error while contacting recovery service. Please try again.');
+    } finally {
       setLoading(false);
-    }, 700);
+    }
   };
 
   return (
@@ -46,14 +76,25 @@ export default function ForgotPasswordPage() {
           </p>
         </div>
 
+        {errorMsg && (
+          <div
+            role="alert"
+            className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-center gap-2"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
         {submitted ? (
           <div className="bg-white p-6 sm:p-8 rounded-3xl border border-emerald-200 shadow-sm text-center space-y-4">
             <div className="h-14 w-14 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto">
               <CheckCircle2 className="h-8 w-8" />
             </div>
-            <h3 className="font-bold text-base text-neutral-950">Recovery Link Sent</h3>
+            <h3 className="font-bold text-base text-neutral-950">Recovery Request Submitted</h3>
             <p className="text-xs text-neutral-600 leading-relaxed">
-              We have dispatched password reset instructions to <strong className="text-neutral-950">{email}</strong>. Please check your inbox and spam folder.
+              {statusMessage ||
+                'If an account exists for that email address, password recovery instructions have been submitted for delivery. Please check your inbox and spam folder.'}
             </p>
             <Link
               href="/login"
@@ -74,7 +115,8 @@ export default function ForgotPasswordPage() {
                   placeholder="user@example.com"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-neutral-300 text-xs focus:outline-none focus:border-neutral-950"
+                  disabled={loading}
+                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-neutral-300 text-xs focus:outline-none focus:border-neutral-950 disabled:opacity-60"
                 />
               </div>
             </div>
@@ -82,7 +124,7 @@ export default function ForgotPasswordPage() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-3.5 rounded-full bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-black uppercase tracking-wider transition-colors shadow-md mt-2"
+              className="w-full py-3.5 rounded-full bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-black uppercase tracking-wider transition-colors shadow-md mt-2 disabled:opacity-60 disabled:cursor-not-allowed"
             >
               {loading ? 'Sending Link...' : 'Send Recovery Link'}
             </button>

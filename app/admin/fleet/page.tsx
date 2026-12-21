@@ -30,25 +30,26 @@ import { Department, UserRole } from '@/types';
 export default async function FleetDispatchPage() {
   const session = await getServerSession(authOptions);
 
-  if (!session?.user) {
+  if (!session?.user?.id || session.user.revoked) {
     redirect('/login');
   }
 
-  const role = session.user.role;
-  const isSuperOrAdmin = isElevatedAdminRole(role);
+  const auth = await verifyDepartmentAuth({
+    requiredDepartment: Department.DELIVERY,
+    requiredPermission: 'delivery:view',
+    allowElevatedAdmin: true,
+  });
+
+  if (!auth.authorized || !auth.userId || !auth.role) {
+    redirect('/admin?error=unauthorized');
+  }
+
+  const isSuperOrAdmin = isElevatedAdminRole(auth.role);
   let canManagePartners = isSuperOrAdmin;
   let canDispatchOrders = isSuperOrAdmin;
 
   if (!isSuperOrAdmin) {
-    if (role === UserRole.MANAGER || role === 'manager') {
-      const auth = await verifyDepartmentAuth({
-        requiredDepartment: Department.DELIVERY,
-        requiredPermission: 'delivery:view',
-      });
-      if (!auth.authorized || !auth.userId) {
-        redirect('/admin?error=unauthorized');
-      }
-
+    if (auth.role === UserRole.MANAGER) {
       await connectToDatabase();
       const userDoc = await User.findById(auth.userId).select('permissions').lean();
       const perms = Array.isArray(userDoc?.permissions) ? (userDoc.permissions as string[]) : [];

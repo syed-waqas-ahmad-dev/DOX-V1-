@@ -9,6 +9,7 @@
  * Strict TypeScript: ZERO `any`.
  */
 
+import crypto from 'node:crypto';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { User } from '@/models/User';
 import { Referral } from '@/models/Referral';
@@ -25,7 +26,7 @@ import { Types } from 'mongoose';
 import { revalidatePath } from 'next/cache';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
+import { verifyElevatedAdminAuth, verifyReferralsAuthorization } from '@/lib/auth-guard';
 import { completeReferralInternal, cancelReferralInternal } from '@/lib/services/referral.service';
 
 const APP_URL =
@@ -53,18 +54,26 @@ export async function generateMyReferralLink(
       session = null;
     }
 
-    const sessionUser = session?.user as { id?: string; email?: string; role?: string } | undefined;
+    const sessionUser = session?.user as { id?: string; email?: string; role?: string; revoked?: boolean } | undefined;
+
+    if (sessionUser?.revoked) {
+      return errorResponse('Unauthenticated: Session expired. Please sign in again.');
+    }
 
     let targetUserId = userId;
 
-    if (sessionUser) {
-      const isElevatedAdmin = isElevatedAdminRole(sessionUser.role);
-      if (userId && !isElevatedAdmin && userId !== sessionUser.id) {
-        return errorResponse("Unauthorized: Cannot inspect another customer's referral link.");
+    if (sessionUser?.id) {
+      let isElevatedAdmin = false;
+      if (userId && userId.trim() !== sessionUser.id) {
+        const elevatedAuth = await verifyElevatedAdminAuth();
+        if (!elevatedAuth.authorized) {
+          return errorResponse("Unauthorized: Cannot inspect another customer's referral link.");
+        }
+        isElevatedAdmin = true;
       }
       targetUserId = isElevatedAdmin && userId ? userId.trim() : sessionUser.id;
     } else {
-      if (userId && !providedCode) {
+      if (userId || !providedCode) {
         return errorResponse('Unauthenticated: Please sign in to view referral link.');
       }
     }
@@ -82,90 +91,88 @@ export async function generateMyReferralLink(
           if (user.referralCode && user.referralCode.trim()) {
             code = user.referralCode.trim().toUpperCase();
           } else {
-            // Generate a persistent unique referral code for user if missing
-            const hex = user._id ? user._id.toString().slice(-6).toUpperCase() : Math.random().toString(36).substring(2, 8).toUpperCase();
-            const newCode = `USR-${hex}`;
-            user.referralCode = newCode;
-            await user.save();
-            code = newCode;
+            const alnum = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+            const randomSuffix = () => {
+              let s = '';
+              for (let i = 0; i < 6; i++) s += alnum[crypto.randomInt(0, alnum.length)];
+              return s;
+            };
+            const initialHex = user._id
+              ? user._id.toString().slice(-6).toUpperCase()
+              : randomSuffix();
+            let savedCode = `USR-${initialHex}`;
+            for (let attempt = 0; attempt < 5; attempt++) {
+              const candidate = attempt === 0 ? savedCode : `USR-${randomSuffix()}`;
+              user.referralCode = candidate;
+              try {
+                await user.save();
+                savedCode = candidate;
+                break;
+              } catch (saveErr: unknown) {
+                const isDup =
+                  saveErr &&
+                  typeof saveErr === 'object' &&
+                  ((saveErr as { code?: number }).code === 11000 ||
+                    String((saveErr as { message?: string }).message || '').includes('E11000'));
+                if (!isDup || attempt === 4) throw saveErr;
+              }
+            }
+            code = savedCode;
           }
         }
       }
     }
 
-    if (!code) {
-      code = 'OX-REFERRAL';
-    }
+    const sanitizedCode = code.replace(/[^A-Z0-9_-]/gi, '').toUpperCase();
+    const finalCode = sanitizedCode || 'OX-REFERRAL';
 
     const domain = APP_URL.replace(/\/+$/, '');
-    const link = `${domain}/r/${code}`;
+    const link = `${domain}/r/${encodeURIComponent(finalCode)}`;
 
-    return successResponse({ link, code });
+    return successResponse({ link, code: finalCode });
   } catch (error: unknown) {
     return handleActionError(error);
   }
 }
 
 /**
- * Track when a prospective customer visits or registers via referral link
+ * Read-only validation of a referral code on landing page visit (/r/[code]).
+ * Never writes arbitrary unauthenticated Referral documents into MongoDB.
  */
 export async function trackReferralClick(
-  code: string,
-  newUserEmail?: string
+  code: string
 ): Promise<ActionResult<{ tracked: boolean; referrerName?: string }>> {
   try {
-    if (!code || !code.trim()) {
+    if (!code || typeof code !== 'string' || !code.trim()) {
       return successResponse({ tracked: false });
     }
 
     const normalizedCode = code.trim().toUpperCase();
-    await connectToDatabase();
-
-    if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
-        return successResponse({ tracked: false });
-      }
-      MockDb.addReferral({
-        referrerId: 'user-demo-hamza',
-        referredEmail: newUserEmail || 'guest-visitor@oxshoes.pk',
-        code: normalizedCode,
-        rewardAmount: 200,
-        status: ReferralStatus.PENDING,
-      });
-      return successResponse({ tracked: true, referrerName: 'OX Shoes VIP Member' });
-    }
-
-    const referrer = await User.findOne({ referralCode: normalizedCode });
-    if (!referrer) {
+    if (!/^[A-Z0-9_-]{3,30}$/.test(normalizedCode)) {
       return successResponse({ tracked: false });
     }
 
-    if (newUserEmail) {
-      const cleanEmail = newUserEmail.toLowerCase().trim();
-      if (referrer.email.toLowerCase().trim() === cleanEmail) {
-        return successResponse({ tracked: false, referrerName: referrer.name });
-      }
+    await connectToDatabase();
 
-      const existingRef = await Referral.findOne({
-        referredEmail: cleanEmail,
-      });
-
-      if (!existingRef) {
-        await Referral.create({
-          referrerId: referrer._id,
-          referredEmail: cleanEmail,
-          code: normalizedCode,
-          rewardAmount: 200,
-          status: ReferralStatus.PENDING,
-        });
+    if (!isDatabaseConnected()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
+        return successResponse({ tracked: false });
       }
+      return successResponse({ tracked: true, referrerName: 'OX Shoes VIP Member' });
+    }
+
+    const referrer = await User.findOne({ referralCode: normalizedCode, isActive: { $ne: false } })
+      .select('name')
+      .lean();
+    if (!referrer) {
+      return successResponse({ tracked: false });
     }
 
     return successResponse({
       tracked: true,
       referrerName: referrer.name,
     });
-  } catch (error: unknown) {
+  } catch {
     return successResponse({ tracked: false });
   }
 }
@@ -189,16 +196,8 @@ export async function completeReferral(
   }>
 > {
   try {
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-
-    const auth = await verifyDepartmentAuth({ allowElevatedAdmin: true });
-    const isOfflineTestSession = canUseMockDatabase() && isElevatedAdminRole((session?.user as { role?: string } | undefined)?.role);
-    if (!auth.authorized && !isOfflineTestSession) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return errorResponse('Unauthorized: Administrative clearance required to manually complete referrals.');
     }
 
@@ -225,44 +224,6 @@ export async function completeReferral(
 }
 
 /**
- * Authorization policy evaluator for getMyReferrals.
- * Non-elevated roles (CUSTOMER, MANAGER) are strictly restricted to their own referrals.
- * Only SUPER_ADMIN and ADMIN are permitted cross-customer access.
- */
-export async function verifyReferralsAuthorization(
-  sessionUser: { id?: string; email?: string; role?: string } | undefined,
-  userId?: string
-): Promise<ActionResult<{ targetUserId: string }>> {
-  if (!sessionUser) {
-    return errorResponse('Unauthenticated: Please sign in to view referrals.');
-  }
-
-  const isElevatedAdmin = isElevatedAdminRole(sessionUser.role);
-
-  // Non-elevated roles (CUSTOMER, MANAGER, etc.) can only access their own referrals
-  if (userId && !isElevatedAdmin && userId !== sessionUser.id) {
-    return errorResponse("Unauthorized: Cannot access another customer's referrals.");
-  }
-
-  // Resolve target user ID: elevated admins can target any valid user ID; non-admins use session ID
-  const rawTargetId = isElevatedAdmin && userId ? userId : sessionUser.id;
-
-  // Reject session if ID is missing (never substitute email as a MongoDB user ID)
-  if (!rawTargetId || typeof rawTargetId !== 'string' || !rawTargetId.trim()) {
-    return errorResponse('Invalid session: Missing user identifier.');
-  }
-
-  const cleanTargetId = rawTargetId.trim();
-
-  // Validate that the target ID is a valid MongoDB ObjectId before querying
-  if (!Types.ObjectId.isValid(cleanTargetId)) {
-    return errorResponse('Invalid request: Target user identifier must be a valid MongoDB ID.');
-  }
-
-  return successResponse({ targetUserId: cleanTargetId });
-}
-
-/**
  * Get referrals made by the logged-in user
  */
 export async function getMyReferrals(
@@ -277,7 +238,7 @@ export async function getMyReferrals(
       session = null;
     }
 
-    const sessionUser = session?.user as { id?: string; email?: string; role?: string } | undefined;
+    const sessionUser = session?.user as { id?: string; email?: string; role?: string; revoked?: boolean } | undefined;
     const authCheck = await verifyReferralsAuthorization(sessionUser, userId);
     if (!authCheck.success || !authCheck.data) {
       return authCheck as ActionResult<{ referrals: IReferral[]; totalEarned: number }>;
@@ -288,7 +249,7 @@ export async function getMyReferrals(
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable: Unable to retrieve referrals.');
       }
       const refs = MockDb.getReferralsByUser(targetUserId);
@@ -304,33 +265,15 @@ export async function getMyReferrals(
       .sort({ createdAt: -1 })
       .lean();
 
-    if (!refs || refs.length === 0) {
-      if (canUseMockDatabase()) {
-        const mockRefs = MockDb.getReferralsByUser(targetUserId || '');
-        const totalEarned = mockRefs
-          .filter((r) => r.status === ReferralStatus.APPROVED)
-          .reduce((sum, r) => sum + (r.rewardAmount || 200), 0);
-        return successResponse({ referrals: mockRefs as IReferral[], totalEarned });
-      }
-      return successResponse({ referrals: [], totalEarned: 0 });
-    }
-
-    const totalEarned = refs
+    const totalEarned = (refs || [])
       .filter((r) => r.status === ReferralStatus.APPROVED || (r.status as string) === 'Completed')
       .reduce((sum, r) => sum + (r.rewardAmount || 200), 0);
 
     return successResponse({
-      referrals: JSON.parse(JSON.stringify(refs)),
+      referrals: JSON.parse(JSON.stringify(refs || [])),
       totalEarned,
     });
   } catch (error: unknown) {
-    if (canUseMockDatabase()) {
-      const mockRefs = MockDb.getReferralsByUser(targetUserId || '');
-      const totalEarned = mockRefs
-        .filter((r) => r.status === ReferralStatus.APPROVED)
-        .reduce((sum, r) => sum + (r.rewardAmount || 200), 0);
-      return successResponse({ referrals: mockRefs as IReferral[], totalEarned });
-    }
     return handleActionError(error);
   }
 }
@@ -359,17 +302,21 @@ export async function getMyWallet(userId?: string): Promise<
       session = null;
     }
 
-    const sessionUser = session?.user as { id?: string; email?: string; role?: string } | undefined;
+    const sessionUser = session?.user as { id?: string; email?: string; role?: string; revoked?: boolean } | undefined;
 
-    if (!sessionUser) {
+    if (!sessionUser?.id || sessionUser.revoked) {
       return errorResponse('Unauthenticated: Please sign in to view your referral wallet.');
     }
 
-    const isElevatedAdmin = isElevatedAdminRole(sessionUser.role);
+    let isElevatedAdmin = false;
     let targetUserId = userId;
 
-    if (userId && !isElevatedAdmin && userId !== sessionUser.id) {
-      return errorResponse("Unauthorized: Cannot access another customer's wallet data.");
+    if (userId && userId.trim() !== sessionUser.id) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse("Unauthorized: Cannot access another customer's wallet data.");
+      }
+      isElevatedAdmin = true;
     }
 
     targetUserId = isElevatedAdmin && userId ? userId.trim() : sessionUser.id;
@@ -443,23 +390,15 @@ export async function getAllReferralsAdmin(): Promise<
   }>
 > {
   try {
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-
-    const auth = await verifyDepartmentAuth({ allowElevatedAdmin: true });
-    const isOfflineTestSession = canUseMockDatabase() && isElevatedAdminRole((session?.user as { role?: string } | undefined)?.role);
-    if (!auth.authorized && !isOfflineTestSession) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return errorResponse('Unauthorized: Administrative clearance required.');
     }
 
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable: Unable to retrieve referrals overview.');
       }
       const refs = MockDb.getAllReferrals();
@@ -495,20 +434,12 @@ export async function getAllReferralsAdmin(): Promise<
 
 /**
  * Approve referral - moves pending credit to active.
- * Strictly limited to SUPER_ADMIN and ADMIN.
+ * Strictly limited to SUPER_ADMIN and ADMIN (live DB verified).
  */
 export async function approveReferral(referredOrderId: string): Promise<ActionResult<{ approved: boolean }>> {
   try {
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-
-    const auth = await verifyDepartmentAuth({ allowElevatedAdmin: true });
-    const isOfflineTestSession = canUseMockDatabase() && isElevatedAdminRole((session?.user as { role?: string } | undefined)?.role);
-    if (!auth.authorized && !isOfflineTestSession) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return errorResponse('Unauthorized: Administrative clearance required.');
     }
 
@@ -519,9 +450,7 @@ export async function approveReferral(referredOrderId: string): Promise<ActionRe
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
-        return errorResponse('Database connection unavailable. Cannot approve referral.');
-      }
+      return errorResponse('Database connection unavailable. Cannot approve referral.');
     }
 
     let referral = null;
@@ -570,27 +499,19 @@ export async function approveReferral(referredOrderId: string): Promise<ActionRe
 
 /**
  * Cancel referral - if order is cancelled/returned/refunded.
- * Strictly limited to SUPER_ADMIN and ADMIN.
+ * Strictly limited to SUPER_ADMIN and ADMIN (live DB verified).
  */
 export async function cancelReferral(
   referredOrderId: string
 ): Promise<ActionResult<{ cancelled: boolean }>> {
   try {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
+      return errorResponse('Unauthorized: Administrative clearance required to cancel referrals.');
+    }
+
     if (!referredOrderId || typeof referredOrderId !== 'string' || !referredOrderId.trim()) {
       return errorResponse('Invalid order identifier: a valid Order ID or Order Number is required.');
-    }
-
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-
-    const auth = await verifyDepartmentAuth({ allowElevatedAdmin: true });
-    const isOfflineTestSession = canUseMockDatabase() && isElevatedAdminRole((session?.user as { role?: string } | undefined)?.role);
-    if (!auth.authorized && !isOfflineTestSession) {
-      return errorResponse('Unauthorized: Administrative clearance required to cancel referrals.');
     }
 
     await connectToDatabase();
@@ -600,7 +521,7 @@ export async function cancelReferral(
     // Check if order exists before attempting cancellation to provide better error feedback
     let orderDoc: unknown = null;
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot cancel referral.');
       }
       orderDoc = MockDb.getOrderById(cleanId) || MockDb.trackOrder(cleanId);

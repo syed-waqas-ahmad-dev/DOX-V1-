@@ -163,7 +163,7 @@ export default function SignupPage() {
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-bold text-neutral-700">Password (min 6 characters) *</label>
+            <label className="text-xs font-bold text-neutral-700">Password (min 8 characters) *</label>
             <div className="relative">
               <Lock className="absolute left-3.5 top-3 h-4 w-4 text-neutral-400" />
               <input

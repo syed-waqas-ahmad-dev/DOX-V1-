@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { Types } from 'mongoose';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { verifyDeliveryAdminAuth } from '@/actions/delivery.actions';
+import { verifyDeliveryAdminAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { DeliveryPartner } from '@/models/DeliveryPartner';
 import { MockDb } from '@/lib/db/mock-store';
@@ -19,6 +21,7 @@ import {
   extractDeliveryPartnerPublicIdFromUrl,
   uploadRiderPhotoBufferToCloudinary,
 } from '@/lib/delivery-partner-upload.server';
+import { validateRiderPassword } from '@/lib/rider-auth';
 
 /**
  * @file app/api/admin/delivery-partners/route.ts
@@ -353,7 +356,7 @@ export async function POST(req: NextRequest) {
   try {
     // 1. Authenticate caller
     const session = await getServerSession(authOptions);
-    if (!session?.user) {
+    if (!session?.user?.id || session.user.revoked) {
       return NextResponse.json(
         { success: false, error: 'Authentication required. Please sign in.' },
         { status: 401 }
@@ -406,6 +409,14 @@ export async function POST(req: NextRequest) {
     if (!name || !rawPhone || !password) {
       return NextResponse.json(
         { success: false, error: 'Name, Phone number, and Password are required.' },
+        { status: 400 }
+      );
+    }
+
+    const passwordCheck = validateRiderPassword(password);
+    if (!passwordCheck.valid) {
+      return NextResponse.json(
+        { success: false, error: passwordCheck.error },
         { status: 400 }
       );
     }
@@ -497,7 +508,11 @@ export async function POST(req: NextRequest) {
             message,
           })
         );
-        return NextResponse.json({ success: false, error: message }, { status: 502 });
+        return apiErrorResponse(uploadErr, {
+          route: 'POST /api/admin/delivery-partners:cloudinary',
+          publicMessage: 'Failed to upload rider photo. Please verify the image and try again.',
+          status: 502,
+        });
       }
     }
 
@@ -617,7 +632,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/admin/delivery-partners',
+      publicMessage: 'Failed to register delivery partner.',
+    });
   }
 }
 
@@ -633,7 +651,7 @@ export async function PATCH(req: NextRequest) {
   try {
     // 1. Authenticate caller
     const session = await getServerSession(authOptions);
-    if (!session?.user) {
+    if (!session?.user?.id || session.user.revoked) {
       return NextResponse.json(
         { success: false, error: 'Authentication required. Please sign in.' },
         { status: 401 }
@@ -697,6 +715,16 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Invalid partner status.' }, { status: 400 });
     }
 
+    if (password) {
+      const passwordCheck = validateRiderPassword(password);
+      if (!passwordCheck.valid) {
+        return NextResponse.json(
+          { success: false, error: passwordCheck.error },
+          { status: 400 }
+        );
+      }
+    }
+
     // 4. Validate optional replacement photo independently on server
     const photoResult = await extractAndValidateSubmittedPhoto(
       rawPhotoEntry,
@@ -753,7 +781,11 @@ export async function PATCH(req: NextRequest) {
               message,
             })
           );
-          return NextResponse.json({ success: false, error: message }, { status: 502 });
+          return apiErrorResponse(uploadErr, {
+            route: 'PATCH /api/admin/delivery-partners:cloudinary-mock',
+            publicMessage: 'Failed to upload replacement rider photo. Please verify the image and try again.',
+            status: 502,
+          });
         }
       }
 
@@ -807,6 +839,10 @@ export async function PATCH(req: NextRequest) {
       });
     }
 
+    if (!Types.ObjectId.isValid(id)) {
+      return NextResponse.json({ success: false, error: 'Invalid delivery partner ID.' }, { status: 400 });
+    }
+
     const partner = await DeliveryPartner.findById(id);
     if (!partner || partner.isDeleted) {
       return NextResponse.json({ success: false, error: 'Delivery partner not found.' }, { status: 404 });
@@ -856,7 +892,11 @@ export async function PATCH(req: NextRequest) {
             message,
           })
         );
-        return NextResponse.json({ success: false, error: message }, { status: 502 });
+        return apiErrorResponse(uploadErr, {
+          route: 'PATCH /api/admin/delivery-partners:cloudinary',
+          publicMessage: 'Failed to upload replacement rider photo. Please verify the image and try again.',
+          status: 502,
+        });
       }
     }
 
@@ -866,7 +906,10 @@ export async function PATCH(req: NextRequest) {
     if (area) partner.area = area;
     if (city) partner.city = city;
     if (status) partner.status = status as DeliveryPartnerStatus;
-    if (password) partner.password = password;
+    if (password) {
+      partner.password = password;
+      partner.tokenVersion = (partner.tokenVersion ?? 0) + 1;
+    }
 
     if (uploadedAsset) {
       partner.photo = uploadedAsset.secureUrl;
@@ -928,6 +971,9 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'PATCH /api/admin/delivery-partners',
+      publicMessage: 'Failed to update delivery partner.',
+    });
   }
 }

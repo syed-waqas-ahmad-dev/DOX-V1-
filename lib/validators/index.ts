@@ -7,19 +7,13 @@
 import { z } from 'zod';
 import { ProductCategory, ProductSubCategory, ProductBrand, PaymentMethod } from '@/types';
 
-export const loginSchema = z.object({
-  email: z.string().email('Please enter a valid email address'),
-  password: z.string().min(6, 'Password must be at least 6 characters'),
-});
-export type LoginInput = z.infer<typeof loginSchema>;
-
 export const signupSchema = z.object({
   name: z.string().min(2, 'Name must be at least 2 characters').max(100),
   email: z.string().email('Please enter a valid email address'),
   phone: z
     .string()
     .regex(/^\+923\d{9}$/, 'Phone must be a valid Pakistani mobile number (+923XXXXXXXXX)'),
-  password: z.string().min(6, 'Password must be at least 6 characters'),
+  password: z.string().min(8, 'Password must be at least 8 characters'),
   referralCode: z.string().optional(),
 });
 export type SignupInput = z.infer<typeof signupSchema>;
@@ -60,7 +54,6 @@ export const checkoutOrderSchema = z.object({
       message: 'Only Cash on Delivery (COD) is supported.',
     }),
   couponCode: z.string().optional(),
-  walletCreditUsed: z.number().min(0).optional(),
   notes: z.string().max(500).optional(),
   idempotencyKey: z
     .string()

@@ -214,6 +214,15 @@ const orderSchema = new Schema<IOrder, OrderModelType>(
     codOtpExpiry: {
       type: Date,
     },
+    codOtpAttempts: {
+      type: Number,
+      default: 0,
+      min: [0, 'OTP attempts cannot be negative'],
+    },
+    codOtpLockedUntil: {
+      type: Date,
+      default: null,
+    },
     notes: {
       type: String,
       trim: true,

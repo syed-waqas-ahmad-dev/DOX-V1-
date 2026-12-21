@@ -227,6 +227,32 @@ async function runTests() {
     'Production environment rejects HTTP URLs (strictly enforces HTTPS)'
   );
 
+  // Test 14b: Client-side Production Fallback to window.location.origin
+  delete process.env.APP_URL;
+  delete process.env.NEXT_PUBLIC_APP_URL;
+  delete process.env.NEXTAUTH_URL;
+  const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { location: { origin: 'https://oxshoes.pk' } },
+  });
+  let clientUrl = '';
+  let clientQr = '';
+  try {
+    clientUrl = getAppBaseUrl();
+    clientQr = generateInvoiceData(sampleOrder).verification.qrCodeData;
+  } finally {
+    if (origWindowDesc) {
+      Object.defineProperty(globalThis, 'window', origWindowDesc);
+    } else {
+      delete (globalThis as Record<string, unknown>).window;
+    }
+  }
+  assert(
+    clientUrl === 'https://oxshoes.pk' && clientQr.startsWith('https://oxshoes.pk/verify-invoice/'),
+    'Client-side production getAppBaseUrl falls back cleanly to window.location.origin'
+  );
+
   // Restore NODE_ENV
   (process.env as any).NODE_ENV = originalEnv;
   delete process.env.APP_URL;

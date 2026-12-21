@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { apiErrorResponse } from '@/lib/api-error';
+import { Types } from 'mongoose';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { connectToDatabase } from '@/lib/db/connect';
+import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
+import { Product } from '@/models/Product';
 import { Wishlist } from '@/models/Wishlist';
 
 export async function POST(req: NextRequest) {
@@ -13,15 +16,15 @@ export async function POST(req: NextRequest) {
       session = null;
     }
 
-    if (!session?.user) {
+    if (!session?.user?.id || session.user.revoked) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized: Authentication required to manage wishlist.' },
         { status: 401 }
       );
     }
 
-    const body = await req.json();
-    const { productId } = body;
+    const body = (await req.json().catch(() => ({}))) as { productId?: unknown };
+    const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
     const userId = session.user.id;
 
     if (!productId) {
@@ -31,13 +34,41 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const conn = await connectToDatabase();
-    if (!conn) {
+    await connectToDatabase();
+    if (!isDatabaseConnected()) {
+      if (!canUseMockDatabase()) {
+        return NextResponse.json(
+          { success: false, error: 'Database connection unavailable.' },
+          { status: 503 }
+        );
+      }
       return NextResponse.json({
         success: true,
         message: 'Saved to wishlist (mock mode)',
         item: { userId, productId, createdAt: new Date() },
       });
+    }
+
+    if (!Types.ObjectId.isValid(productId)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid product ID format.' },
+        { status: 400 }
+      );
+    }
+
+    const productExists = await Product.findOne({
+      _id: productId,
+      isDeleted: { $ne: true },
+      isActive: true,
+    })
+      .select('_id')
+      .lean();
+
+    if (!productExists) {
+      return NextResponse.json(
+        { success: false, error: 'Product not found or currently unavailable.' },
+        { status: 404 }
+      );
     }
 
     const item = await Wishlist.findOneAndUpdate(
@@ -52,7 +83,9 @@ export async function POST(req: NextRequest) {
       item,
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to add item to wishlist';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/wishlist/add',
+      publicMessage: 'Failed to add item to wishlist.',
+    });
   }
 }

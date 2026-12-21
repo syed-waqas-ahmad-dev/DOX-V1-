@@ -3,7 +3,7 @@ import { getServerSession } from 'next-auth';
 import { redirect } from 'next/navigation';
 import { authOptions } from '@/lib/auth';
 import { AdminTopBanner } from '@/components/admin/AdminTopBanner';
-import { isElevatedAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
+import { isElevatedAdminRole, verifyAdminConsoleAuth } from '@/lib/auth-guard';
 import { UserRole } from '@/types';
 
 export const metadata: Metadata = {
@@ -21,14 +21,18 @@ export default async function AdminLayout({
 }) {
   const session = await getServerSession(authOptions);
 
-  if (!session?.user) {
+  if (!session?.user?.id || session.user.revoked) {
     redirect('/login');
   }
 
-  const role = session.user.role;
+  // Enforce live DB-verified authorization for all admin & assigned manager roles
+  const authResult = await verifyAdminConsoleAuth();
 
-  // 1. Elevated admin roles (super_admin, admin) retain broad access
-  if (isElevatedAdminRole(role)) {
+  if (!authResult.authorized || !authResult.role) {
+    redirect('/my-account');
+  }
+
+  if (isElevatedAdminRole(authResult.role)) {
     return (
       <>
         <AdminTopBanner serverSession={session} />
@@ -37,17 +41,7 @@ export default async function AdminLayout({
     );
   }
 
-  // 2. MANAGER must be authoritatively verified against live server-side database state
-  if (role === UserRole.MANAGER || role === 'manager') {
-    const authResult = await verifyDepartmentAuth();
-    if (
-      !authResult.authorized ||
-      authResult.role !== UserRole.MANAGER ||
-      !authResult.department
-    ) {
-      redirect('/my-account');
-    }
-
+  if (authResult.role === UserRole.MANAGER && authResult.department) {
     return (
       <>
         <AdminTopBanner serverSession={session} />
@@ -56,6 +50,5 @@ export default async function AdminLayout({
     );
   }
 
-  // 3. Any other role (customer, rider, etc.) fails closed
   redirect('/my-account');
 }

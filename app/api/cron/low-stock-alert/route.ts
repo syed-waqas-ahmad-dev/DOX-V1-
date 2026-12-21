@@ -4,14 +4,25 @@
  * Strict TypeScript: ZERO `any`.
  */
 
+import crypto from 'crypto';
 import { NextResponse, type NextRequest } from 'next/server';
+import { apiErrorResponse } from '@/lib/api-error';
+
+function isValidCronAuth(authHeader: string | null, cronSecret: string | undefined): boolean {
+  const expected = cronSecret?.trim();
+  const provided = authHeader?.trim();
+  if (!expected || !provided) return false;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(`Bearer ${expected}`).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 export async function GET(req: NextRequest) {
   try {
     const authHeader = req.headers.get('authorization');
     const cronSecret = process.env.CRON_SECRET;
 
-    if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
+    if (!isValidCronAuth(authHeader, cronSecret)) {
       return NextResponse.json({ error: 'Unauthorized: Valid CRON_SECRET required.' }, { status: 401 });
     }
 
@@ -23,7 +34,10 @@ export async function GET(req: NextRequest) {
       timestamp: new Date().toISOString(),
     });
   } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : 'Cron failed';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'GET /api/cron/low-stock-alert',
+      publicMessage: 'Cron job failed.',
+      includeSuccess: false,
+    });
   }
 }

@@ -41,29 +41,36 @@ try {
 
 import fs from 'fs';
 import path from 'path';
+import Module from 'module';
 import { UserRole, DeliveryAssignmentStatus, DeliveryPartnerStatus, PaymentStatus } from '../types';
 import { isElevatedAdminRole } from '../lib/auth-guard';
 import { signRiderPayload, verifyRiderToken, getRiderSessionSecret, RIDER_COOKIE_NAME } from '../lib/rider-auth';
 import { MockDb } from '../lib/db/mock-store';
-import {
-  getAllDeliveryPartners,
-  getDeliveryPartnerById,
-  createDeliveryPartner,
-  updateDeliveryPartner,
-  deleteDeliveryPartner,
-  markCodReceivedInOffice,
-  getActiveRidersForCity,
-  assignOrderToPartner,
-  reassignOrder,
-  unassignOrder,
-  getAllDeliveryAssignments,
-  getDeliveryDashboardMetrics,
-  getRiderAssignments,
-  updateRiderAssignmentStatus,
-  updateRiderLocation,
-  getCurrentRiderProfile,
-  validateGpsCoordinates,
-} from '../actions/delivery.actions';
+
+let mockCookies: Record<string, string> = {};
+const moduleRuntime = Module as unknown as {
+  _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+};
+const originalModuleLoad = moduleRuntime._load;
+moduleRuntime._load = function patchedModuleLoad(
+  request: string,
+  parent: unknown,
+  isMain: boolean
+): unknown {
+  if (request === 'next/headers') {
+    return {
+      cookies: async () => ({
+        get: (name: string) =>
+          Object.prototype.hasOwnProperty.call(mockCookies, name)
+            ? { name, value: mockCookies[name] }
+            : undefined,
+        getAll: () => Object.entries(mockCookies).map(([name, value]) => ({ name, value })),
+      }),
+      headers: async () => new Headers(),
+    };
+  }
+  return originalModuleLoad.call(this, request, parent, isMain);
+};
 
 let totalTests = 0;
 let passedTests = 0;
@@ -85,9 +92,31 @@ function assert(condition: boolean, testName: string, detail?: string) {
 }
 
 async function runDeliverySecurityTests() {
-  console.log('\n======================================================================');
-  console.log('OX SHOES PAKISTAN — LEVEL 2 DELIVERY, SESSION & CONCURRENCY TEST SUITE');
-  console.log('======================================================================\n');
+  const savedEnvSecret = process.env.NEXTAUTH_SECRET;
+  try {
+    const {
+      getAllDeliveryPartners,
+      getDeliveryPartnerById,
+      createDeliveryPartner,
+      updateDeliveryPartner,
+      deleteDeliveryPartner,
+      markCodReceivedInOffice,
+      getActiveRidersForCity,
+      assignOrderToPartner,
+      reassignOrder,
+      unassignOrder,
+      getAllDeliveryAssignments,
+      getDeliveryDashboardMetrics,
+      getRiderAssignments,
+      updateRiderAssignmentStatus,
+      updateRiderLocation,
+      getCurrentRiderProfile,
+    } = await import('../actions/delivery.actions');
+    const { validateGpsCoordinates } = await import('../lib/cities');
+
+    console.log('\n======================================================================');
+    console.log('OX SHOES PAKISTAN — LEVEL 2 DELIVERY, SESSION & CONCURRENCY TEST SUITE');
+    console.log('======================================================================\n');
 
   // -------------------------------------------------------------------------
   // 1. Role Boundary Verification (isElevatedAdminRole)
@@ -516,20 +545,21 @@ async function runDeliverySecurityTests() {
   // -------------------------------------------------------------------------
   console.log('\n--- 5.8.1. updateRiderAssignmentStatus GPS Telemetry & Mutation Guard ---');
 
-  // Helper to mock active rider session
-  const nextAuthNext = require('next-auth/next');
-  const originalGetServerSession = nextAuthNext.getServerSession;
-  const setMockRiderSession = (partnerId: string | null) => {
+  // Helper to mock active signed ox_rider_session cookie
+  const setMockRiderSession = (partnerId: string | null, phone = '03001234999') => {
     if (!partnerId) {
-      nextAuthNext.getServerSession = async () => null;
+      mockCookies = {};
       return;
     }
-    nextAuthNext.getServerSession = async () => ({
-      user: {
-        id: partnerId,
+    mockCookies = {
+      [RIDER_COOKIE_NAME]: signRiderPayload({
+        partnerId,
+        phone,
         role: 'rider',
-      },
-    });
+        iat: Date.now(),
+        exp: Date.now() + 60 * 60 * 1000,
+      }),
+    };
   };
 
   const gpsTestPartner = MockDb.createDeliveryPartner({
@@ -730,8 +760,8 @@ async function runDeliverySecurityTests() {
     `Updated timestamp: ${fetchedMockPartner?.lastLocationUpdate}`
   );
 
-  // Clean up session mock
-  nextAuthNext.getServerSession = originalGetServerSession;
+  // Clean up cookie mock
+  setMockRiderSession(null);
 
   // Mock Store Rider Status Verification Tests (Deleted & Inactive Riders)
   const activePartner = MockDb.createDeliveryPartner({
@@ -1042,8 +1072,17 @@ async function runDeliverySecurityTests() {
   console.log('staging MongoDB replica set cluster is provisioned.');
   console.log('======================================================================\n');
 
-  if (failedTests > 0) {
-    process.exit(1);
+    if (failedTests > 0) {
+      process.exit(1);
+    }
+  } finally {
+    mockCookies = {};
+    moduleRuntime._load = originalModuleLoad;
+    if (savedEnvSecret !== undefined) {
+      process.env.NEXTAUTH_SECRET = savedEnvSecret;
+    } else {
+      delete process.env.NEXTAUTH_SECRET;
+    }
   }
 }
 

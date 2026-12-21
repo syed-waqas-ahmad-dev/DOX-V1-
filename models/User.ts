@@ -164,6 +164,15 @@ const userSchema = new Schema<IUser, UserModelType, IUserMethods>(
       ref: 'User',
       default: null,
     },
+    isActive: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
     isDeleted: {
       type: Boolean,
       default: false,

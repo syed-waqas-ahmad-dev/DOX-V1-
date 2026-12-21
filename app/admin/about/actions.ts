@@ -9,13 +9,19 @@
  */
 
 import { cloudinary, isCloudinaryConfigured } from '@/lib/cloudinary';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { connectToDatabase } from '@/lib/db/connect';
+import { verifySuperAdminAuth } from '@/lib/auth-guard';
+import { connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { AboutPage, type IAboutPage, type IAboutHeroImage, type IAboutTeamCategory } from '@/models/AboutPage';
 import { GalleryItem, type IGalleryItem, type GalleryMediaType } from '@/models/GalleryItem';
+import {
+  isReadableFileEntry,
+  validateUploadedImageBuffer,
+  validateUploadedVideoBuffer,
+} from '@/lib/image-validation';
+import { stripHtml } from '@/lib/sanitize';
+import { AppError, handleActionError } from '@/lib/error-handler';
 import { revalidatePath } from 'next/cache';
-import mongoose from 'mongoose';
+import { Types } from 'mongoose';
 
 const MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 const MAX_VIDEO_SIZE_BYTES = 100 * 1024 * 1024; // 100MB
@@ -51,7 +57,8 @@ async function uploadBufferToCloudinary(
   mimeType: string = 'image/jpeg'
 ): Promise<{ secure_url: string; public_id: string }> {
   if (!isCloudinaryConfigured()) {
-    throw new Error('Cloudinary environment variables (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET) are missing or incomplete.');
+    console.error('[Cloudinary Config Error]: Missing CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, or CLOUDINARY_API_SECRET.');
+    throw new AppError('Media upload service is not configured on the server.');
   }
 
   return new Promise<{ secure_url: string; public_id: string }>((resolve, reject) => {
@@ -85,12 +92,7 @@ async function uploadBufferToCloudinary(
             bufferSizeBytes: buffer.length,
           });
 
-          let userFacingMessage = `Cloudinary upload failed (HTTP ${httpCode || 'unknown'}): ${rawMessage}`;
-          if (xCldError) {
-            userFacingMessage += ` [Detail: ${xCldError}]`;
-          }
-
-          reject(new Error(userFacingMessage));
+          reject(new AppError('Media upload to Cloudinary failed. Please try again.'));
           return;
         }
 
@@ -106,17 +108,14 @@ async function uploadBufferToCloudinary(
 }
 
 /**
- * Enforces strict super_admin session check.
+ * Enforces strict live DB-verified super_admin session check.
  */
 async function requireSuperAdminSession(): Promise<string> {
-  const session = await getServerSession(authOptions);
-  if (!session?.user) {
-    throw new Error('Authentication required. Please sign in as Super Admin.');
+  const auth = await verifySuperAdminAuth();
+  if (!auth.authorized) {
+    throw new AppError(auth.error || 'Access denied. Only Super Admin can modify the About page and Gallery.');
   }
-  if (session.user.role !== 'super_admin') {
-    throw new Error('Access denied. Only Super Admin can modify the About page and Gallery.');
-  }
-  return session.user.id || '';
+  return auth.userId || '';
 }
 
 /**
@@ -154,10 +153,14 @@ export async function diagnoseCloudinaryConnection(): Promise<{
       message: msg,
     });
 
+    if (err instanceof AppError) {
+      return { success: false, error: err.message };
+    }
+
     return {
       success: false,
       httpCode,
-      error: `Cloudinary read-only API ping failed (HTTP ${httpCode || 'unknown'}): ${msg}`,
+      error: 'Cloudinary read-only API ping failed.',
     };
   }
 }
@@ -226,7 +229,7 @@ const DEFAULT_GALLERY_ITEMS: Array<Partial<IGalleryItem>> = [
 ];
 
 /**
- * Fetch single AboutPage document. Creates and returns default if none exists.
+ * Fetch single AboutPage document (read-only; returns non-persisted defaults if none exists).
  * Publicly callable without authentication.
  */
 export async function getAboutPageData(): Promise<{
@@ -236,11 +239,13 @@ export async function getAboutPageData(): Promise<{
 }> {
   try {
     await connectToDatabase();
-    let about = await AboutPage.findOne().lean();
+    const about = isDatabaseConnected() ? await AboutPage.findOne().lean() : null;
 
     if (!about) {
-      const created = await AboutPage.create(DEFAULT_ABOUT_PAGE);
-      about = created.toObject();
+      return {
+        success: true,
+        data: JSON.parse(JSON.stringify(DEFAULT_ABOUT_PAGE)) as IAboutPage,
+      };
     }
 
     return {
@@ -248,9 +253,23 @@ export async function getAboutPageData(): Promise<{
       data: JSON.parse(JSON.stringify(about)),
     };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to fetch About Page data';
-    return { success: false, error: message };
+    return handleActionError<IAboutPage>(error);
   }
+}
+
+async function cleanupCloudinaryAssets(
+  assets: Array<{ publicId: string; resourceType: 'image' | 'video' }>
+): Promise<void> {
+  if (!isCloudinaryConfigured() || assets.length === 0) return;
+  await Promise.all(
+    assets.map(async ({ publicId, resourceType }) => {
+      try {
+        await cloudinary.uploader.destroy(publicId, { resource_type: resourceType });
+      } catch (cleanupErr) {
+        console.warn('[About/Gallery Cloudinary Cleanup Warning]:', cleanupErr);
+      }
+    })
+  );
 }
 
 /**
@@ -263,20 +282,46 @@ export async function updateAboutPage(formData: FormData): Promise<{
   data?: IAboutPage;
   error?: string;
 }> {
+  const uploadedAssets: Array<{ publicId: string; resourceType: 'image' | 'video' }> = [];
+
   try {
     const userId = await requireSuperAdminSession();
     await connectToDatabase();
+    if (!isDatabaseConnected()) {
+      throw new AppError('Database connection unavailable.');
+    }
 
-    const managerName = (formData.get('managerName') as string)?.trim() || 'Dawood Khan';
-    const managerDescription = (formData.get('managerDescription') as string)?.trim() || '';
-    const managerPhone = (formData.get('managerPhone') as string)?.trim() || '+92-300-1234567';
+    const managerName = stripHtml(formData.get('managerName') as string).slice(0, 120) || 'Dawood Khan';
+    const managerDescription = stripHtml(formData.get('managerDescription') as string).slice(0, 2000);
+    const managerPhone = stripHtml(formData.get('managerPhone') as string).slice(0, 40) || '+92-300-1234567';
 
-    // Parse team categories JSON
+    // Parse and sanitize team categories JSON
     const teamCategoriesJson = formData.get('teamCategories') as string;
     let teamCategories: IAboutTeamCategory[] = DEFAULT_ABOUT_PAGE.teamCategories || [];
     if (teamCategoriesJson) {
       try {
-        teamCategories = JSON.parse(teamCategoriesJson);
+        const parsed = JSON.parse(teamCategoriesJson);
+        if (Array.isArray(parsed)) {
+          const validCats = parsed
+            .filter(
+              (c): c is { role: string; count: number } =>
+                Boolean(c) &&
+                typeof c === 'object' &&
+                typeof (c as { role?: unknown }).role === 'string' &&
+                typeof (c as { count?: unknown }).count === 'number' &&
+                Number.isFinite((c as { count: number }).count) &&
+                (c as { count: number }).count >= 0
+            )
+            .slice(0, 20)
+            .map((c) => ({
+              role: stripHtml(c.role).slice(0, 100),
+              count: Math.floor(c.count),
+            }))
+            .filter((c) => c.role.length > 0);
+          if (validCats.length > 0) {
+            teamCategories = validCats;
+          }
+        }
       } catch {
         // Fallback to default if invalid JSON
       }
@@ -285,42 +330,46 @@ export async function updateAboutPage(formData: FormData): Promise<{
     // Existing about page doc
     let aboutDoc = await AboutPage.findOne();
     if (!aboutDoc) {
-      aboutDoc = await AboutPage.create(DEFAULT_ABOUT_PAGE);
+      aboutDoc = new AboutPage(DEFAULT_ABOUT_PAGE);
     }
 
-    // Handle optional manager image upload
-    const managerImageFile = formData.get('managerImage') as File | null;
+    // Handle optional manager image upload with binary magic-byte validation
+    const rawManagerImage = formData.get('managerImage');
     let managerImageUrl = aboutDoc.manager?.imageUrl || DEFAULT_ABOUT_PAGE.manager!.imageUrl;
     let managerPublicId = aboutDoc.manager?.publicId;
 
-    if (managerImageFile && managerImageFile.size > 0) {
-      if (managerImageFile.size > MAX_IMAGE_SIZE_BYTES) {
-        throw new Error('Manager image exceeds maximum allowed size of 10MB.');
-      }
-      if (!managerImageFile.type.startsWith('image/')) {
-        throw new Error('Manager image must be a valid image file.');
+    if (isReadableFileEntry(rawManagerImage)) {
+      const arrayBuf = await rawManagerImage.arrayBuffer();
+      const buffer = Buffer.from(arrayBuf);
+      const validation = validateUploadedImageBuffer(
+        { name: rawManagerImage.name, type: rawManagerImage.type, size: buffer.length },
+        new Uint8Array(buffer),
+        MAX_IMAGE_SIZE_BYTES
+      );
+      if (!validation.valid) {
+        throw new AppError(validation.error || 'Invalid manager image file.');
       }
 
-      const buffer = Buffer.from(await managerImageFile.arrayBuffer());
       const uploadResult = await uploadBufferToCloudinary(
         buffer,
         'dawood-ox/about',
         'image',
-        managerImageFile.type || 'image/jpeg'
+        validation.detectedMime || 'image/jpeg'
       );
+      uploadedAssets.push({ publicId: uploadResult.public_id, resourceType: 'image' });
       managerImageUrl = uploadResult.secure_url;
       managerPublicId = uploadResult.public_id;
     }
 
     // Handle Hero images (primary background + 2 interior showcase images)
     const existingHeroImages = [...(aboutDoc.heroImages || [])];
-    const heroImage0 = formData.get('heroImage0') as File | null;
-    const heroImage1 = formData.get('heroImage1') as File | null;
-    const heroImage2 = formData.get('heroImage2') as File | null;
+    const heroImage0 = formData.get('heroImage0');
+    const heroImage1 = formData.get('heroImage1');
+    const heroImage2 = formData.get('heroImage2');
 
-    const heroAlt0 = (formData.get('heroAlt0') as string)?.trim() || 'Storefront Exterior';
-    const heroAlt1 = (formData.get('heroAlt1') as string)?.trim() || 'Artisan Workshop';
-    const heroAlt2 = (formData.get('heroAlt2') as string)?.trim() || 'Handmade Detailing';
+    const heroAlt0 = stripHtml(formData.get('heroAlt0') as string).slice(0, 200) || 'Storefront Exterior';
+    const heroAlt1 = stripHtml(formData.get('heroAlt1') as string).slice(0, 200) || 'Artisan Workshop';
+    const heroAlt2 = stripHtml(formData.get('heroAlt2') as string).slice(0, 200) || 'Handmade Detailing';
 
     const newHeroList: IAboutHeroImage[] = [
       existingHeroImages[0] || { url: DEFAULT_ABOUT_PAGE.heroImages![0].url, alt: heroAlt0 },
@@ -332,40 +381,33 @@ export async function updateAboutPage(formData: FormData): Promise<{
     newHeroList[1].alt = heroAlt1;
     newHeroList[2].alt = heroAlt2;
 
-    if (heroImage0 && heroImage0.size > 0) {
-      if (heroImage0.size > MAX_IMAGE_SIZE_BYTES) throw new Error('Hero image 1 exceeds 10MB.');
-      const buffer = Buffer.from(await heroImage0.arrayBuffer());
-      const res = await uploadBufferToCloudinary(
-        buffer,
-        'dawood-ox/about',
-        'image',
-        heroImage0.type || 'image/jpeg'
-      );
-      newHeroList[0] = { url: res.secure_url, alt: heroAlt0, publicId: res.public_id };
-    }
+    const heroInputs: Array<{ entry: unknown; idx: number; alt: string }> = [
+      { entry: heroImage0, idx: 0, alt: heroAlt0 },
+      { entry: heroImage1, idx: 1, alt: heroAlt1 },
+      { entry: heroImage2, idx: 2, alt: heroAlt2 },
+    ];
 
-    if (heroImage1 && heroImage1.size > 0) {
-      if (heroImage1.size > MAX_IMAGE_SIZE_BYTES) throw new Error('Hero interior image 1 exceeds 10MB.');
-      const buffer = Buffer.from(await heroImage1.arrayBuffer());
-      const res = await uploadBufferToCloudinary(
-        buffer,
-        'dawood-ox/about',
-        'image',
-        heroImage1.type || 'image/jpeg'
-      );
-      newHeroList[1] = { url: res.secure_url, alt: heroAlt1, publicId: res.public_id };
-    }
-
-    if (heroImage2 && heroImage2.size > 0) {
-      if (heroImage2.size > MAX_IMAGE_SIZE_BYTES) throw new Error('Hero interior image 2 exceeds 10MB.');
-      const buffer = Buffer.from(await heroImage2.arrayBuffer());
-      const res = await uploadBufferToCloudinary(
-        buffer,
-        'dawood-ox/about',
-        'image',
-        heroImage2.type || 'image/jpeg'
-      );
-      newHeroList[2] = { url: res.secure_url, alt: heroAlt2, publicId: res.public_id };
+    for (const heroInput of heroInputs) {
+      if (isReadableFileEntry(heroInput.entry)) {
+        const arrayBuf = await heroInput.entry.arrayBuffer();
+        const buffer = Buffer.from(arrayBuf);
+        const validation = validateUploadedImageBuffer(
+          { name: heroInput.entry.name, type: heroInput.entry.type, size: buffer.length },
+          new Uint8Array(buffer),
+          MAX_IMAGE_SIZE_BYTES
+        );
+        if (!validation.valid) {
+          throw new AppError(validation.error || `Invalid hero image ${heroInput.idx + 1}.`);
+        }
+        const res = await uploadBufferToCloudinary(
+          buffer,
+          'dawood-ox/about',
+          'image',
+          validation.detectedMime || 'image/jpeg'
+        );
+        uploadedAssets.push({ publicId: res.public_id, resourceType: 'image' });
+        newHeroList[heroInput.idx] = { url: res.secure_url, alt: heroInput.alt, publicId: res.public_id };
+      }
     }
 
     aboutDoc.manager = {
@@ -393,15 +435,13 @@ export async function updateAboutPage(formData: FormData): Promise<{
       data: JSON.parse(JSON.stringify(aboutDoc.toObject())),
     };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to update About Page';
-    console.error('[updateAboutPage Error]:', error);
-    return { success: false, error: message };
+    await cleanupCloudinaryAssets(uploadedAssets);
+    return handleActionError<IAboutPage>(error);
   }
 }
 
 /**
- * Fetch all GalleryItems sorted newest first.
- * Seeds default gallery items if the collection is empty.
+ * Fetch all GalleryItems sorted newest first (read-only; returns non-persisted defaults if empty).
  * Publicly callable without authentication.
  */
 export async function getGalleryItems(): Promise<{
@@ -411,11 +451,17 @@ export async function getGalleryItems(): Promise<{
 }> {
   try {
     await connectToDatabase();
-    let items = await GalleryItem.find().sort({ createdAt: -1 }).lean();
+    const items = isDatabaseConnected() ? await GalleryItem.find().sort({ createdAt: -1 }).lean() : [];
 
     if (items.length === 0) {
-      await GalleryItem.insertMany(DEFAULT_GALLERY_ITEMS);
-      items = await GalleryItem.find().sort({ createdAt: -1 }).lean();
+      const defaults = DEFAULT_GALLERY_ITEMS.map((item, idx) => ({
+        _id: `default-gallery-${idx + 1}`,
+        ...item,
+      }));
+      return {
+        success: true,
+        data: JSON.parse(JSON.stringify(defaults)) as IGalleryItem[],
+      };
     }
 
     return {
@@ -423,57 +469,77 @@ export async function getGalleryItems(): Promise<{
       data: JSON.parse(JSON.stringify(items)),
     };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to fetch gallery items';
-    return { success: false, error: message };
+    return handleActionError<IGalleryItem[]>(error);
   }
 }
 
 /**
  * Upload and add a new Gallery item (Super Admin only).
- * Streams directly to Cloudinary 'dawood-ox/gallery'.
+ * Validates binary magic bytes and streams directly to Cloudinary 'dawood-ox/gallery'.
  */
 export async function addGalleryItem(formData: FormData): Promise<{
   success: boolean;
   data?: IGalleryItem;
   error?: string;
 }> {
+  const uploadedAssets: Array<{ publicId: string; resourceType: 'image' | 'video' }> = [];
+
   try {
     const userId = await requireSuperAdminSession();
     await connectToDatabase();
-
-    const file = formData.get('file') as File | null;
-    const title = (formData.get('title') as string)?.trim() || '';
-    const description = (formData.get('description') as string)?.trim() || '';
-
-    if (!file || file.size === 0) {
-      throw new Error('Please select an image or video file to upload.');
+    if (!isDatabaseConnected()) {
+      throw new AppError('Database connection unavailable.');
     }
 
-    const mime = file.type;
+    const rawFile = formData.get('file');
+    const title = stripHtml(formData.get('title') as string).slice(0, MAX_GALLERY_TITLE_LENGTH);
+    const description = stripHtml(formData.get('description') as string).slice(
+      0,
+      MAX_GALLERY_DESCRIPTION_LENGTH
+    );
+
+    if (!isReadableFileEntry(rawFile)) {
+      throw new AppError('Please select an image or video file to upload.');
+    }
+
+    const mime = (rawFile.type || '').trim().toLowerCase();
     let type: GalleryMediaType = 'image';
     if (mime.startsWith('video/')) {
       type = 'video';
     } else if (mime.startsWith('image/')) {
       type = 'image';
     } else {
-      throw new Error('Unsupported file type. Only images and videos are permitted.');
+      throw new AppError('Unsupported file type. Only images and videos are permitted.');
     }
 
-    if (type === 'image' && file.size > MAX_IMAGE_SIZE_BYTES) {
-      throw new Error('Image file exceeds the 10MB limit.');
+    const buffer = Buffer.from(await rawFile.arrayBuffer());
+    const fileMeta = { name: rawFile.name, type: rawFile.type, size: buffer.length };
+
+    let verifiedMime: string;
+    if (type === 'image') {
+      const imgValidation = validateUploadedImageBuffer(fileMeta, new Uint8Array(buffer), MAX_IMAGE_SIZE_BYTES);
+      if (!imgValidation.valid) {
+        throw new AppError(imgValidation.error || 'Invalid image file.');
+      }
+      verifiedMime = imgValidation.detectedMime || 'image/jpeg';
+    } else {
+      const vidValidation = validateUploadedVideoBuffer(fileMeta, new Uint8Array(buffer), MAX_VIDEO_SIZE_BYTES);
+      if (!vidValidation.valid) {
+        throw new AppError(vidValidation.error || 'Invalid video file.');
+      }
+      verifiedMime = vidValidation.detectedMime || 'video/mp4';
     }
 
-    if (type === 'video' && file.size > MAX_VIDEO_SIZE_BYTES) {
-      throw new Error('Video file exceeds the 100MB limit.');
-    }
-
-    const buffer = Buffer.from(await file.arrayBuffer());
     const uploadResult = await uploadBufferToCloudinary(
       buffer,
       'dawood-ox/gallery',
       type === 'video' ? 'video' : 'image',
-      mime || (type === 'video' ? 'video/mp4' : 'image/jpeg')
+      verifiedMime
     );
+    uploadedAssets.push({
+      publicId: uploadResult.public_id,
+      resourceType: type === 'video' ? 'video' : 'image',
+    });
 
     const validUserId = isValidObjectId(userId) ? userId : null;
 
@@ -494,9 +560,8 @@ export async function addGalleryItem(formData: FormData): Promise<{
       data: JSON.parse(JSON.stringify(newItem.toObject())),
     };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to add gallery item';
-    console.error('[addGalleryItem Error]:', error);
-    return { success: false, error: message };
+    await cleanupCloudinaryAssets(uploadedAssets);
+    return handleActionError<IGalleryItem>(error);
   }
 }
 
@@ -510,9 +575,15 @@ export async function deleteGalleryItem(id: string): Promise<{
 }> {
   try {
     await requireSuperAdminSession();
+
+    const cleanId = typeof id === 'string' ? id.trim() : '';
+    if (!Types.ObjectId.isValid(cleanId)) {
+      return { success: false, error: 'Invalid gallery item ID.' };
+    }
+
     await connectToDatabase();
 
-    const item = await GalleryItem.findById(id);
+    const item = await GalleryItem.findById(cleanId);
     if (!item) {
       return { success: false, error: 'Gallery item not found.' };
     }
@@ -527,15 +598,14 @@ export async function deleteGalleryItem(id: string): Promise<{
       }
     }
 
-    await GalleryItem.findByIdAndDelete(id);
+    await GalleryItem.findByIdAndDelete(cleanId);
 
     revalidatePath('/about');
     revalidatePath('/admin/about');
 
     return { success: true };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to delete gallery item';
-    return { success: false, error: message };
+    return handleActionError<never>(error);
   }
 }
 
@@ -548,20 +618,20 @@ function assertValidCloudinaryVideoUrl(urlString: string, expectedCloudName: str
   try {
     parsed = new URL(urlString);
   } catch {
-    throw new Error('Invalid Cloudinary video URL.');
+    throw new AppError('Invalid Cloudinary video URL.');
   }
 
   if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') {
-    throw new Error('Video URL must use HTTPS on res.cloudinary.com.');
+    throw new AppError('Video URL must use HTTPS on res.cloudinary.com.');
   }
 
   if (parsed.username || parsed.password || parsed.port) {
-    throw new Error('Video URL contains invalid credentials or port.');
+    throw new AppError('Video URL contains invalid credentials or port.');
   }
 
   const expectedPrefix = `/${expectedCloudName}/video/upload/`;
   if (!parsed.pathname.startsWith(expectedPrefix)) {
-    throw new Error('Video URL does not match the configured Cloudinary cloud or video upload path.');
+    throw new AppError('Video URL does not match the configured Cloudinary cloud or video upload path.');
   }
 
   return parsed;
@@ -620,24 +690,23 @@ export async function createGalleryVideoUploadSignature(input: {
     await requireSuperAdminSession();
 
     if (!isCloudinaryConfigured()) {
-      throw new Error(
-        'Cloudinary environment variables (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET) are missing or incomplete.'
-      );
+      console.error('[createGalleryVideoUploadSignature Config Error]: Missing Cloudinary env vars.');
+      throw new AppError('Media upload service is not configured on the server.');
     }
 
     const fileType = typeof input?.fileType === 'string' ? input.fileType.trim().toLowerCase() : '';
     const fileSize = typeof input?.fileSize === 'number' ? input.fileSize : NaN;
 
     if (!fileType.startsWith('video/')) {
-      throw new Error('Unsupported file type. Only video/* files are permitted for video upload.');
+      throw new AppError('Unsupported file type. Only video/* files are permitted for video upload.');
     }
 
     if (!Number.isFinite(fileSize) || fileSize <= 0) {
-      throw new Error('Video file is empty or has an invalid size.');
+      throw new AppError('Video file is empty or has an invalid size.');
     }
 
     if (fileSize > MAX_VIDEO_SIZE_BYTES) {
-      throw new Error('Video file exceeds the 100MB limit.');
+      throw new AppError('Video file exceeds the 100MB limit.');
     }
 
     const cfg = cloudinary.config();
@@ -646,7 +715,8 @@ export async function createGalleryVideoUploadSignature(input: {
     const apiSecret = typeof cfg.api_secret === 'string' ? cfg.api_secret.trim() : '';
 
     if (!cloudName || !apiKey || !apiSecret) {
-      throw new Error('Cloudinary server configuration is incomplete.');
+      console.error('[createGalleryVideoUploadSignature Config Error]: Cloudinary server configuration incomplete.');
+      throw new AppError('Media upload service is not configured on the server.');
     }
 
     const timestamp = Math.round(Date.now() / 1000);
@@ -668,9 +738,7 @@ export async function createGalleryVideoUploadSignature(input: {
       },
     };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to generate video upload signature';
-    console.error('[createGalleryVideoUploadSignature Error]:', message);
-    return { success: false, error: message };
+    return handleActionError<GalleryVideoUploadSignature>(error);
   }
 }
 
@@ -692,22 +760,22 @@ export async function saveGalleryVideoItem(input: {
     const userId = await requireSuperAdminSession();
 
     if (!isCloudinaryConfigured()) {
-      throw new Error(
-        'Cloudinary environment variables (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET) are missing or incomplete.'
-      );
+      console.error('[saveGalleryVideoItem Config Error]: Missing Cloudinary env vars.');
+      throw new AppError('Media upload service is not configured on the server.');
     }
 
     const cfg = cloudinary.config();
     const expectedCloudName = typeof cfg.cloud_name === 'string' ? cfg.cloud_name.trim() : '';
     if (!expectedCloudName) {
-      throw new Error('Cloudinary cloud name is not configured on the server.');
+      console.error('[saveGalleryVideoItem Config Error]: Cloudinary cloud name is not configured.');
+      throw new AppError('Media upload service is not configured on the server.');
     }
 
     const cleanPublicId = typeof input?.publicId === 'string' ? input.publicId.trim() : '';
     const cleanSecureUrl = typeof input?.secureUrl === 'string' ? input.secureUrl.trim() : '';
 
     if (!cleanPublicId || !cleanSecureUrl) {
-      throw new Error('Missing uploaded video identifier or URL.');
+      throw new AppError('Missing uploaded video identifier or URL.');
     }
 
     if (
@@ -718,24 +786,24 @@ export async function saveGalleryVideoItem(input: {
       cleanPublicId.includes('//') ||
       !/^[a-zA-Z0-9_\-./]+$/.test(cleanPublicId)
     ) {
-      throw new Error('Invalid Cloudinary public_id format.');
+      throw new AppError('Invalid Cloudinary public_id format.');
     }
 
     if (input.title !== undefined && typeof input.title !== 'string') {
-      throw new Error('Invalid gallery title.');
+      throw new AppError('Invalid gallery title.');
     }
     if (input.description !== undefined && typeof input.description !== 'string') {
-      throw new Error('Invalid gallery description.');
+      throw new AppError('Invalid gallery description.');
     }
 
     const cleanTitle = (input.title ?? '').trim();
     const cleanDescription = (input.description ?? '').trim();
 
     if (cleanTitle.length > MAX_GALLERY_TITLE_LENGTH) {
-      throw new Error(`Title must be ${MAX_GALLERY_TITLE_LENGTH} characters or fewer.`);
+      throw new AppError(`Title must be ${MAX_GALLERY_TITLE_LENGTH} characters or fewer.`);
     }
     if (cleanDescription.length > MAX_GALLERY_DESCRIPTION_LENGTH) {
-      throw new Error(`Description must be ${MAX_GALLERY_DESCRIPTION_LENGTH} characters or fewer.`);
+      throw new AppError(`Description must be ${MAX_GALLERY_DESCRIPTION_LENGTH} characters or fewer.`);
     }
 
     // Validate client-supplied URL strictly uses HTTPS and expected Cloudinary cloud
@@ -761,15 +829,11 @@ export async function saveGalleryVideoItem(input: {
         } catch (retryErr: unknown) {
           const retryInfo = extractSanitizedCloudinaryAdminError(retryErr);
           console.error('[saveGalleryVideoItem Admin Verification Error]:', retryInfo);
-          throw new Error(
-            `Could not verify uploaded video in Cloudinary (HTTP ${retryInfo.httpCode ?? 'unknown'}): ${retryInfo.message}`
-          );
+          throw new AppError('Could not verify uploaded video in Cloudinary. Please retry.');
         }
       } else {
         console.error('[saveGalleryVideoItem Admin Verification Error]:', firstErr);
-        throw new Error(
-          `Could not verify uploaded video in Cloudinary (HTTP ${firstErr.httpCode ?? 'unknown'}): ${firstErr.message}`
-        );
+        throw new AppError('Could not verify uploaded video in Cloudinary. Please retry.');
       }
     }
 
@@ -787,11 +851,11 @@ export async function saveGalleryVideoItem(input: {
       typeof assetRecord.bytes === 'number' ? assetRecord.bytes : undefined;
 
     if (!verifiedPublicId || verifiedPublicId !== cleanPublicId) {
-      throw new Error('Cloudinary asset public_id verification mismatch.');
+      throw new AppError('Cloudinary asset public_id verification mismatch.');
     }
 
     if (verifiedResourceType !== 'video') {
-      throw new Error('Verified Cloudinary asset is not a video.');
+      throw new AppError('Verified Cloudinary asset is not a video.');
     }
 
     const inExpectedFolder =
@@ -800,22 +864,22 @@ export async function saveGalleryVideoItem(input: {
       verifiedFolder === GALLERY_FOLDER;
 
     if (!inExpectedFolder) {
-      throw new Error('Uploaded video is not located in the authorized gallery folder.');
+      throw new AppError('Uploaded video is not located in the authorized gallery folder.');
     }
 
     if (!verifiedSecureUrl) {
-      throw new Error('Cloudinary asset verification did not return a secure_url.');
+      throw new AppError('Cloudinary asset verification did not return a secure_url.');
     }
 
     const parsedVerifiedUrl = assertValidCloudinaryVideoUrl(verifiedSecureUrl, expectedCloudName);
     const parsedClientUrl = assertValidCloudinaryVideoUrl(cleanSecureUrl, expectedCloudName);
 
     if (parsedVerifiedUrl.pathname !== parsedClientUrl.pathname) {
-      throw new Error('Uploaded video URL does not match the verified Cloudinary asset.');
+      throw new AppError('Uploaded video URL does not match the verified Cloudinary asset.');
     }
 
     if (verifiedBytes !== undefined && (verifiedBytes <= 0 || verifiedBytes > MAX_VIDEO_SIZE_BYTES)) {
-      throw new Error('Uploaded video size is invalid or exceeds the 100MB limit.');
+      throw new AppError('Uploaded video size is invalid or exceeds the 100MB limit.');
     }
 
     await connectToDatabase();
@@ -839,8 +903,6 @@ export async function saveGalleryVideoItem(input: {
       data: JSON.parse(JSON.stringify(newItem.toObject())),
     };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to save gallery video item';
-    console.error('[saveGalleryVideoItem Error]:', message);
-    return { success: false, error: message };
+    return handleActionError<IGalleryItem>(error);
   }
 }

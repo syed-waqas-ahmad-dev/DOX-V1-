@@ -14,6 +14,22 @@
  *   6. OTP Payload Secrecy & Scope: Response payload hygiene and verification that customer COD checkout does not require OTP.
  */
 
+// 0. Shim server-only for standalone tsx Node execution
+try {
+  const nodeModule = require('node:module') as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const origLoad = nodeModule._load;
+  nodeModule._load = function patchedVerifyLoad(request: string, parent: unknown, isMain: boolean): unknown {
+    if (request === 'server-only') {
+      return {};
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+} catch {
+  // Ignore if node:module hook is unavailable
+}
+
 // 1. Establish NextAuth mock hook in require.cache before importing routes/actions
 let currentSession: { user: { id: string; role?: string; name?: string; email?: string } } | null = null;
 

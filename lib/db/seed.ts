@@ -126,15 +126,29 @@ export async function seedDatabase(wipeExisting = true): Promise<SeedResult> {
   /* --------------------------------------------------------------------------
      2. SEED USERS (Super Admin, Operations Manager/Admin, Customer)
      -------------------------------------------------------------------------- */
+  const rawSuperAdminPassword = process.env.SEED_SUPER_ADMIN_PASSWORD?.trim();
+  const rawAdminPassword = process.env.SEED_ADMIN_PASSWORD?.trim();
+
+  if (!rawSuperAdminPassword || rawSuperAdminPassword.length < 8) {
+    throw new Error(
+      'Missing or weak SEED_SUPER_ADMIN_PASSWORD environment variable (minimum 8 characters required).'
+    );
+  }
+  if (!rawAdminPassword || rawAdminPassword.length < 8) {
+    throw new Error(
+      'Missing or weak SEED_ADMIN_PASSWORD environment variable (minimum 8 characters required).'
+    );
+  }
+
   const salt = await bcrypt.genSalt(10);
-  const adminPasswordHash = await bcrypt.hash('Admin@OX2026!', salt);
-  const dawoodPasswordHash = await bcrypt.hash('M@l@kD@wood123', salt);
+  const adminPasswordHash = await bcrypt.hash(rawAdminPassword, salt);
+  const dawoodPasswordHash = await bcrypt.hash(rawSuperAdminPassword, salt);
 
   const adminManagerId = new Types.ObjectId();
   const dawoodAdminId = new Types.ObjectId();
 
   const users = await User.insertMany([
-    // Only 1 Super Admin: Ahmad Syed Waqas (M@l@kD@wood123)
+    // Only 1 Super Admin: Ahmad Syed Waqas
     {
       _id: dawoodAdminId,
       name: 'Super Admin Ahmad Syed Waqas',

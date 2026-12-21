@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { apiErrorResponse } from '@/lib/api-error';
+import { Types } from 'mongoose';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { connectToDatabase } from '@/lib/db/connect';
+import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Notification } from '@/models/Notification';
 
 export async function POST(req: NextRequest) {
@@ -13,7 +15,7 @@ export async function POST(req: NextRequest) {
       session = null;
     }
 
-    if (!session?.user) {
+    if (!session?.user?.id || session.user.revoked) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized: Authentication required to mark notifications as read.' },
         { status: 401 }
@@ -21,11 +23,21 @@ export async function POST(req: NextRequest) {
     }
 
     const userId = session.user.id;
-    const body = await req.json().catch(() => ({}));
-    const { notificationId, all } = body;
+    const body = (await req.json().catch(() => ({}))) as {
+      notificationId?: unknown;
+      all?: unknown;
+    };
+    const notificationId = typeof body.notificationId === 'string' ? body.notificationId.trim() : '';
+    const all = body.all === true;
 
-    const conn = await connectToDatabase();
-    if (!conn) {
+    await connectToDatabase();
+    if (!isDatabaseConnected()) {
+      if (!canUseMockDatabase()) {
+        return NextResponse.json(
+          { success: false, error: 'Database connection unavailable.' },
+          { status: 503 }
+        );
+      }
       return NextResponse.json({
         success: true,
         message: 'Marked read (mock mode)',
@@ -42,6 +54,13 @@ export async function POST(req: NextRequest) {
     }
 
     if (notificationId) {
+      if (!Types.ObjectId.isValid(notificationId)) {
+        return NextResponse.json(
+          { success: false, error: 'Invalid notification ID format.' },
+          { status: 400 }
+        );
+      }
+
       const target = await Notification.findOne({
         _id: notificationId,
         $or: [{ userId }, { userId: 'all' }],
@@ -77,7 +96,9 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to mark notification as read';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/notifications/mark-read',
+      publicMessage: 'Failed to mark notification as read.',
+    });
   }
 }

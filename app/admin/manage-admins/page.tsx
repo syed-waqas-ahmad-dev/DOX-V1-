@@ -1,17 +1,19 @@
 import { redirect } from 'next/navigation';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
+import { verifySuperAdminAuth } from '@/lib/auth-guard';
 import { getAdminsList, type AdminUserItem } from './actions';
 import { ManageAdminsClient } from './ManageAdminsClient';
 
 export default async function ManageAdminsPage() {
   const session = await getServerSession(authOptions);
-  const sessionRole = (session?.user as { role?: string } | undefined)?.role;
+  if (!session?.user?.id || session.user.revoked) {
+    redirect('/login');
+  }
 
-  // Access control strictly checks super_admin
-  const isSuperAdmin = sessionRole === 'super_admin';
-
-  if (!isSuperAdmin) {
+  // Authoritatively verify Super Admin against live DB
+  const auth = await verifySuperAdminAuth();
+  if (!auth.authorized) {
     redirect('/admin?error=unauthorized');
   }
 
@@ -22,7 +24,7 @@ export default async function ManageAdminsPage() {
   return (
     <ManageAdminsClient
       initialAdmins={admins}
-      isSuperAdmin={isSuperAdmin}
+      isSuperAdmin={true}
     />
   );
 }

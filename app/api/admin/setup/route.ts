@@ -1,13 +1,32 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { apiErrorResponse } from '@/lib/api-error';
 import { connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
+import { extractClientIp, rateLimit } from '@/lib/rate-limit';
 import { User } from '@/models/User';
 import { UserRole } from '@/types';
 import bcrypt from 'bcryptjs';
 
 export const dynamic = 'force-dynamic';
 
+function timingSafeSecretEqual(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 export async function POST(req: NextRequest) {
   try {
+    const ip = extractClientIp(req.headers);
+    const limitResult = await rateLimit(`admin-setup:${ip}`, 5, 15 * 60 * 1000);
+    if (!limitResult.success) {
+      return NextResponse.json(
+        { success: false, error: 'Too many setup attempts. Please try again later.' },
+        { status: 429 }
+      );
+    }
+
     const requiredAccessKey = process.env.ADMIN_ACCESS_KEY?.trim();
     if (!requiredAccessKey) {
       return NextResponse.json(
@@ -27,7 +46,7 @@ export async function POST(req: NextRequest) {
 
     const providedKey = headerKey || (typeof body.setupKey === 'string' ? body.setupKey.trim() : '');
 
-    if (!providedKey || providedKey !== requiredAccessKey) {
+    if (!timingSafeSecretEqual(providedKey, requiredAccessKey)) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized: Invalid setup access key provided.' },
         { status: 401 }
@@ -48,15 +67,11 @@ export async function POST(req: NextRequest) {
     try {
       await User.init();
     } catch (indexError: unknown) {
-      const errorMsg = indexError instanceof Error ? indexError.message : 'Unknown index initialization error';
-      console.error('[SETUP ERROR] User model index initialization failed:', errorMsg);
-      return NextResponse.json(
-        {
-          success: false,
-          error: `Database index initialization failed: ${errorMsg}. Setup halted to prevent unconstrained account provisioning.`,
-        },
-        { status: 500 }
-      );
+      return apiErrorResponse(indexError, {
+        route: 'POST /api/admin/setup:init',
+        publicMessage: 'Database index initialization failed. Setup halted to prevent unconstrained account provisioning.',
+        status: 500,
+      });
     }
 
     // Idempotency check: Ensure only one active Super Admin can ever be provisioned
@@ -104,30 +119,33 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Check if a user with this email already exists
-    const existingUser = await User.findOne({ email: emailCandidate });
+    // Never overwrite or hijack an existing user account during initial Super Admin setup
+    const existingUser = await User.findOne({ email: emailCandidate }).select('_id').lean();
+    if (existingUser) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'An account with this email already exists. Setup cannot overwrite existing accounts.',
+        },
+        { status: 409 }
+      );
+    }
+
     const salt = await bcrypt.genSalt(12);
     const hashedPassword = await bcrypt.hash(passwordCandidate, salt);
 
-    if (existingUser) {
-      existingUser.role = UserRole.SUPER_ADMIN;
-      existingUser.password = hashedPassword;
-      existingUser.isEmailVerified = true;
-      existingUser.isPhoneVerified = true;
-      existingUser.isDeleted = false;
-      await existingUser.save();
-    } else {
-      await User.create({
-        name: nameCandidate,
-        email: emailCandidate,
-        password: hashedPassword,
-        role: UserRole.SUPER_ADMIN,
-        isEmailVerified: true,
-        isPhoneVerified: true,
-        isDeleted: false,
-        referralCode: 'OX-SUPERADMIN',
-      });
-    }
+    await User.create({
+      name: nameCandidate,
+      email: emailCandidate,
+      password: hashedPassword,
+      role: UserRole.SUPER_ADMIN,
+      isActive: true,
+      tokenVersion: 0,
+      isEmailVerified: true,
+      isPhoneVerified: true,
+      isDeleted: false,
+      referralCode: 'OX-SUPERADMIN',
+    });
 
     return NextResponse.json({
       success: true,
@@ -149,8 +167,10 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
-    const message = error instanceof Error ? error.message : 'Unknown error during Super Admin provisioning.';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/admin/setup',
+      publicMessage: 'Unknown error during Super Admin provisioning.',
+    });
   }
 }
 

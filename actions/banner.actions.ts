@@ -14,9 +14,21 @@ import { BannerPosition, type IBanner } from '@/types';
 import { MockDb } from '@/lib/db/mock-store';
 import { Types } from 'mongoose';
 import { revalidatePath } from 'next/cache';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
+import { z } from 'zod';
+import { verifyElevatedAdminAuth } from '@/lib/auth-guard';
+import { sanitizeSafeLinkUrl, stripHtml } from '@/lib/sanitize';
+
+const bannerPayloadSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  image: z.string().trim().max(1000).optional(),
+  mobileImage: z.string().trim().max(1000).optional(),
+  link: z.string().trim().max(500).optional(),
+  position: z.nativeEnum(BannerPosition).optional(),
+  order: z.number().int().min(0).max(10000).optional(),
+  isActive: z.boolean().optional(),
+  startsAt: z.union([z.date(), z.string()]).optional(),
+  expiresAt: z.union([z.date(), z.string()]).optional(),
+});
 
 /**
  * Private helper to verify that the caller has elevated administrative clearance (SUPER_ADMIN or ADMIN).
@@ -25,13 +37,8 @@ import { isElevatedAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
  */
 async function verifyBannerAdminAuth(): Promise<boolean> {
   try {
-    const auth = await verifyDepartmentAuth({ allowElevatedAdmin: true });
-    if (auth.authorized) return true;
-    if (canUseMockDatabase()) {
-      const session = await getServerSession(authOptions).catch(() => null);
-      return isElevatedAdminRole((session?.user as { role?: string } | undefined)?.role);
-    }
-    return false;
+    const auth = await verifyElevatedAdminAuth();
+    return auth.authorized;
   } catch {
     return false;
   }
@@ -72,7 +79,7 @@ export async function getBanners(position?: BannerPosition): Promise<ActionResul
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable: Unable to retrieve banners.');
       }
       const filtered = position ? DEFAULT_BANNERS.filter((b) => b.position === position) : DEFAULT_BANNERS;
@@ -83,20 +90,8 @@ export async function getBanners(position?: BannerPosition): Promise<ActionResul
     if (position) query.position = position;
 
     const banners = await Banner.find(query).sort({ order: 1 }).lean();
-    if (!banners || banners.length === 0) {
-      if (canUseMockDatabase()) {
-        const filtered = position ? DEFAULT_BANNERS.filter((b) => b.position === position) : DEFAULT_BANNERS;
-        return successResponse(filtered);
-      }
-      return successResponse([]);
-    }
-
-    return successResponse(JSON.parse(JSON.stringify(banners)));
+    return successResponse(JSON.parse(JSON.stringify(banners || [])));
   } catch (error: unknown) {
-    if (canUseMockDatabase()) {
-      const filtered = position ? DEFAULT_BANNERS.filter((b) => b.position === position) : DEFAULT_BANNERS;
-      return successResponse(filtered);
-    }
     return handleActionError(error);
   }
 }
@@ -110,28 +105,15 @@ export async function getAllAdminBanners(): Promise<ActionResult<IBanner[]>> {
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable: Unable to retrieve banners.');
       }
       return successResponse(MockDb.getAllBanners());
     }
 
     const banners = await Banner.find().sort({ order: 1, createdAt: -1 }).lean();
-    if (!banners || banners.length === 0) {
-      if (canUseMockDatabase()) {
-        return successResponse(MockDb.getAllBanners());
-      }
-      return successResponse([]);
-    }
-
-    return successResponse(JSON.parse(JSON.stringify(banners)));
+    return successResponse(JSON.parse(JSON.stringify(banners || [])));
   } catch (error: unknown) {
-    if (!(await verifyBannerAdminAuth())) {
-      return errorResponse('Unauthorized: Administrative clearance required.');
-    }
-    if (canUseMockDatabase()) {
-      return successResponse(MockDb.getAllBanners());
-    }
     return handleActionError(error);
   }
 }
@@ -142,48 +124,57 @@ export async function createBanner(payload: Partial<IBanner>): Promise<ActionRes
       return errorResponse('Unauthorized: Administrative clearance required to create banners.');
     }
 
+    const parsed = bannerPayloadSchema.safeParse(payload);
+    if (!parsed.success) {
+      return errorResponse(parsed.error.issues[0]?.message || 'Invalid banner details.');
+    }
+    const data = parsed.data;
+
+    const linkCheck = sanitizeSafeLinkUrl(data.link ?? '/shop', { allowExternalHttps: true });
+    if (!linkCheck.valid) {
+      return errorResponse(linkCheck.error || 'Invalid banner link URL.');
+    }
+    const imgCheck = sanitizeSafeLinkUrl(data.image ?? '', { allowExternalHttps: true });
+    if (!imgCheck.valid) {
+      return errorResponse(imgCheck.error || 'Invalid banner image URL.');
+    }
+    const mobileImgCheck = sanitizeSafeLinkUrl(data.mobileImage ?? data.image ?? '', {
+      allowExternalHttps: true,
+    });
+    if (!mobileImgCheck.valid) {
+      return errorResponse(mobileImgCheck.error || 'Invalid banner mobile image URL.');
+    }
+
+    const safePayload: Partial<IBanner> = {
+      title: stripHtml(data.title || 'Special Promotion — OX Shoes'),
+      image: imgCheck.sanitized || '',
+      mobileImage: mobileImgCheck.sanitized || imgCheck.sanitized || '',
+      link: linkCheck.sanitized || '/shop',
+      position: data.position || BannerPosition.HERO,
+      order: data.order ?? 1,
+      isActive: data.isActive !== undefined ? data.isActive : true,
+      startsAt: (data.startsAt as Date) || new Date(),
+      expiresAt: (data.expiresAt as Date) || new Date(Date.now() + 60 * 24 * 60 * 60 * 1000),
+    };
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable: Unable to create banner.');
       }
-      const created = MockDb.addBanner(payload);
+      const created = MockDb.addBanner(safePayload);
       revalidatePath('/admin');
       revalidatePath('/');
       return successResponse(created);
     }
 
-    const doc = await Banner.create({
-      title: payload.title || 'Special Promotion — OX Shoes',
-      image: payload.image || '',
-      mobileImage: payload.mobileImage || payload.image || '',
-      link: payload.link || '/shop',
-      position: payload.position || BannerPosition.HERO,
-      order: Number(payload.order) || 1,
-      isActive: payload.isActive !== undefined ? payload.isActive : true,
-      startsAt: payload.startsAt || new Date(),
-      expiresAt: payload.expiresAt || new Date(Date.now() + 60 * 24 * 60 * 60 * 1000),
-    });
+    const doc = await Banner.create(safePayload);
 
-    if (canUseMockDatabase()) {
-      MockDb.addBanner(doc);
-    }
     revalidatePath('/admin');
     revalidatePath('/');
     return successResponse(JSON.parse(JSON.stringify(doc)));
   } catch (error: unknown) {
-    if (!(await verifyBannerAdminAuth())) {
-      return errorResponse('Unauthorized: Administrative clearance required to create banners.');
-    }
-    if (canUseMockDatabase()) {
-      const created = MockDb.addBanner(payload);
-      if (created) {
-        revalidatePath('/admin');
-        revalidatePath('/');
-        return successResponse(created);
-      }
-    }
     return handleActionError(error);
   }
 }
@@ -197,50 +188,60 @@ export async function updateBanner(
       return errorResponse('Unauthorized: Administrative clearance required to update banners.');
     }
 
+    const parsed = bannerPayloadSchema.safeParse(updates);
+    if (!parsed.success) {
+      return errorResponse(parsed.error.issues[0]?.message || 'Invalid banner updates.');
+    }
+    const data = parsed.data;
+    const safeUpdates: Record<string, unknown> = {};
+    if (data.title !== undefined) safeUpdates.title = stripHtml(data.title);
+    if (data.position !== undefined) safeUpdates.position = data.position;
+    if (data.order !== undefined) safeUpdates.order = data.order;
+    if (data.isActive !== undefined) safeUpdates.isActive = data.isActive;
+    if (data.startsAt !== undefined) safeUpdates.startsAt = data.startsAt;
+    if (data.expiresAt !== undefined) safeUpdates.expiresAt = data.expiresAt;
+    if (data.link !== undefined) {
+      const check = sanitizeSafeLinkUrl(data.link, { allowExternalHttps: true });
+      if (!check.valid) return errorResponse(check.error || 'Invalid banner link.');
+      safeUpdates.link = check.sanitized || '/shop';
+    }
+    if (data.image !== undefined) {
+      const check = sanitizeSafeLinkUrl(data.image, { allowExternalHttps: true });
+      if (!check.valid) return errorResponse(check.error || 'Invalid banner image URL.');
+      safeUpdates.image = check.sanitized || '';
+    }
+    if (data.mobileImage !== undefined) {
+      const check = sanitizeSafeLinkUrl(data.mobileImage, { allowExternalHttps: true });
+      if (!check.valid) return errorResponse(check.error || 'Invalid banner mobile image URL.');
+      safeUpdates.mobileImage = check.sanitized || '';
+    }
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable: Unable to update banner.');
       }
-      const updated = MockDb.updateBanner(bannerId, updates);
+      const updated = MockDb.updateBanner(bannerId, safeUpdates as Partial<IBanner>);
       if (!updated) return errorResponse('Banner not found.');
       revalidatePath('/admin');
       revalidatePath('/');
       return successResponse(updated);
     }
 
-    const doc = await Banner.findByIdAndUpdate(bannerId, { $set: updates }, { new: true }).lean();
+    if (!Types.ObjectId.isValid(bannerId)) {
+      return errorResponse('Invalid banner ID.');
+    }
+
+    const doc = await Banner.findByIdAndUpdate(bannerId, { $set: safeUpdates }, { new: true }).lean();
     if (!doc) {
-      if (canUseMockDatabase()) {
-        const updated = MockDb.updateBanner(bannerId, updates);
-        if (updated) {
-          revalidatePath('/admin');
-          revalidatePath('/');
-          return successResponse(updated);
-        }
-      }
       return errorResponse('Banner not found.');
     }
 
-    if (canUseMockDatabase()) {
-      MockDb.updateBanner(bannerId, updates);
-    }
     revalidatePath('/admin');
     revalidatePath('/');
     return successResponse(JSON.parse(JSON.stringify(doc)));
   } catch (error: unknown) {
-    if (!(await verifyBannerAdminAuth())) {
-      return errorResponse('Unauthorized: Administrative clearance required to update banners.');
-    }
-    if (canUseMockDatabase()) {
-      const updated = MockDb.updateBanner(bannerId, updates);
-      if (updated) {
-        revalidatePath('/admin');
-        revalidatePath('/');
-        return successResponse(updated);
-      }
-    }
     return handleActionError(error);
   }
 }
@@ -254,7 +255,7 @@ export async function deleteBanner(bannerId: string): Promise<ActionResult<{ del
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable: Unable to delete banner.');
       }
       const ok = MockDb.deleteBanner(bannerId);
@@ -263,24 +264,16 @@ export async function deleteBanner(bannerId: string): Promise<ActionResult<{ del
       return successResponse({ deleted: ok });
     }
 
-    await Banner.findByIdAndDelete(bannerId);
-    if (canUseMockDatabase()) {
-      MockDb.deleteBanner(bannerId);
+    if (!Types.ObjectId.isValid(bannerId)) {
+      return errorResponse('Invalid banner ID.');
     }
+
+    await Banner.findByIdAndDelete(bannerId);
     revalidatePath('/admin');
     revalidatePath('/');
 
     return successResponse({ deleted: true });
   } catch (error: unknown) {
-    if (!(await verifyBannerAdminAuth())) {
-      return errorResponse('Unauthorized: Administrative clearance required to delete banners.');
-    }
-    if (canUseMockDatabase()) {
-      const ok = MockDb.deleteBanner(bannerId);
-      revalidatePath('/admin');
-      revalidatePath('/');
-      return successResponse({ deleted: ok });
-    }
     return handleActionError(error);
   }
 }

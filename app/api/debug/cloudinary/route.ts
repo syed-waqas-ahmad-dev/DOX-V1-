@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifySuperAdminAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
 import { cloudinary, isCloudinaryConfigured } from '@/lib/cloudinary';
 
 /**
@@ -109,7 +110,9 @@ export async function POST(_req: NextRequest) {
       status: response.status,
     });
   } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : 'Diagnostic execution error';
-    return NextResponse.json({ success: false, error: msg }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/debug/cloudinary',
+      publicMessage: 'Diagnostic execution error.',
+    });
   }
 }

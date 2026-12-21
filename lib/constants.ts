@@ -10,6 +10,11 @@ export const CURRENCY_CODE = 'PKR';
 export const GST_RATE = 0.17; // 17% Pakistani General Sales Tax
 export const FREE_SHIPPING_THRESHOLD = 5000; // Free shipping over PKR 5,000
 export const COD_MAX_LIMIT_WITHOUT_OTP = 10000; // Require OTP verification for COD > PKR 10,000
+// Hard ceiling (in PKR) on any single admin wallet credit or debit adjustment (applies to both ADMIN and SUPER_ADMIN).
+export const ADMIN_WALLET_ADJUSTMENT_MAX_PKR = 100_000;
+// Threshold (in PKR) above which a single wallet adjustment requires SUPER_ADMIN clearance (ADMIN adjustments above this value are rejected).
+// Currently equals ADMIN_WALLET_ADJUSTMENT_MAX_PKR; lower this value (e.g. 10_000) to cap ADMIN below SUPER_ADMIN.
+export const ADMIN_WALLET_SUPER_ADMIN_ONLY_ABOVE_PKR = ADMIN_WALLET_ADJUSTMENT_MAX_PKR;
 
 export const STORE_ADDRESS = {
   name: 'Bajaur OX Shoes',

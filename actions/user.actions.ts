@@ -16,8 +16,8 @@ import { handleActionError } from '@/lib/error-handler';
 import { Types } from 'mongoose';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole } from '@/lib/auth-guard';
-import type { IUser, IAddress } from '@/types';
+import { verifyElevatedAdminAuth } from '@/lib/auth-guard';
+import { UserRole, type IUser, type IAddress } from '@/types';
 
 /**
  * Retrieve user profile details.
@@ -38,15 +38,24 @@ export async function getUserProfile(userId?: string): Promise<ActionResult<Part
       return errorResponse('Unauthenticated: Please sign in to view user profile.');
     }
 
-    const sessionUser = session.user as { id?: string; email?: string; role?: string };
-    const isElevatedAdmin = isElevatedAdminRole(sessionUser.role);
-
-    // Non-elevated roles (CUSTOMER, MANAGER) can only query their own profile
-    if (userId && !isElevatedAdmin && userId !== sessionUser.id) {
-      return errorResponse("Unauthorized: Cannot access another customer's profile.");
+    const sessionUser = session.user as { id?: string; email?: string; role?: string; revoked?: boolean };
+    if (!sessionUser.id || sessionUser.revoked) {
+      return errorResponse('Unauthenticated: Please sign in to view user profile.');
     }
 
-    const targetUserId = isElevatedAdmin && userId ? userId.trim() : sessionUser.id;
+    const requestedUserId = typeof userId === 'string' ? userId.trim() : '';
+    let isElevatedAdmin = false;
+    let elevatedRole: UserRole | null = null;
+    if (requestedUserId && requestedUserId !== sessionUser.id) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse("Unauthorized: Cannot access another customer's profile.");
+      }
+      isElevatedAdmin = true;
+      elevatedRole = elevatedAuth.role;
+    }
+
+    const targetUserId = isElevatedAdmin && requestedUserId ? requestedUserId : sessionUser.id;
     if (!targetUserId || typeof targetUserId !== 'string' || !targetUserId.trim()) {
       return errorResponse('Invalid session: Missing user identifier.');
     }
@@ -63,11 +72,19 @@ export async function getUserProfile(userId?: string): Promise<ActionResult<Part
     }
 
     const user = await User.findById(cleanTargetId)
-      .select('name email phone addresses referralCode role createdAt')
+      .select('name email phone addresses referralCode role isActive createdAt')
       .lean();
 
     if (!user) {
       return errorResponse('User account not found.');
+    }
+
+    if (
+      cleanTargetId !== sessionUser.id &&
+      user.role === UserRole.SUPER_ADMIN &&
+      elevatedRole !== UserRole.SUPER_ADMIN
+    ) {
+      return errorResponse('Unauthorized: Cannot access a Super Admin account.');
     }
 
     return successResponse(JSON.parse(JSON.stringify(user)));
@@ -93,14 +110,22 @@ export async function addAddress(userId: string, input: AddressInput): Promise<A
       return errorResponse('Unauthenticated: Please sign in to add an address.');
     }
 
-    const sessionUser = session.user as { id?: string; role?: string };
-    const isElevatedAdmin = isElevatedAdminRole(sessionUser.role);
-
-    if (userId !== sessionUser.id && !isElevatedAdmin) {
-      return errorResponse("Unauthorized: Cannot modify addresses for another customer.");
+    const sessionUser = session.user as { id?: string; role?: string; revoked?: boolean };
+    if (!sessionUser.id || sessionUser.revoked) {
+      return errorResponse('Unauthenticated: Please sign in to add an address.');
     }
 
-    if (!userId || !Types.ObjectId.isValid(userId)) {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    let elevatedRole: UserRole | null = null;
+    if (cleanUserId !== sessionUser.id) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse("Unauthorized: Cannot modify addresses for another customer.");
+      }
+      elevatedRole = elevatedAuth.role;
+    }
+
+    if (!cleanUserId || !Types.ObjectId.isValid(cleanUserId)) {
       return errorResponse('Invalid user ID format.');
     }
 
@@ -114,9 +139,17 @@ export async function addAddress(userId: string, input: AddressInput): Promise<A
       return successResponse([validated as unknown as IAddress], 'Address added successfully.');
     }
 
-    const user = await User.findById(userId);
+    const user = await User.findById(cleanUserId);
     if (!user) {
       return errorResponse('User not found.');
+    }
+
+    if (
+      cleanUserId !== sessionUser.id &&
+      user.role === UserRole.SUPER_ADMIN &&
+      elevatedRole !== UserRole.SUPER_ADMIN
+    ) {
+      return errorResponse('Unauthorized: Cannot modify addresses for a Super Admin account.');
     }
 
     if (validated.isDefault) {
@@ -153,14 +186,22 @@ export async function deleteAddress(userId: string, addressId: string): Promise<
       return errorResponse('Unauthenticated: Please sign in to remove an address.');
     }
 
-    const sessionUser = session.user as { id?: string; role?: string };
-    const isElevatedAdmin = isElevatedAdminRole(sessionUser.role);
-
-    if (userId !== sessionUser.id && !isElevatedAdmin) {
-      return errorResponse("Unauthorized: Cannot modify addresses for another customer.");
+    const sessionUser = session.user as { id?: string; role?: string; revoked?: boolean };
+    if (!sessionUser.id || sessionUser.revoked) {
+      return errorResponse('Unauthenticated: Please sign in to remove an address.');
     }
 
-    if (!userId || !Types.ObjectId.isValid(userId)) {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    let elevatedRole: UserRole | null = null;
+    if (cleanUserId !== sessionUser.id) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse("Unauthorized: Cannot modify addresses for another customer.");
+      }
+      elevatedRole = elevatedAuth.role;
+    }
+
+    if (!cleanUserId || !Types.ObjectId.isValid(cleanUserId)) {
       return errorResponse('Invalid user ID format.');
     }
 
@@ -173,9 +214,17 @@ export async function deleteAddress(userId: string, addressId: string): Promise<
       return successResponse([], 'Address removed.');
     }
 
-    const user = await User.findById(userId);
+    const user = await User.findById(cleanUserId);
     if (!user) {
       return errorResponse('User not found.');
+    }
+
+    if (
+      cleanUserId !== sessionUser.id &&
+      user.role === UserRole.SUPER_ADMIN &&
+      elevatedRole !== UserRole.SUPER_ADMIN
+    ) {
+      return errorResponse('Unauthorized: Cannot modify addresses for a Super Admin account.');
     }
 
     user.addresses = user.addresses.filter((addr) => addr._id?.toString() !== addressId) as unknown as IAddress[];

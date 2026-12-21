@@ -12,14 +12,12 @@ import { Product } from '@/models/Product';
 import { User } from '@/models/User';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
 import { handleActionError } from '@/lib/error-handler';
-import { OrderStatus, PaymentStatus, type AdminDashboardMetrics, UserRole } from '@/types';
+import { OrderStatus, PaymentStatus, type AdminDashboardMetrics } from '@/types';
 import { MockDb } from '@/lib/db/mock-store';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { isElevatedAdminRole, verifyDepartmentAuth } from '@/lib/auth-guard';
+import { verifyElevatedAdminAuth } from '@/lib/auth-guard';
 
 export async function getAdminMetrics(): Promise<ActionResult<AdminDashboardMetrics>> {
-  const auth = await verifyDepartmentAuth({ allowElevatedAdmin: true });
+  const auth = await verifyElevatedAdminAuth();
   if (!auth.authorized) {
     return errorResponse(auth.error || 'Unauthorized: Administrative clearance required.');
   }
@@ -79,7 +77,7 @@ export async function getAdminMetrics(): Promise<ActionResult<AdminDashboardMetr
     };
 
     if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Unable to load admin metrics.');
       }
       return successResponse(fallbackMock());

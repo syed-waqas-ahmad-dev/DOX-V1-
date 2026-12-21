@@ -69,6 +69,11 @@ const reviewSchema = new Schema<IReview, ReviewModelType>(
       default: 0,
       min: [0, 'Helpful count cannot be negative'],
     },
+    helpfulVoters: {
+      type: [Schema.Types.ObjectId],
+      ref: 'User',
+      default: [],
+    },
   },
   {
     timestamps: true,

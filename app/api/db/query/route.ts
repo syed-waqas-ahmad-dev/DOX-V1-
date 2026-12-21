@@ -6,12 +6,12 @@
  */
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { verifyElevatedAdminAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
 import { connectToDatabase } from '@/lib/db/connect';
 import { Product, Order, User, Category } from '@/models';
 import { paginateQuery } from '@/lib/db/pagination';
-import { ProductCategory, ProductSubCategory, UserRole, type IProduct } from '@/types';
+import { ProductCategory, ProductSubCategory, type IProduct } from '@/types';
 import type { Filter } from 'mongodb';
 
 export const dynamic = 'force-dynamic';
@@ -25,25 +25,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-    const sessionRole = (session?.user as { role?: string } | undefined)?.role;
-
-    if (!session?.user) {
+    const auth = await verifyElevatedAdminAuth();
+    if (!auth.authorized) {
       return NextResponse.json(
-        { success: false, error: 'Unauthorized: Authentication required.' },
-        { status: 401 }
-      );
-    }
-
-    if (sessionRole !== UserRole.ADMIN && sessionRole !== UserRole.SUPER_ADMIN) {
-      return NextResponse.json(
-        { success: false, error: 'Forbidden: Administrative privileges required.' },
-        { status: 403 }
+        {
+          success: false,
+          error: auth.error || (auth.userId ? 'Forbidden: Administrative privileges required.' : 'Unauthorized: Authentication required.'),
+        },
+        { status: auth.userId ? 403 : 401 }
       );
     }
 
@@ -178,7 +167,9 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Query execution error';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(error, {
+      route: 'POST /api/db/query',
+      publicMessage: 'Query execution failed.',
+    });
   }
 }

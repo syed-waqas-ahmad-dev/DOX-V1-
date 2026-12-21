@@ -8,9 +8,8 @@
  */
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { UserRole } from '@/types';
+import { verifySuperAdminAuth } from '@/lib/auth-guard';
+import { apiErrorResponse } from '@/lib/api-error';
 import { seedDatabase } from '@/lib/db/seed';
 
 export const dynamic = 'force-dynamic';
@@ -28,26 +27,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2. Authentication & RBAC Check: Require authenticated Super Administrator
-    let session = null;
-    try {
-      session = await getServerSession(authOptions);
-    } catch {
-      session = null;
-    }
-    const sessionRole = (session?.user as { role?: string } | undefined)?.role;
-
-    if (!session?.user) {
+    // 2. Authentication & RBAC Check: Require live-verified active Super Administrator
+    const auth = await verifySuperAdminAuth();
+    if (!auth.authorized) {
       return NextResponse.json(
-        { success: false, error: 'Unauthorized: Authentication required.' },
-        { status: 401 }
-      );
-    }
-
-    if (sessionRole !== UserRole.SUPER_ADMIN) {
-      return NextResponse.json(
-        { success: false, error: 'Forbidden: Only Super Administrators can execute database seeding.' },
-        { status: 403 }
+        {
+          success: false,
+          error: auth.error || (auth.userId ? 'Forbidden: Only Super Administrators can execute database seeding.' : 'Unauthorized: Authentication required.'),
+        },
+        { status: auth.userId ? 403 : 401 }
       );
     }
 
@@ -91,13 +79,9 @@ export async function POST(req: NextRequest) {
       results,
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Seeding failed';
-    return NextResponse.json(
-      {
-        success: false,
-        error: message,
-      },
-      { status: 500 }
-    );
+    return apiErrorResponse(error, {
+      route: 'POST /api/db/seed',
+      publicMessage: 'Database seeding failed.',
+    });
   }
 }

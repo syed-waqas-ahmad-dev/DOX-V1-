@@ -79,6 +79,12 @@ const couponSchema = new Schema<ICoupon, CouponModelType>(
       type: Boolean,
       default: false,
     },
+    assignedUserId: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
     startsAt: {
       type: Date,
       required: [true, 'Start date is required'],

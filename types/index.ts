@@ -332,6 +332,8 @@ export interface IUser {
   walletBalance: number;
   referralCode: string;
   referredBy?: Types.ObjectId | string;
+  isActive?: boolean;
+  tokenVersion?: number;
   isDeleted: boolean;
   deletedAt?: Date | null;
   createdAt: Date;
@@ -405,6 +407,8 @@ export interface IOrder {
   deliveredAt?: Date;
   codOtp?: string;
   codOtpExpiry?: Date;
+  codOtpAttempts?: number;
+  codOtpLockedUntil?: Date | null;
   notes?: string;
   adminNotes?: string;
   invoiceUrl?: string;
@@ -459,6 +463,7 @@ export interface IReview {
   isVerifiedPurchase: boolean;
   isApproved: boolean;
   helpfulCount: number;
+  helpfulVoters?: Types.ObjectId[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -502,6 +507,7 @@ export interface ICoupon {
   applicableBrands: ProductBrand[];
   isFirstOrderOnly: boolean;
   isReferralReward?: boolean;
+  assignedUserId?: Types.ObjectId | null;
   startsAt: Date;
   expiresAt: Date;
   isActive: boolean;
@@ -788,7 +794,6 @@ export interface CreateOrderPayload {
     };
     paymentMethod: PaymentMethod | string;
     couponCode?: string;
-    walletCreditUsed?: number;
     notes?: string;
     idempotencyKey?: string;
     codOtpToken?: string;
@@ -867,6 +872,7 @@ export interface IDeliveryPartner {
   currentLng?: number;
   lastLocationUpdate?: Date | string;
   isDeleted: boolean;
+  tokenVersion?: number;
   createdByAdminId?: string;
   createdAt: Date | string;
   updatedAt: Date | string;

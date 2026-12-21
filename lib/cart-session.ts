@@ -28,7 +28,7 @@ export async function resolveCartIdentity(
   }
 
   // 1. Authenticated User
-  if (session?.user?.id) {
+  if (session?.user?.id && !session.user.revoked) {
     const sessionUserId = session.user.id;
     const cleanProvided = (providedUserId || '').trim();
     if (cleanProvided && cleanProvided !== sessionUserId) {

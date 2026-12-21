@@ -2,23 +2,80 @@
 
 /**
  * @file actions/auth.actions.ts
- * @description Authentication Server Actions (login, register with referral code).
+ * @description Authentication Server Actions (customer registration with referral & verification).
  * Strict TypeScript: ZERO `any`.
  */
 
+import crypto from 'node:crypto';
 import { connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { User } from '@/models/User';
 import { Referral } from '@/models/Referral';
-import { signupSchema, loginSchema, type SignupInput, type LoginInput } from '@/lib/validators';
+import { signupSchema, type SignupInput } from '@/lib/validators';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
 import { handleActionError } from '@/lib/error-handler';
 import { ReferralStatus, UserRole, type IUser } from '@/types';
 import { Types } from 'mongoose';
-import { cookies } from 'next/headers';
-import { MockDb } from '@/lib/db/mock-store';
+import { cookies, headers } from 'next/headers';
+import { rateLimit, extractClientIp } from '@/lib/rate-limit';
+import { isResendConfigured, sendEmailVerificationEmail } from '@/lib/email';
+import {
+  createVerificationToken,
+  getCanonicalAppUrl,
+  revokeVerificationTokenByHash,
+} from '@/lib/verification-tokens';
+
+const REGISTER_RATE_LIMIT_IP_MAX = 10;
+const REGISTER_RATE_LIMIT_IP_WINDOW_MS = 3600000;
+const REFERRAL_CODE_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const MAX_ID_COLLISION_RETRIES = 5;
+
+function generateCryptoReferralCode(length = 4): string {
+  let code = '';
+  for (let i = 0; i < length; i++) {
+    code += REFERRAL_CODE_ALPHABET[crypto.randomInt(0, REFERRAL_CODE_ALPHABET.length)];
+  }
+  return `USR-${code}`;
+}
+
+function isReferralCodeDuplicateError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as {
+    code?: number;
+    message?: string;
+    keyPattern?: Record<string, unknown>;
+  };
+  const isDup =
+    candidate.code === 11000 ||
+    (typeof candidate.message === 'string' && candidate.message.includes('E11000'));
+  if (!isDup) return false;
+  if (candidate.keyPattern && 'referralCode' in candidate.keyPattern) return true;
+  return typeof candidate.message === 'string' && candidate.message.includes('referralCode');
+}
 
 export async function registerUser(input: SignupInput): Promise<ActionResult<Pick<IUser, '_id' | 'name' | 'email' | 'role'>>> {
   try {
+    let ip = 'unknown';
+    try {
+      const headerList = await headers();
+      ip = extractClientIp(headerList);
+    } catch {
+      ip = '127.0.0.1';
+    }
+
+    const rl = await rateLimit(
+      `register:ip:${ip}`,
+      REGISTER_RATE_LIMIT_IP_MAX,
+      REGISTER_RATE_LIMIT_IP_WINDOW_MS
+    );
+    if (rl.unavailable) {
+      if (process.env.NODE_ENV === 'production') {
+        return errorResponse('Service temporarily unavailable. Please try again later.');
+      }
+      console.warn('[registerUser] Rate limit store unavailable in non-production; continuing registration.');
+    } else if (!rl.success) {
+      return errorResponse('Too many registration attempts. Please try again later.');
+    }
+
     await connectToDatabase();
     const validated = signupSchema.parse(input);
 
@@ -62,22 +119,34 @@ export async function registerUser(input: SignupInput): Promise<ActionResult<Pic
       }
     }
 
-    // Generate unique referral code for the new user: USR-XXXX
-    const randomHex = Math.random().toString(36).substring(2, 6).toUpperCase();
-    const myReferralCode = `USR-${randomHex}`;
-
-    // Public signup strictly forces CUSTOMER role. Any user-supplied role is ignored.
-    const newUser = await User.create({
-      name: validated.name.trim(),
-      email: cleanEmail,
-      phone: validated.phone.trim(),
-      password: validated.password, // Mongoose pre-save hook hashes with bcrypt
-      role: UserRole.CUSTOMER,
-      walletBalance: 0,
-      referralCode: myReferralCode,
-      ...(referredBy ? { referredBy } : {}),
-      addresses: [],
-    });
+    // Generate unique referral code for the new user: USR-XXXX with bounded collision retry
+    let newUser = null;
+    for (let attempt = 0; attempt < MAX_ID_COLLISION_RETRIES; attempt++) {
+      const myReferralCode = generateCryptoReferralCode(4);
+      try {
+        // Public signup strictly forces CUSTOMER role. Any user-supplied role is ignored.
+        newUser = await User.create({
+          name: validated.name.trim(),
+          email: cleanEmail,
+          phone: validated.phone.trim(),
+          password: validated.password, // Mongoose pre-save hook hashes with bcrypt
+          role: UserRole.CUSTOMER,
+          walletBalance: 0,
+          referralCode: myReferralCode,
+          ...(referredBy ? { referredBy } : {}),
+          addresses: [],
+        });
+        break;
+      } catch (createErr: unknown) {
+        if (isReferralCodeDuplicateError(createErr) && attempt < MAX_ID_COLLISION_RETRIES - 1) {
+          continue;
+        }
+        throw createErr;
+      }
+    }
+    if (!newUser) {
+      return errorResponse('Unable to complete registration. Please try again.');
+    }
 
     // Create pending Referral record so referrer can see who registered
     if (referrerDoc) {
@@ -92,6 +161,39 @@ export async function registerUser(input: SignupInput): Promise<ActionResult<Pic
       });
     }
 
+    let message = 'Welcome to OX Shoes! Account created successfully.';
+    if (isResendConfigured()) {
+      try {
+        const issued = await createVerificationToken({
+          userId: newUser._id.toString(),
+          email: newUser.email,
+          purpose: 'email_verification',
+        });
+
+        if (issued.success && issued.rawToken && issued.tokenHash) {
+          const verifyUrl = `${getCanonicalAppUrl()}/verify-email?token=${encodeURIComponent(issued.rawToken)}`;
+          const delivery = await sendEmailVerificationEmail({
+            to: newUser.email,
+            name: newUser.name,
+            verifyUrl,
+            expiresMinutes: 30,
+          });
+
+          if (delivery.accepted) {
+            message =
+              'Welcome to OX Shoes! Account created. A verification email has been submitted for delivery; please check your inbox.';
+          } else {
+            await revokeVerificationTokenByHash(issued.tokenHash);
+            message =
+              'Welcome to OX Shoes! Account created, though we could not submit the verification email right now.';
+          }
+        }
+      } catch {
+        message =
+          'Welcome to OX Shoes! Account created, though we could not submit the verification email right now.';
+      }
+    }
+
     return successResponse(
       {
         _id: newUser._id.toString() as unknown as Types.ObjectId,
@@ -99,50 +201,9 @@ export async function registerUser(input: SignupInput): Promise<ActionResult<Pic
         email: newUser.email,
         role: newUser.role,
       },
-      'Welcome to OX Shoes! Account created successfully.'
+      message
     );
   } catch (error: unknown) {
     return handleActionError(error);
   }
 }
-
-export async function loginUser(input: LoginInput): Promise<ActionResult<Pick<IUser, '_id' | 'name' | 'email' | 'role'>>> {
-  try {
-    await connectToDatabase();
-    const validated = loginSchema.parse(input);
-    const email = validated.email.toLowerCase().trim();
-
-    if (!isDatabaseConnected()) {
-      return errorResponse('Database service is unavailable. Please try again.');
-    }
-
-    const user = await User.findOne({ email }).select('+password +role');
-    if (!user || !user.password) {
-      // Return identical error message without disclosing user existence
-      return errorResponse('Invalid email or password.');
-    }
-
-    const isMatch = await user.comparePassword(validated.password);
-    if (!isMatch) {
-      return errorResponse('Invalid email or password.');
-    }
-
-    // Retrieve genuine identity and role directly from the trusted database document
-    return successResponse(
-      {
-        _id: user._id.toString() as unknown as Types.ObjectId,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-      },
-      'Signed in successfully.'
-    );
-  } catch (error: unknown) {
-    return handleActionError(error);
-  }
-}
-
-export async function loginWithGoogleFallback(demoEmail?: string): Promise<ActionResult<Pick<IUser, '_id' | 'name' | 'email' | 'role'>>> {
-  return errorResponse('Google OAuth sign-in must be completed via the official authentication flow.');
-}
-

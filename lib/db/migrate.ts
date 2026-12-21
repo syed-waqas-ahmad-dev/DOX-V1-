@@ -6,7 +6,7 @@
  * Strict TypeScript: ZERO `any`.
  */
 
-import { Schema, model, models, type Model } from 'mongoose';
+import { Schema, model, models, type Model, type PipelineStage } from 'mongoose';
 import { connectToDatabase } from './connect';
 import { randomUUID } from 'node:crypto';
 
@@ -65,7 +65,257 @@ export interface MigrationStep {
   name: string;
   description: string;
   up: () => Promise<void>;
+  dryRun?: () => Promise<void>;
   down?: () => Promise<void>;
+}
+
+interface RawMongoIndexInfo {
+  name?: string;
+  key?: Record<string, unknown>;
+  unique?: boolean;
+  sparse?: boolean;
+  expireAfterSeconds?: number;
+  partialFilterExpression?: Record<string, unknown>;
+}
+
+interface SecurityIndexTarget {
+  collectionName: string;
+  uniqueField: string;
+  model: {
+    collection: {
+      collectionName?: string;
+      indexes: () => Promise<unknown[]>;
+    };
+    schema: {
+      indexes: () => Array<[Record<string, unknown>, Record<string, unknown>]>;
+    };
+    aggregate: (pipeline: PipelineStage[]) => Promise<Array<{ _id: unknown; count: number }>>;
+    createIndexes: () => Promise<unknown>;
+  };
+}
+
+function stableSortValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stableSortValue);
+  }
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[key] = stableSortValue((value as Record<string, unknown>)[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(stableSortValue(value ?? null));
+}
+
+function indexKeysEqual(a: Record<string, unknown> | undefined, b: Record<string, unknown>): boolean {
+  if (!a || typeof a !== 'object') return false;
+  const aEntries = Object.entries(a);
+  const bEntries = Object.entries(b);
+  if (aEntries.length !== bEntries.length) return false;
+  return aEntries.every(([k, v], i) => k === bEntries[i][0] && v === bEntries[i][1]);
+}
+
+function buildDefaultIndexName(keys: Record<string, unknown>): string {
+  return Object.entries(keys)
+    .map(([k, v]) => `${k}_${String(v)}`)
+    .join('_');
+}
+
+function extractMongoErrorDetails(err: unknown): { code?: number; codeName?: string; message: string } {
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; codeName?: unknown; message?: unknown };
+    return {
+      code: typeof rec.code === 'number' ? rec.code : undefined,
+      codeName: typeof rec.codeName === 'string' ? rec.codeName : undefined,
+      message: typeof rec.message === 'string' ? rec.message : String(err),
+    };
+  }
+  return { message: String(err) };
+}
+
+async function runStep006ForTarget(target: SecurityIndexTarget, dryRun: boolean): Promise<void> {
+  const { collectionName, uniqueField, model: targetModel } = target;
+
+  // 1. Inspect existing indexes (treat non-existent collection / NamespaceNotFound code 26 as empty)
+  let existingIndexes: RawMongoIndexInfo[] = [];
+  try {
+    existingIndexes = (await targetModel.collection.indexes()) as RawMongoIndexInfo[];
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    const isNamespaceMissing =
+      details.code === 26 ||
+      details.codeName === 'NamespaceNotFound' ||
+      details.message.includes('ns does not exist');
+    if (!isNamespaceMissing) {
+      throw new Error(
+        `[${collectionName}] Failed to inspect existing indexes: ${details.message}`
+      );
+    }
+    existingIndexes = [];
+  }
+
+  // 2. Compare existing indexes against expected schema indexes for key/option conflicts
+  const expectedSpecs = targetModel.schema.indexes();
+  for (const [expectedKey, expectedOpts] of expectedSpecs) {
+    const expectedName =
+      typeof expectedOpts.name === 'string' && expectedOpts.name.trim()
+        ? expectedOpts.name
+        : buildDefaultIndexName(expectedKey);
+
+    for (const existing of existingIndexes) {
+      if (existing.name === '_id_') continue;
+
+      const sameKeys = indexKeysEqual(existing.key, expectedKey);
+      const sameName = existing.name === expectedName;
+
+      if (sameKeys) {
+        const mismatchReasons: string[] = [];
+        if (Boolean(existing.unique) !== Boolean(expectedOpts.unique)) {
+          mismatchReasons.push(
+            `unique (existing=${Boolean(existing.unique)}, expected=${Boolean(expectedOpts.unique)})`
+          );
+        }
+        if (Boolean(existing.sparse) !== Boolean(expectedOpts.sparse)) {
+          mismatchReasons.push(
+            `sparse (existing=${Boolean(existing.sparse)}, expected=${Boolean(expectedOpts.sparse)})`
+          );
+        }
+        const existingExpire =
+          typeof existing.expireAfterSeconds === 'number' ? existing.expireAfterSeconds : undefined;
+        const expectedExpire =
+          typeof expectedOpts.expireAfterSeconds === 'number'
+            ? expectedOpts.expireAfterSeconds
+            : undefined;
+        if (existingExpire !== expectedExpire) {
+          mismatchReasons.push(
+            `expireAfterSeconds (existing=${String(existingExpire)}, expected=${String(expectedExpire)})`
+          );
+        }
+        if (
+          stableJson(existing.partialFilterExpression ?? null) !==
+          stableJson(expectedOpts.partialFilterExpression ?? null)
+        ) {
+          mismatchReasons.push('partialFilterExpression differs');
+        }
+        if (
+          typeof expectedOpts.name === 'string' &&
+          expectedOpts.name.trim() &&
+          existing.name !== expectedOpts.name
+        ) {
+          mismatchReasons.push(
+            `name (existing=${String(existing.name)}, expected=${expectedOpts.name})`
+          );
+        }
+
+        if (mismatchReasons.length > 0) {
+          throw new Error(
+            `[IndexOptionsConflict] Collection "${collectionName}" index "${String(existing.name || expectedName)}" on ${JSON.stringify(expectedKey)} conflicts with expected schema options: ${mismatchReasons.join('; ')}. Inspect and resolve manually without data loss before retrying.`
+          );
+        }
+      } else if (sameName) {
+        throw new Error(
+          `[IndexKeySpecsConflict] Collection "${collectionName}" already has index named "${expectedName}" on ${JSON.stringify(existing.key)} instead of expected ${JSON.stringify(expectedKey)}. Inspect and resolve manually before retrying.`
+        );
+      }
+    }
+  }
+
+  // 3. Read-only duplicate pre-check on the unique key field (never deletes documents)
+  const duplicates = await targetModel.aggregate([
+    { $group: { _id: `$${uniqueField}`, count: { $sum: 1 } } },
+    { $match: { count: { $gt: 1 } } },
+    { $limit: 5 },
+  ]);
+
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Cannot create unique index on ${collectionName}.${uniqueField}: found ${duplicates.length}+ duplicate group(s) (sample key=${String(duplicates[0]?._id)}). Resolve duplicates manually before retrying; no documents were deleted.`
+    );
+  }
+
+  if (dryRun) {
+    const missingNames = expectedSpecs
+      .map(([k, o]) =>
+        typeof o.name === 'string' && o.name.trim() ? o.name : buildDefaultIndexName(k)
+      )
+      .filter((expectedName, idx) => {
+        const [expectedKey] = expectedSpecs[idx];
+        return !existingIndexes.some(
+          (ex) => ex.name === expectedName || indexKeysEqual(ex.key, expectedKey)
+        );
+      });
+    console.log(
+      `[dry-run][006] ${collectionName}: existing=${existingIndexes.length}, duplicates(${uniqueField})=0, pendingCreate=${missingNames.length > 0 ? missingNames.join(', ') : 'none'}`
+    );
+    return;
+  }
+
+  // 4. Create indexes sequentially using standard Atlas free-tier createIndexes()
+  try {
+    await targetModel.createIndexes();
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    if (details.code === 11000 || details.message.includes('E11000')) {
+      throw new Error(
+        `Duplicate key error (E11000) creating unique index on ${collectionName}.${uniqueField}: ${details.message}. Resolve duplicate documents manually; no documents were deleted.`
+      );
+    }
+    if (
+      details.code === 85 ||
+      details.code === 86 ||
+      details.codeName === 'IndexOptionsConflict' ||
+      details.codeName === 'IndexKeySpecsConflict' ||
+      details.message.includes('IndexOptionsConflict') ||
+      details.message.includes('IndexKeySpecsConflict')
+    ) {
+      throw new Error(
+        `Index conflict (${details.codeName || details.code || 'IndexOptionsConflict'}) on ${collectionName}: ${details.message}. Inspect db.${collectionName}.getIndexes() before retrying.`
+      );
+    }
+    throw new Error(`[${collectionName}] createIndexes() failed: ${details.message}`);
+  }
+}
+
+async function executeStep006(dryRun: boolean): Promise<void> {
+  const [{ VerificationToken }, { OtpVerification }, { ConsumedToken }, { RateLimit }] =
+    await Promise.all([
+      import('@/models/VerificationToken'),
+      import('@/models/OtpVerification'),
+      import('@/models/ConsumedToken'),
+      import('@/models/RateLimit'),
+    ]);
+
+  const targets: SecurityIndexTarget[] = [
+    {
+      collectionName: 'verificationtokens',
+      uniqueField: 'tokenHash',
+      model: VerificationToken as unknown as SecurityIndexTarget['model'],
+    },
+    {
+      collectionName: 'otpverifications',
+      uniqueField: 'phone',
+      model: OtpVerification as unknown as SecurityIndexTarget['model'],
+    },
+    {
+      collectionName: 'consumedtokens',
+      uniqueField: 'jti',
+      model: ConsumedToken as unknown as SecurityIndexTarget['model'],
+    },
+    {
+      collectionName: 'ratelimits',
+      uniqueField: 'key',
+      model: RateLimit as unknown as SecurityIndexTarget['model'],
+    },
+  ];
+
+  for (const target of targets) {
+    await runStep006ForTarget(target, dryRun);
+  }
 }
 
 /**
@@ -170,7 +420,48 @@ export const migrationRegistry: MigrationStep[] = [
       );
     },
   },
+  /* ==========================================================================
+     Step 006 README — Security Token & Rate-Limit Unique / TTL Indexes
+     ==========================================================================
+     (a) Exact commands to run safely (without running unrecorded steps 001-005):
+         1. Dry-run (read-only conflict & duplicate checks; writes no lock/ledger):
+            npx tsx scripts/run-migrations.ts --step=006_create_security_token_and_rate_limit_indexes --dry-run
+         2. Apply Step 006 only:
+            npx tsx scripts/run-migrations.ts --step=006_create_security_token_and_rate_limit_indexes
+
+     (b) Dev/Staging Cleanup Note (DO NOT automate in Step 006):
+         Databases previously created with Mongoose `autoIndex: true` may already
+         contain redundant single-field indexes on `verificationtokens`:
+           - `userId_1`   (covered by `userId_1_purpose_1_usedAt_1`)
+           - `email_1`    (covered by `email_1_purpose_1_createdAt_-1`)
+           - `purpose_1`  (low-cardinality, unused standalone)
+         They are harmless for correctness and are NOT dropped by Step 006.
+         If you want to reduce write overhead on dev/staging, drop them manually
+         in mongosh (OPTIONAL):
+           db.verificationtokens.dropIndex('userId_1')
+           db.verificationtokens.dropIndex('email_1')
+           db.verificationtokens.dropIndex('purpose_1')
+     ========================================================================== */
+  {
+    name: '006_create_security_token_and_rate_limit_indexes',
+    description:
+      'Sequentially verify and create unique, TTL, and compound indexes for verificationtokens, otpverifications, consumedtokens, and ratelimits',
+    up: async () => {
+      await executeStep006(false);
+    },
+    dryRun: async () => {
+      await executeStep006(true);
+    },
+  },
 ];
+
+/**
+ * Migration execution options
+ */
+export interface RunMigrationsOptions {
+  onlyStep?: string;
+  dryRun?: boolean;
+}
 
 /**
  * Migration execution result summary
@@ -182,6 +473,9 @@ export interface MigrationReport {
   currentBatch: number;
   success: boolean;
   errors?: string[];
+  dryRun?: boolean;
+  onlyStep?: string;
+  pendingSteps?: string[];
 }
 
 /**
@@ -254,7 +548,11 @@ export class HeartbeatSupervisor {
  * Internal runner that performs the migrations.
  * Must be wrapped in a lock by the caller.
  */
-async function runMigrationsInternal(ownerId: string, supervisor: HeartbeatSupervisor): Promise<MigrationReport> {
+async function runMigrationsInternal(
+  ownerId: string,
+  supervisor: HeartbeatSupervisor,
+  onlyStep?: string
+): Promise<MigrationReport> {
   const executed = await MigrationRecord.find().sort({ appliedAt: 1 }).lean();
   const executedNames = new Set(executed.map((m) => m.name));
 
@@ -265,6 +563,10 @@ async function runMigrationsInternal(ownerId: string, supervisor: HeartbeatSuper
   const errors: string[] = [];
 
   for (const step of migrationRegistry) {
+    if (onlyStep && step.name !== onlyStep) {
+      continue;
+    }
+
     if (!executedNames.has(step.name)) {
       // 1. Verify health and ownership before starting step
       const status = supervisor.health;
@@ -316,14 +618,63 @@ async function runMigrationsInternal(ownerId: string, supervisor: HeartbeatSuper
     currentBatch: newlyApplied.length > 0 ? nextBatch : maxBatch,
     success: errors.length === 0,
     errors: errors.length > 0 ? errors : undefined,
+    ...(onlyStep ? { onlyStep } : {}),
   };
 }
 
 /**
  * Executes pending database migrations sequentially with a distributed lock and supervised heartbeat.
+ * Supports optional `onlyStep` (runs only that registered step) and `dryRun` (read-only: writes no lock or ledger).
  */
-export async function runMigrations(): Promise<MigrationReport> {
+export async function runMigrations(options?: RunMigrationsOptions): Promise<MigrationReport> {
+  const onlyStep = options?.onlyStep?.trim() || undefined;
+  const dryRun = Boolean(options?.dryRun);
+
+  if (onlyStep && !migrationRegistry.some((step) => step.name === onlyStep)) {
+    throw new Error(`Unknown migration step "${onlyStep}".`);
+  }
+
   await connectToDatabase();
+
+  if (dryRun) {
+    const executed = await MigrationRecord.find().sort({ appliedAt: 1 }).lean();
+    const executedNames = new Set(executed.map((m) => m.name));
+    const maxBatch = executed.reduce((max, m) => Math.max(max, m.batch), 0);
+
+    const pendingSteps: string[] = [];
+    const errors: string[] = [];
+
+    for (const step of migrationRegistry) {
+      if (onlyStep && step.name !== onlyStep) {
+        continue;
+      }
+      if (executedNames.has(step.name)) {
+        continue;
+      }
+      pendingSteps.push(step.name);
+      if (step.dryRun) {
+        try {
+          await step.dryRun();
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`Dry-run failed in ${step.name}: ${msg}`);
+          break;
+        }
+      }
+    }
+
+    return {
+      totalRegistered: migrationRegistry.length,
+      alreadyApplied: executed.length,
+      newlyApplied: [],
+      pendingSteps,
+      currentBatch: maxBatch,
+      success: errors.length === 0,
+      errors: errors.length > 0 ? errors : undefined,
+      dryRun: true,
+      ...(onlyStep ? { onlyStep } : {}),
+    };
+  }
 
   const ownerId = randomUUID();
   const lockTimeout = 10 * 60 * 1000; // 10 minutes (lease duration)
@@ -356,7 +707,7 @@ export async function runMigrations(): Promise<MigrationReport> {
   supervisor.start();
 
   try {
-    return await runMigrationsInternal(ownerId, supervisor);
+    return await runMigrationsInternal(ownerId, supervisor, onlyStep);
   } finally {
     // 1. Stop scheduling and await in-flight heartbeat renewals
     await supervisor.stop();

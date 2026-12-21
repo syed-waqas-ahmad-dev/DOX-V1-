@@ -27,15 +27,22 @@ import {
   type AssignOrderInput,
   type UpdateAssignmentStatusInput,
 } from '@/types';
-import { resolveCityCoordinates, isValidCoordinatePair } from '@/lib/cities';
+import {
+  resolveCityCoordinates,
+  isValidCoordinatePair,
+  calculateHaversineDistance,
+  validateGpsCoordinates,
+} from '@/lib/cities';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
-import { handleActionError } from '@/lib/error-handler';
+import { AppError, handleActionError } from '@/lib/error-handler';
 import mongoose, { Types } from 'mongoose';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { cookies } from 'next/headers';
-import { verifyDepartmentAuth, isElevatedAdminRole } from '@/lib/auth-guard';
+import bcrypt from 'bcryptjs';
+import { cookies, headers } from 'next/headers';
+import { verifyDepartmentAuth, verifyDeliveryAdminAuth } from '@/lib/auth-guard';
 import { Department } from '@/types';
+import { escapeRegex, sanitizeSafeLinkUrl } from '@/lib/sanitize';
+import { completeReferralInternal } from '@/lib/services/referral.service';
+import { extractClientIp, rateLimit } from '@/lib/rate-limit';
 
 declare module '@/types' {
   interface IOrder {
@@ -48,66 +55,41 @@ import {
   RIDER_SESSION_TTL_MS,
   type RiderSessionPayload,
   signRiderPayload,
+  validateRiderPassword,
   verifyRiderToken,
 } from '@/lib/rider-auth';
+
+const RIDER_LOGIN_IP_MAX_ATTEMPTS = 30;
+const RIDER_LOGIN_IP_WINDOW_MS = 900000;
+const RIDER_LOGIN_PHONE_MAX_ATTEMPTS = 8;
+const RIDER_LOGIN_PHONE_WINDOW_MS = 900000;
+const RIDER_LOGIN_INVALID_CREDENTIALS_MSG = 'Incorrect phone number or password.';
+const RIDER_LOGIN_DUMMY_BCRYPT_HASH = '$2b$10$/WyelRwOIk0w0/TLd2DiaOLBWXi.Jrk.KWhPTij0nwtFmZoulYbDi';
 
 /* ==========================================================================
    INTERNAL AUTHORIZATION GATEKEEPERS (FAIL-CLOSED)
    ========================================================================== */
 
 /**
- * Helper to verify administrative clearance for delivery operations.
- * Allows:
- *   1. Elevated Admin (SUPER_ADMIN or ADMIN).
- *   2. MANAGER assigned to the DELIVERY department with required permission.
- * Strictly denies: unauthenticated callers, customers, riders, or managers from other departments.
- */
-export async function verifyDeliveryAdminAuth(requiredPermission?: string): Promise<{
-  authorized: boolean;
-  adminId: string | null;
-  adminName: string | null;
-}> {
-  try {
-    const auth = await verifyDepartmentAuth({
-      requiredDepartment: Department.DELIVERY,
-      requiredPermission: requiredPermission,
-    });
-
-    if (!auth.authorized) {
-      return { authorized: false, adminId: null, adminName: null };
-    }
-
-    // Retrieve name from session for logging (verifyDepartmentAuth doesn't return name)
-    const session = await getServerSession(authOptions);
-    const adminName = session?.user?.name || session?.user?.email || (auth.role === 'super_admin' ? 'Super Admin' : 'Admin');
-
-    return {
-      authorized: true,
-      adminId: auth.userId,
-      adminName: adminName,
-    };
-  } catch {
-    return { authorized: false, adminId: null, adminName: null };
-  }
-}
-
-/**
  * Private helper to authenticate rider operations.
  * Allows:
- *   1. Elevated Admin (super_admin or admin) - system dispatch clearance.
+ *   1. Elevated Admin (super_admin or admin) or Delivery Manager holding requiredAdminPermission.
  *   2. Authenticated Rider possessing a valid signed session cookie matching target partnerId.
- *   3. Authenticated NextAuth session with role 'rider' matching target partnerId.
- * Strictly denies: unauthenticated callers, customers, managers, or riders targeting another rider's ID.
+ * Strictly denies: unauthenticated callers, customers, NextAuth user sessions, managers lacking permission, or riders targeting another rider's ID.
  */
-async function verifyRiderOrAdminAuth(targetPartnerId?: string): Promise<{
+async function verifyRiderOrAdminAuth(
+  targetPartnerId?: string,
+  requiredAdminPermission: 'delivery:view' | 'delivery:dispatch' = 'delivery:dispatch'
+): Promise<{
   authorized: boolean;
   isAdmin: boolean;
   actorId: string | null;
   partnerId: string | null;
+  tokenVersion?: number;
 }> {
   try {
-    // 1. Check if caller is elevated admin
-    const adminAuth = await verifyDeliveryAdminAuth();
+    // 1. Check if caller is elevated admin or delivery manager with the required permission
+    const adminAuth = await verifyDeliveryAdminAuth(requiredAdminPermission);
     if (adminAuth.authorized) {
       return {
         authorized: true,
@@ -117,30 +99,22 @@ async function verifyRiderOrAdminAuth(targetPartnerId?: string): Promise<{
       };
     }
 
-    // Determine rider partner ID from NextAuth session or signed rider session cookie
+    // 2. Check secure HTTP-only rider session cookie
     let resolvedRiderId: string | null = null;
-
-    // 2. Check NextAuth session for rider role
-    const session = await getServerSession(authOptions);
-    if (session?.user && (session.user as { role?: string }).role === 'rider') {
-      resolvedRiderId = session.user.id;
+    let resolvedTokenVersion = 0;
+    let token: string | undefined;
+    try {
+      const cookieStore = await cookies();
+      token = cookieStore.get(RIDER_COOKIE_NAME)?.value;
+    } catch {
+      token = undefined;
     }
 
-    // 3. Check secure HTTP-only rider session cookie
-    if (!resolvedRiderId) {
-      let token: string | undefined;
-      try {
-        const cookieStore = await cookies();
-        token = cookieStore.get(RIDER_COOKIE_NAME)?.value;
-      } catch {
-        token = undefined;
-      }
-
-      if (token) {
-        const payload = verifyRiderToken(token);
-        if (payload && payload.partnerId) {
-          resolvedRiderId = payload.partnerId;
-        }
+    if (token) {
+      const payload = verifyRiderToken(token);
+      if (payload && payload.partnerId && payload.role === 'rider') {
+        resolvedRiderId = payload.partnerId;
+        resolvedTokenVersion = typeof payload.tokenVersion === 'number' ? payload.tokenVersion : 0;
       }
     }
 
@@ -153,14 +127,21 @@ async function verifyRiderOrAdminAuth(targetPartnerId?: string): Promise<{
       return { authorized: false, isAdmin: false, actorId: null, partnerId: null };
     }
 
-    // 4. Verify current DeliveryPartner DB or mock record active and non-deleted status
+    // 4. Verify current DeliveryPartner DB or mock record active, non-deleted, and matching tokenVersion
     await connectToDatabase();
     if (isDatabaseConnected()) {
+      if (!Types.ObjectId.isValid(resolvedRiderId)) {
+        return { authorized: false, isAdmin: false, actorId: null, partnerId: null };
+      }
       const partnerDoc = await DeliveryPartner.findOne({
         _id: resolvedRiderId,
         isDeleted: false,
       }).lean();
-      if (!partnerDoc || partnerDoc.status !== DeliveryPartnerStatus.ACTIVE) {
+      if (
+        !partnerDoc ||
+        partnerDoc.status !== DeliveryPartnerStatus.ACTIVE ||
+        (partnerDoc.tokenVersion ?? 0) !== resolvedTokenVersion
+      ) {
         return { authorized: false, isAdmin: false, actorId: null, partnerId: null };
       }
     } else {
@@ -168,7 +149,12 @@ async function verifyRiderOrAdminAuth(targetPartnerId?: string): Promise<{
         return { authorized: false, isAdmin: false, actorId: null, partnerId: null };
       }
       const mockPartner = MockDb.getDeliveryPartnerById(resolvedRiderId);
-      if (!mockPartner || mockPartner.isDeleted || mockPartner.status !== DeliveryPartnerStatus.ACTIVE) {
+      if (
+        !mockPartner ||
+        mockPartner.isDeleted ||
+        mockPartner.status !== DeliveryPartnerStatus.ACTIVE ||
+        (mockPartner.tokenVersion ?? 0) !== resolvedTokenVersion
+      ) {
         return { authorized: false, isAdmin: false, actorId: null, partnerId: null };
       }
     }
@@ -178,6 +164,7 @@ async function verifyRiderOrAdminAuth(targetPartnerId?: string): Promise<{
       isAdmin: false,
       actorId: resolvedRiderId,
       partnerId: resolvedRiderId,
+      tokenVersion: resolvedTokenVersion,
     };
   } catch {
     return { authorized: false, isAdmin: false, actorId: null, partnerId: null };
@@ -228,28 +215,6 @@ function formatAssignmentDeliveryAddress(
 }
 
 /**
- * Free Haversine Distance calculation in kilometers
- */
-export async function calculateHaversineDistance(
-  lat1: number,
-  lon1: number,
-  lat2: number,
-  lon2: number
-): Promise<number> {
-  const R = 6371; // Earth radius in km
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c * 10) / 10;
-}
-
-/**
  * Normalize Pakistani phone numbers: 03001234567 or +923001234567
  */
 function normalizePhone(p: string): string {
@@ -296,8 +261,11 @@ export async function getAllDeliveryPartners(filters?: {
       query.status = filters.status;
     }
     if (filters?.search) {
-      const regex = new RegExp(filters.search.trim(), 'i');
-      query.$or = [{ name: regex }, { phone: regex }, { bikeNumber: regex }, { area: regex }];
+      const escapedSearch = escapeRegex(filters.search);
+      if (escapedSearch) {
+        const regex = new RegExp(escapedSearch, 'i');
+        query.$or = [{ name: regex }, { phone: regex }, { bikeNumber: regex }, { area: regex }];
+      }
     }
 
     const partners = await DeliveryPartner.find(query).sort({ createdAt: -1 }).lean();
@@ -324,6 +292,10 @@ export async function getDeliveryPartnerById(id: string): Promise<ActionResult<I
       return successResponse(partner, 'Delivery partner retrieved.');
     }
 
+    if (!Types.ObjectId.isValid(id)) {
+      return errorResponse('Invalid delivery partner ID.');
+    }
+
     const partner = await DeliveryPartner.findOne({ _id: id, isDeleted: false }).lean();
     return successResponse(partner as unknown as IDeliveryPartner | null, 'Delivery partner retrieved.');
   } catch (error) {
@@ -342,6 +314,20 @@ export async function createDeliveryPartner(
 
     if (!input.name?.trim() || !input.phone?.trim() || !input.password?.trim()) {
       return errorResponse('Name, Phone number, and Password are required.');
+    }
+
+    const passwordCheck = validateRiderPassword(input.password);
+    if (!passwordCheck.valid) {
+      return errorResponse(passwordCheck.error!);
+    }
+
+    let safePhoto: string | undefined;
+    if (typeof input.photo === 'string' && input.photo.trim().length > 0) {
+      const photoCheck = sanitizeSafeLinkUrl(input.photo, { allowExternalHttps: true });
+      if (!photoCheck.valid) {
+        return errorResponse(photoCheck.error || 'Invalid photo URL.');
+      }
+      safePhoto = photoCheck.sanitized;
     }
 
     const cleanPhone = normalizePhone(input.phone);
@@ -363,10 +349,10 @@ export async function createDeliveryPartner(
         phone: cleanPhone,
         cnic: input.cnic?.trim() || '17301-0000000-1',
         bikeNumber: input.bikeNumber?.trim().toUpperCase() || 'KPK-1234',
-        password: input.password,
+        password: passwordCheck.trimmed,
         area: input.area?.trim() || 'City Center',
         city: input.city || 'Peshawar',
-        photo: input.photo || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
+        photo: safePhoto || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
         ...(coords
           ? {
               currentLat: coords[0] + (Math.random() - 0.5) * 0.05,
@@ -389,10 +375,10 @@ export async function createDeliveryPartner(
       phone: cleanPhone,
       cnic: input.cnic?.trim() || '17301-0000000-1',
       bikeNumber: input.bikeNumber?.trim().toUpperCase() || 'KPK-1234',
-      password: input.password,
+      password: passwordCheck.trimmed,
       area: input.area?.trim() || 'City Center',
       city: input.city || 'Peshawar',
-      photo: input.photo || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
+      photo: safePhoto || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
       ...(coords
         ? {
             currentLat: coords[0] + (Math.random() - 0.5) * 0.05,
@@ -436,15 +422,47 @@ export async function updateDeliveryPartner(
       return errorResponse('Unauthorized: Administrative clearance' + (requiresSettle ? ' with settlement permission' : ' with partner management permission') + ' required.');
     }
 
+    let trimmedNewPassword: string | undefined;
+    if (typeof input.password === 'string' && input.password.trim().length > 0) {
+      const passwordCheck = validateRiderPassword(input.password);
+      if (!passwordCheck.valid) {
+        return errorResponse(passwordCheck.error!);
+      }
+      trimmedNewPassword = passwordCheck.trimmed;
+    }
+
+    let safeUpdatePhoto: string | undefined;
+    if (input.photo !== undefined && input.photo !== null) {
+      const trimmedPhoto = typeof input.photo === 'string' ? input.photo.trim() : '';
+      if (trimmedPhoto.length > 0) {
+        const photoCheck = sanitizeSafeLinkUrl(trimmedPhoto, { allowExternalHttps: true });
+        if (!photoCheck.valid) {
+          return errorResponse(photoCheck.error || 'Invalid photo URL.');
+        }
+        safeUpdatePhoto = photoCheck.sanitized;
+      } else {
+        safeUpdatePhoto = '';
+      }
+    }
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot update delivery partner.');
       }
-      const updated = MockDb.updateDeliveryPartner(input.id, input);
+      const mockInput = {
+        ...input,
+        ...(trimmedNewPassword !== undefined ? { password: trimmedNewPassword } : {}),
+        ...(safeUpdatePhoto !== undefined ? { photo: safeUpdatePhoto } : {}),
+      };
+      const updated = MockDb.updateDeliveryPartner(input.id, mockInput);
       if (!updated) return errorResponse('Delivery partner not found.');
       return successResponse(updated, 'Delivery partner updated successfully.');
+    }
+
+    if (!Types.ObjectId.isValid(input.id)) {
+      return errorResponse('Invalid delivery partner ID.');
     }
 
     const partner = await DeliveryPartner.findById(input.id);
@@ -459,9 +477,10 @@ export async function updateDeliveryPartner(
     if (input.area) partner.area = input.area.trim();
     if (input.city) partner.city = input.city.trim();
     if (input.status) partner.status = input.status;
-    if (input.photo) partner.photo = input.photo;
-    if (input.password && input.password.trim()) {
-      partner.password = input.password.trim();
+    if (safeUpdatePhoto !== undefined) partner.photo = safeUpdatePhoto;
+    if (trimmedNewPassword !== undefined) {
+      partner.password = trimmedNewPassword;
+      partner.tokenVersion = (partner.tokenVersion ?? 0) + 1;
     }
 
     // Financial & COD adjustments (strictly gated behind admin verification)
@@ -510,7 +529,15 @@ export async function deleteDeliveryPartner(id: string): Promise<ActionResult<{ 
       return ok ? successResponse({ success: true }, 'Partner deactivated.') : errorResponse('Partner not found.');
     }
 
-    await DeliveryPartner.findByIdAndUpdate(id, { isDeleted: true, status: DeliveryPartnerStatus.INACTIVE });
+    if (!Types.ObjectId.isValid(id)) {
+      return errorResponse('Invalid delivery partner ID.');
+    }
+
+    await DeliveryPartner.findByIdAndUpdate(id, {
+      isDeleted: true,
+      status: DeliveryPartnerStatus.INACTIVE,
+      $inc: { tokenVersion: 1 },
+    });
     return successResponse({ success: true }, 'Delivery partner deactivated (soft delete).');
   } catch (error) {
     return handleActionError(error);
@@ -536,6 +563,10 @@ export async function markCodReceivedInOffice(partnerId: string): Promise<Action
       const amount = partner.codCollectedBalance || 0;
       MockDb.updateDeliveryPartner(partnerId, { resetCod: true });
       return successResponse({ amountCleared: amount }, `PKR ${amount.toLocaleString()} marked as received in office.`);
+    }
+
+    if (!Types.ObjectId.isValid(partnerId)) {
+      return errorResponse('Invalid delivery partner ID.');
     }
 
     const partner = await DeliveryPartner.findById(partnerId);
@@ -701,13 +732,19 @@ export async function assignOrderToPartner(
       return successResponse(assignment, `Order ${order.orderNumber} assigned to ${partner.name}.`);
     }
 
+    if (!Types.ObjectId.isValid(input.orderId) || !Types.ObjectId.isValid(input.partnerId)) {
+      return errorResponse('Invalid Order ID or Delivery Partner ID.');
+    }
+
     const [order, partner] = await Promise.all([
       Order.findById(input.orderId),
       DeliveryPartner.findById(input.partnerId),
     ]);
 
     if (!order) return errorResponse('Order not found.');
-    if (!partner || partner.isDeleted) return errorResponse('Delivery partner not found.');
+    if (!partner || partner.isDeleted || partner.status !== DeliveryPartnerStatus.ACTIVE) {
+      return errorResponse('Active delivery partner not found.');
+    }
     if ((order.version ?? 0) !== input.expectedVersion) return errorResponse('This was updated by someone else, please refresh');
 
     const shipAddr = order.shippingAddress as unknown as Record<string, unknown> | undefined;
@@ -805,13 +842,19 @@ export async function reassignOrder(
       return successResponse(updated, 'Order reassigned to new partner.');
     }
 
+    if (!Types.ObjectId.isValid(assignmentId) || !Types.ObjectId.isValid(newPartnerId)) {
+      return errorResponse('Invalid Assignment ID or Partner ID.');
+    }
+
     const [assignment, newPartner] = await Promise.all([
       DeliveryAssignment.findById(assignmentId),
       DeliveryPartner.findById(newPartnerId),
     ]);
 
     if (!assignment) return errorResponse('Assignment record not found.');
-    if (!newPartner || newPartner.isDeleted) return errorResponse('New partner not found.');
+    if (!newPartner || newPartner.isDeleted || newPartner.status !== DeliveryPartnerStatus.ACTIVE) {
+      return errorResponse('Active new partner not found.');
+    }
 
     const order = await Order.findById(assignment.orderId);
     if (!order) return errorResponse('Order not found.');
@@ -865,6 +908,10 @@ export async function unassignOrder(assignmentId: string, expectedVersion: numbe
 
       MockDb.deleteDeliveryAssignment(assignmentId);
       return successResponse({ success: true }, 'Order unassigned successfully.');
+    }
+
+    if (!Types.ObjectId.isValid(assignmentId)) {
+      return errorResponse('Invalid Assignment ID.');
     }
 
     const assignment = await DeliveryAssignment.findById(assignmentId);
@@ -923,14 +970,17 @@ export async function getAllDeliveryAssignments(filters?: {
       query.city = filters.city;
     }
     if (filters?.search) {
-      const regex = new RegExp(filters.search.trim(), 'i');
-      query.$or = [
-        { orderNumber: regex },
-        { customerName: regex },
-        { customerPhone: regex },
-        { partnerName: regex },
-        { deliveryAddress: regex },
-      ];
+      const escapedSearch = escapeRegex(filters.search);
+      if (escapedSearch) {
+        const regex = new RegExp(escapedSearch, 'i');
+        query.$or = [
+          { orderNumber: regex },
+          { customerName: regex },
+          { customerPhone: regex },
+          { partnerName: regex },
+          { deliveryAddress: regex },
+        ];
+      }
     }
 
     const list = await DeliveryAssignment.find(query).sort({ assignedAt: -1 }).lean();
@@ -1029,6 +1079,40 @@ export async function riderLogin(phone: string, password: string): Promise<Actio
     }
 
     const cleanPhone = normalizePhone(phone);
+
+    let clientIp = '127.0.0.1';
+    try {
+      const headerList = await headers();
+      clientIp = extractClientIp(headerList);
+    } catch {
+      clientIp = '127.0.0.1';
+    }
+
+    const [ipLimit, phoneLimit] = await Promise.all([
+      rateLimit(
+        `rider-login:ip:${clientIp}`,
+        RIDER_LOGIN_IP_MAX_ATTEMPTS,
+        RIDER_LOGIN_IP_WINDOW_MS
+      ),
+      rateLimit(
+        `rider-login:phone:${cleanPhone}`,
+        RIDER_LOGIN_PHONE_MAX_ATTEMPTS,
+        RIDER_LOGIN_PHONE_WINDOW_MS
+      ),
+    ]);
+
+    const isIpExceeded = !ipLimit.success && !ipLimit.unavailable;
+    const isPhoneExceeded = !phoneLimit.success && !phoneLimit.unavailable;
+    if (isIpExceeded || isPhoneExceeded) {
+      return errorResponse('Too many login attempts. Please wait and try again.');
+    }
+    if (ipLimit.unavailable || phoneLimit.unavailable) {
+      if (process.env.NODE_ENV === 'production') {
+        return errorResponse('Login service is temporarily unavailable. Please try again shortly.');
+      }
+      console.warn('[riderLogin] Rate limit store unavailable in non-production; continuing login.');
+    }
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
@@ -1036,20 +1120,32 @@ export async function riderLogin(phone: string, password: string): Promise<Actio
         return errorResponse('Database connection unavailable. Rider authentication offline.');
       }
       const mockPartner = MockDb.getDeliveryPartnerByPhone(cleanPhone);
-      if (!mockPartner) {
-        return errorResponse('No delivery partner account found with this phone number. Please contact Admin.');
+      if (!mockPartner || !mockPartner.password) {
+        await bcrypt.compare(password, RIDER_LOGIN_DUMMY_BCRYPT_HASH);
+        return errorResponse(RIDER_LOGIN_INVALID_CREDENTIALS_MSG);
       }
-      if (mockPartner.status !== DeliveryPartnerStatus.ACTIVE) {
-        return errorResponse('Your delivery partner account is deactivated. Please contact dispatch office.');
+
+      const isBcryptHash =
+        mockPartner.password.startsWith('$2a$') ||
+        mockPartner.password.startsWith('$2b$') ||
+        mockPartner.password.startsWith('$2y$');
+      let isMockMatch = false;
+      if (isBcryptHash) {
+        isMockMatch = await bcrypt.compare(password, mockPartner.password);
+      } else {
+        await bcrypt.compare(password, RIDER_LOGIN_DUMMY_BCRYPT_HASH);
+        isMockMatch = mockPartner.password === password;
       }
-      if (mockPartner.password && mockPartner.password !== password) {
-        return errorResponse('Incorrect password for rider login.');
+
+      if (!isMockMatch || mockPartner.status !== DeliveryPartnerStatus.ACTIVE) {
+        return errorResponse(RIDER_LOGIN_INVALID_CREDENTIALS_MSG);
       }
 
       const token = signRiderPayload({
         partnerId: mockPartner._id.toString(),
         phone: mockPartner.phone,
         role: 'rider',
+        tokenVersion: mockPartner.tokenVersion ?? 0,
         iat: Date.now(),
         exp: Date.now() + RIDER_SESSION_TTL_MS,
       });
@@ -1074,22 +1170,20 @@ export async function riderLogin(phone: string, password: string): Promise<Actio
 
     const partner = await DeliveryPartner.findOne({ phone: cleanPhone, isDeleted: false }).select('+password');
     if (!partner || !partner.password) {
-      return errorResponse('No delivery partner account found with this phone number. Please contact Admin.');
-    }
-
-    if (partner.status !== DeliveryPartnerStatus.ACTIVE) {
-      return errorResponse('Your delivery partner account is deactivated. Please contact dispatch office.');
+      await bcrypt.compare(password, RIDER_LOGIN_DUMMY_BCRYPT_HASH);
+      return errorResponse(RIDER_LOGIN_INVALID_CREDENTIALS_MSG);
     }
 
     const isMatch = await partner.comparePassword(password);
-    if (!isMatch) {
-      return errorResponse('Incorrect password for rider login.');
+    if (!isMatch || partner.status !== DeliveryPartnerStatus.ACTIVE) {
+      return errorResponse(RIDER_LOGIN_INVALID_CREDENTIALS_MSG);
     }
 
     const token = signRiderPayload({
       partnerId: partner._id.toString(),
       phone: partner.phone,
       role: 'rider',
+      tokenVersion: partner.tokenVersion ?? 0,
       iat: Date.now(),
       exp: Date.now() + RIDER_SESSION_TTL_MS,
     });
@@ -1137,7 +1231,7 @@ export async function riderLogout(): Promise<ActionResult<{ success: boolean }>>
  */
 export async function getCurrentRiderProfile(): Promise<ActionResult<IDeliveryPartner>> {
   try {
-    const auth = await verifyRiderOrAdminAuth();
+    const auth = await verifyRiderOrAdminAuth(undefined, 'delivery:view');
     if (!auth.authorized || !auth.partnerId) {
       return errorResponse('Unauthorized: Active rider session required.');
     }
@@ -1149,13 +1243,21 @@ export async function getCurrentRiderProfile(): Promise<ActionResult<IDeliveryPa
         return errorResponse('Database connection unavailable.');
       }
       const partner = MockDb.getDeliveryPartnerById(auth.partnerId);
-      if (!partner) return errorResponse('Delivery partner not found.');
+      if (!partner || partner.status !== DeliveryPartnerStatus.ACTIVE) {
+        return errorResponse('Delivery partner account not found or deactivated.');
+      }
+      if (!auth.isAdmin && (partner.tokenVersion ?? 0) !== (auth.tokenVersion ?? 0)) {
+        return errorResponse('Unauthorized: Active rider session required.');
+      }
       return successResponse(partner);
     }
 
     const partner = await DeliveryPartner.findOne({ _id: auth.partnerId, isDeleted: false }).lean();
     if (!partner || partner.status !== DeliveryPartnerStatus.ACTIVE) {
       return errorResponse('Delivery partner account not found or deactivated.');
+    }
+    if (!auth.isAdmin && (partner.tokenVersion ?? 0) !== (auth.tokenVersion ?? 0)) {
+      return errorResponse('Unauthorized: Active rider session required.');
     }
 
     const safePartner = { ...partner } as Record<string, unknown>;
@@ -1171,7 +1273,7 @@ export async function getCurrentRiderProfile(): Promise<ActionResult<IDeliveryPa
  */
 export async function getRiderAssignments(partnerId?: string): Promise<ActionResult<IDeliveryAssignment[]>> {
   try {
-    const auth = await verifyRiderOrAdminAuth(partnerId);
+    const auth = await verifyRiderOrAdminAuth(partnerId, 'delivery:view');
     if (!auth.authorized) {
       return errorResponse('Unauthorized: Rider session required.');
     }
@@ -1206,7 +1308,7 @@ export async function updateRiderAssignmentStatus(
   input: UpdateAssignmentStatusInput
 ): Promise<ActionResult<IDeliveryAssignment>> {
   try {
-    const auth = await verifyRiderOrAdminAuth(input.partnerId);
+    const auth = await verifyRiderOrAdminAuth(input.partnerId, 'delivery:dispatch');
     if (!auth.authorized) {
       return errorResponse('Unauthorized: Rider session required.');
     }
@@ -1223,6 +1325,40 @@ export async function updateRiderAssignmentStatus(
         return errorResponse(coordValidation.error || 'Invalid GPS coordinates provided.');
       }
     }
+
+    // Validate optional proofPhotoUrl
+    let safePhotoUrl: string | undefined = undefined;
+    if (input.photoUrl) {
+      const linkCheck = sanitizeSafeLinkUrl(input.photoUrl, { allowExternalHttps: true });
+      if (!linkCheck.valid) {
+        return errorResponse(linkCheck.error || 'Invalid proof photo URL.');
+      }
+      safePhotoUrl = linkCheck.sanitized;
+    }
+
+    const ALLOWED_DELIVERY_TRANSITIONS: Record<
+      DeliveryAssignmentStatus,
+      DeliveryAssignmentStatus[]
+    > = {
+      [DeliveryAssignmentStatus.ASSIGNED]: [
+        DeliveryAssignmentStatus.PICKED,
+        DeliveryAssignmentStatus.OUT_FOR_DELIVERY,
+        DeliveryAssignmentStatus.DELIVERED,
+        DeliveryAssignmentStatus.FAILED,
+      ],
+      [DeliveryAssignmentStatus.PICKED]: [
+        DeliveryAssignmentStatus.OUT_FOR_DELIVERY,
+        DeliveryAssignmentStatus.DELIVERED,
+        DeliveryAssignmentStatus.FAILED,
+      ],
+      [DeliveryAssignmentStatus.OUT_FOR_DELIVERY]: [
+        DeliveryAssignmentStatus.DELIVERED,
+        DeliveryAssignmentStatus.FAILED,
+      ],
+      [DeliveryAssignmentStatus.DELIVERED]: [],
+      [DeliveryAssignmentStatus.FAILED]: [],
+      [DeliveryAssignmentStatus.RETURNED]: [],
+    };
 
     await connectToDatabase();
 
@@ -1245,20 +1381,22 @@ export async function updateRiderAssignmentStatus(
         }
       }
 
-      // Terminal state protection: rider cannot alter delivered or failed assignments
-      if (
-        !auth.isAdmin &&
-        (assignment.status === DeliveryAssignmentStatus.DELIVERED ||
-          assignment.status === DeliveryAssignmentStatus.FAILED)
-      ) {
-        return errorResponse(`Cannot alter assignment in ${assignment.status} status.`);
+      // Enforce state transition map
+      const allowedNext = ALLOWED_DELIVERY_TRANSITIONS[assignment.status] || [];
+      if (!allowedNext.includes(input.status)) {
+        return errorResponse(
+          `Invalid delivery status transition from ${assignment.status} to ${input.status}.`
+        );
       }
 
-      const updated = MockDb.updateDeliveryAssignmentStatus(input.assignmentId, input);
+      const updated = MockDb.updateDeliveryAssignmentStatus(input.assignmentId, {
+        ...input,
+        photoUrl: safePhotoUrl,
+      });
       if (!updated) return errorResponse('Assignment not found.');
 
       if (input.status === DeliveryAssignmentStatus.DELIVERED) {
-        MockDb.updateOrderStatus(assignment.orderId.toString(), {
+        const updatedMockOrder = MockDb.updateOrderStatus(assignment.orderId.toString(), {
           status: OrderStatus.DELIVERED,
           paymentStatus: PaymentStatus.PAID,
         });
@@ -1270,6 +1408,12 @@ export async function updateRiderAssignmentStatus(
           partner.codCollectedBalance = (partner.codCollectedBalance || 0) + (assignment.codAmount || 0);
           partner.totalDeliveries = (partner.totalDeliveries || 0) + 1;
         }
+        if (updatedMockOrder?.userId) {
+          await completeReferralInternal(
+            updatedMockOrder.userId.toString(),
+            updatedMockOrder._id.toString()
+          ).catch(() => null);
+        }
       } else if (input.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY) {
         MockDb.updateOrderStatus(assignment.orderId.toString(), {
           status: OrderStatus.OUT_FOR_DELIVERY,
@@ -1277,6 +1421,10 @@ export async function updateRiderAssignmentStatus(
       }
 
       return successResponse(updated, `Assignment status updated to ${input.status}.`);
+    }
+
+    if (!Types.ObjectId.isValid(input.assignmentId)) {
+      return errorResponse('Invalid delivery assignment ID.');
     }
 
     const assignment = await DeliveryAssignment.findById(input.assignmentId);
@@ -1287,13 +1435,13 @@ export async function updateRiderAssignmentStatus(
       return errorResponse('Unauthorized: You can only update your own assignments.');
     }
 
-    // Terminal state protection: rider cannot alter delivered or failed assignments
-    if (
-      !auth.isAdmin &&
-      (assignment.status === DeliveryAssignmentStatus.DELIVERED ||
-        assignment.status === DeliveryAssignmentStatus.FAILED)
-    ) {
-      return errorResponse(`Cannot alter assignment in ${assignment.status} status.`);
+    // Enforce state transition map
+    const allowedNext =
+      ALLOWED_DELIVERY_TRANSITIONS[assignment.status as DeliveryAssignmentStatus] || [];
+    if (!allowedNext.includes(input.status)) {
+      return errorResponse(
+        `Invalid delivery status transition from ${assignment.status} to ${input.status}.`
+      );
     }
 
     // Concurrency-Safe Delivery Completion & Commission Credit via Mandatory ACID Transaction
@@ -1359,7 +1507,7 @@ export async function updateRiderAssignmentStatus(
         );
 
         if (!updatedOrder) {
-          throw new Error('Order record not found during transaction.');
+          throw new AppError('Order record not found.');
         }
 
         const updatedPartner = await DeliveryPartner.findByIdAndUpdate(
@@ -1375,7 +1523,7 @@ export async function updateRiderAssignmentStatus(
         );
 
         if (!updatedPartner) {
-          throw new Error('Delivery partner record not found during transaction.');
+          throw new AppError('Delivery partner record not found.');
         }
 
         const logPayload = {
@@ -1396,6 +1544,17 @@ export async function updateRiderAssignmentStatus(
 
         await session.commitTransaction();
 
+        if (updatedOrder.userId) {
+          try {
+            await completeReferralInternal(
+              updatedOrder.userId.toString(),
+              updatedOrder._id.toString()
+            );
+          } catch (refErr) {
+            console.warn('[Delivery Referral] Auto-complete error on delivery:', refErr);
+          }
+        }
+
         return successResponse(
           updatedAssignment.toObject() as unknown as IDeliveryAssignment,
           `Order status updated to ${input.status}.`
@@ -1407,11 +1566,6 @@ export async function updateRiderAssignmentStatus(
           } catch (abortErr) {
             console.error('[OX Shoes] Transaction abort failed:', abortErr);
           }
-        }
-        // Handle specific errors cleanly without exposing internals
-        const errMsg = downstreamErr instanceof Error ? downstreamErr.message : 'Financial transaction failed.';
-        if (errMsg.includes('not found')) {
-          return errorResponse(`Processing error: ${errMsg}`);
         }
         throw downstreamErr;
       } finally {
@@ -1462,35 +1616,6 @@ export async function updateRiderAssignmentStatus(
 }
 
 /**
- * Validates GPS latitude and longitude coordinates.
- * Rejects non-numbers, NaN, positive/negative Infinity,
- * and values outside standard WGS-84 ranges:
- * - Latitude: -90 <= lat <= 90
- * - Longitude: -180 <= lng <= 180
- */
-export async function validateGpsCoordinates(
-  lat: unknown,
-  lng: unknown
-): Promise<{ valid: boolean; error?: string }> {
-  if (typeof lat !== 'number' || typeof lng !== 'number') {
-    return { valid: false, error: 'Coordinates must be valid numbers.' };
-  }
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-    return {
-      valid: false,
-      error: 'Coordinates must be finite numbers (NaN and Infinity are not allowed).',
-    };
-  }
-  if (lat < -90 || lat > 90) {
-    return { valid: false, error: 'Latitude out of range: must be between -90 and 90 degrees.' };
-  }
-  if (lng < -180 || lng > 180) {
-    return { valid: false, error: 'Longitude out of range: must be between -180 and 180 degrees.' };
-  }
-  return { valid: true };
-}
-
-/**
  * Updates live GPS coordinates for the authenticated rider.
  */
 export async function updateRiderLocation(
@@ -1499,7 +1624,7 @@ export async function updateRiderLocation(
   lng: number
 ): Promise<ActionResult<{ success: boolean }>> {
   try {
-    const auth = await verifyRiderOrAdminAuth(partnerId);
+    const auth = await verifyRiderOrAdminAuth(partnerId, 'delivery:dispatch');
     if (!auth.authorized) {
       return errorResponse('Unauthorized: Rider session required.');
     }

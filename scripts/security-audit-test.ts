@@ -11,20 +11,40 @@
  *  - Additional High-Impact Endpoints: /api/notifications/send, /api/db/query, /api/cron/*
  */
 
-import { signupSchema, loginSchema } from '../lib/validators';
-import { UserRole } from '../types';
+import Module from 'node:module';
+
+let auditMockSession: unknown = null;
+
+const moduleRuntime = Module as unknown as {
+  _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+};
+const originalLoad = moduleRuntime._load;
+moduleRuntime._load = function patchedAuditLoad(
+  request: string,
+  parent: unknown,
+  isMain: boolean
+): unknown {
+  if (request === 'server-only') {
+    return {};
+  }
+  if (request === 'next-auth' || request === 'next-auth/next') {
+    const actual = originalLoad.call(this, request, parent, isMain) as Record<string, unknown>;
+    return {
+      ...actual,
+      getServerSession: async () => auditMockSession,
+    };
+  }
+  return originalLoad.call(this, request, parent, isMain);
+};
+
+import { signupSchema } from '../lib/validators';
+import { CouponType, UserRole, type ICoupon } from '../types';
 import bcrypt from 'bcryptjs';
+import { Types } from 'mongoose';
 import { NextRequest } from 'next/server';
 
-// Import actual route handlers
-import { GET as getEnv, POST as postEnv } from '../app/api/admin/env/route';
-import { POST as postSeed } from '../app/api/db/seed/route';
-import { POST as postArchive } from '../app/api/admin/orders/archive/route';
-import { POST as postUnarchive } from '../app/api/admin/orders/unarchive/route';
-import { POST as postNotify } from '../app/api/notifications/send/route';
-import { POST as postQuery } from '../app/api/db/query/route';
-import { GET as getLowStockCron } from '../app/api/cron/low-stock-alert/route';
-import { User } from '../models/User';
+// Route handlers and User model are imported dynamically inside runSecurityAudit()
+// so the Module._load('server-only') shim above takes effect before evaluation.
 
 let totalTests = 0;
 let passedTests = 0;
@@ -44,6 +64,20 @@ function assert(condition: boolean, testName: string, detail?: string) {
 }
 
 async function runSecurityAudit() {
+  const { GET: getEnv, POST: postEnv } = await import('../app/api/admin/env/route');
+  const { POST: postSeed } = await import('../app/api/db/seed/route');
+  const { POST: postArchive } = await import('../app/api/admin/orders/archive/route');
+  const { POST: postUnarchive } = await import('../app/api/admin/orders/unarchive/route');
+  const { POST: postNotify } = await import('../app/api/notifications/send/route');
+  const { POST: postQuery } = await import('../app/api/db/query/route');
+  const { GET: getLowStockCron } = await import('../app/api/cron/low-stock-alert/route');
+  const { GET: getDbHealth } = await import('../app/api/db/health/route');
+  const { GET: getDbModels } = await import('../app/api/db/models/route');
+  const { GET: getAdminUsers, PATCH: patchAdminUsers } = await import('../app/api/admin/users/route');
+  const { POST: postUpload } = await import('../app/api/upload/route');
+  const { GET: getNotificationsList } = await import('../app/api/notifications/list/route');
+  const { User } = await import('../models/User');
+
   console.log('\n=============================================================');
   console.log('🔒 OX SHOES - COMPLETE AUTHENTICATION & RBAC SECURITY AUDIT');
   console.log('=============================================================\n');
@@ -610,7 +644,13 @@ async function runSecurityAudit() {
 
   // Test 31: Role-Based Authorization & Identity Validation Suite for verifyReferralsAuthorization() (Helper-Level Unit Test)
   {
-    const { verifyReferralsAuthorization } = await import('../actions/referral.actions');
+    const { verifyReferralsAuthorization } = await import('../lib/auth-guard');
+    const { MockDb } = await import('../lib/db/mock-store');
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const origAllowMock = mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+    const origNodeEnv = mutableEnv.NODE_ENV;
+    const origMongoUri = mutableEnv.MONGODB_URI;
+    const origMongoDbName = mutableEnv.MONGODB_DB_NAME;
 
     const validCustId = '507f1f77bcf86cd799439011';
     const validVictimId = '507f1f77bcf86cd799439022';
@@ -618,93 +658,147 @@ async function runSecurityAudit() {
     const validSuperId = '507f1f77bcf86cd799439044';
     const validMgrId = '507f1f77bcf86cd799439055';
 
-    // 1. Unauthenticated with supplied userId
-    const unauthRes = await verifyReferralsAuthorization(undefined, validVictimId);
-    const passUnauth = unauthRes.success === false && (unauthRes.error || '').includes('Unauthenticated');
+    let allScenariosPassed = false;
+    try {
+      delete mutableEnv.MONGODB_URI;
+      delete mutableEnv.MONGODB_DB_NAME;
+      mutableEnv.NODE_ENV = 'test';
+      mutableEnv.ALLOW_OFFLINE_MOCK_AUTH = 'true';
 
-    // 2. CUSTOMER accessing own referrals (both with explicit matching ID and with omitted userId)
-    const custSession = { id: validCustId, email: 'cust@oxshoes.pk', role: UserRole.CUSTOMER };
-    const custOwnRes = await verifyReferralsAuthorization(custSession, validCustId);
-    const custOmittedRes = await verifyReferralsAuthorization(custSession);
-    const passCustOwn =
-      custOwnRes.success === true &&
-      custOwnRes.data?.targetUserId === validCustId &&
-      custOmittedRes.success === true &&
-      custOmittedRes.data?.targetUserId === validCustId;
+      MockDb.addUser({
+        _id: validCustId,
+        name: 'Test Customer',
+        email: 'cust@oxshoes.pk',
+        role: UserRole.CUSTOMER,
+        isActive: true,
+        isDeleted: false,
+      });
+      MockDb.addUser({
+        _id: validAdminId,
+        name: 'Test Admin',
+        email: 'admin@oxshoes.pk',
+        role: UserRole.ADMIN,
+        isActive: true,
+        isDeleted: false,
+      });
+      MockDb.addUser({
+        _id: validSuperId,
+        name: 'Test Super',
+        email: 'super@oxshoes.pk',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+        isDeleted: false,
+      });
 
-    // 3. CUSTOMER attempting to access another customer's referrals
-    const custCrossRes = await verifyReferralsAuthorization(custSession, validVictimId);
-    const passCustCross = custCrossRes.success === false && (custCrossRes.error || '').includes('Unauthorized');
+      // 1. Unauthenticated with supplied userId
+      auditMockSession = null;
+      const unauthRes = await verifyReferralsAuthorization(undefined, validVictimId);
+      const passUnauth = unauthRes.success === false && (unauthRes.error || '').includes('Unauthenticated');
 
-    // 4. MANAGER attempting to access another customer's referrals
-    const mgrSession = { id: validMgrId, email: 'mgr@oxshoes.pk', role: UserRole.MANAGER };
-    const mgrCrossRes = await verifyReferralsAuthorization(mgrSession, validVictimId);
-    const passMgrCross = mgrCrossRes.success === false && (mgrCrossRes.error || '').includes('Unauthorized');
+      // 2. CUSTOMER accessing own referrals (both with explicit matching ID and with omitted userId)
+      const custSession = { id: validCustId, email: 'cust@oxshoes.pk', role: UserRole.CUSTOMER };
+      const custOwnRes = await verifyReferralsAuthorization(custSession, validCustId);
+      const custOmittedRes = await verifyReferralsAuthorization(custSession);
+      const passCustOwn =
+        custOwnRes.success === true &&
+        custOwnRes.data?.targetUserId === validCustId &&
+        custOmittedRes.success === true &&
+        custOmittedRes.data?.targetUserId === validCustId;
 
-    // 5. ADMIN and SUPER_ADMIN accessing another customer's referrals with valid target ID
-    const adminSession = { id: validAdminId, email: 'admin@oxshoes.pk', role: UserRole.ADMIN };
-    const adminCrossRes = await verifyReferralsAuthorization(adminSession, validVictimId);
-    const passAdminCross = adminCrossRes.success === true && adminCrossRes.data?.targetUserId === validVictimId;
+      // 3. CUSTOMER attempting to access another customer's referrals (even with stale SUPER_ADMIN claim!)
+      const custCrossRes = await verifyReferralsAuthorization(custSession, validVictimId);
+      auditMockSession = { user: { id: validCustId, email: 'cust@oxshoes.pk', role: UserRole.SUPER_ADMIN } };
+      const staleClaimCrossRes = await verifyReferralsAuthorization(
+        { id: validCustId, email: 'cust@oxshoes.pk', role: UserRole.SUPER_ADMIN },
+        validVictimId
+      );
+      const passCustCross =
+        custCrossRes.success === false &&
+        (custCrossRes.error || '').includes('Unauthorized') &&
+        staleClaimCrossRes.success === false &&
+        (staleClaimCrossRes.error || '').includes('Unauthorized');
 
-    const superSession = { id: validSuperId, email: 'super@oxshoes.pk', role: UserRole.SUPER_ADMIN };
-    const superCrossRes = await verifyReferralsAuthorization(superSession, validVictimId);
-    const passSuperCross = superCrossRes.success === true && superCrossRes.data?.targetUserId === validVictimId;
+      // 4. MANAGER attempting to access another customer's referrals
+      auditMockSession = { user: { id: validMgrId, email: 'mgr@oxshoes.pk', role: UserRole.MANAGER } };
+      const mgrSession = { id: validMgrId, email: 'mgr@oxshoes.pk', role: UserRole.MANAGER };
+      const mgrCrossRes = await verifyReferralsAuthorization(mgrSession, validVictimId);
+      const passMgrCross = mgrCrossRes.success === false && (mgrCrossRes.error || '').includes('Unauthorized');
 
-    // 6. Session with missing ID rejected safely (even when email is present, never substitute email)
-    const sessionMissingId = { email: 'no_id@oxshoes.pk', role: UserRole.CUSTOMER };
-    const missingIdRes = await verifyReferralsAuthorization(sessionMissingId);
-    const passMissingId =
-      missingIdRes.success === false && (missingIdRes.error || '').includes('Missing user identifier');
+      // 5. Live-verified ADMIN and SUPER_ADMIN accessing another customer's referrals with valid target ID
+      const adminSession = { id: validAdminId, email: 'admin@oxshoes.pk', role: UserRole.ADMIN };
+      auditMockSession = { user: adminSession };
+      const adminCrossRes = await verifyReferralsAuthorization(adminSession, validVictimId);
+      const passAdminCross = adminCrossRes.success === true && adminCrossRes.data?.targetUserId === validVictimId;
 
-    // 7. Invalid target ID rejected without attempting ObjectId conversion or database query
-    const invalidTargetRes = await verifyReferralsAuthorization(adminSession, 'invalid-target-not-hex');
-    const invalidSessionIdRes = await verifyReferralsAuthorization({ id: 'invalid-id-string', role: UserRole.CUSTOMER });
-    const passInvalidTarget =
-      invalidTargetRes.success === false &&
-      (invalidTargetRes.error || '').includes('valid MongoDB ID') &&
-      invalidSessionIdRes.success === false &&
-      (invalidSessionIdRes.error || '').includes('valid MongoDB ID');
+      const superSession = { id: validSuperId, email: 'super@oxshoes.pk', role: UserRole.SUPER_ADMIN };
+      auditMockSession = { user: superSession };
+      const superCrossRes = await verifyReferralsAuthorization(superSession, validVictimId);
+      const passSuperCross = superCrossRes.success === true && superCrossRes.data?.targetUserId === validVictimId;
 
-    const allScenariosPassed =
-      passUnauth &&
-      passCustOwn &&
-      passCustCross &&
-      passMgrCross &&
-      passAdminCross &&
-      passSuperCross &&
-      passMissingId &&
-      passInvalidTarget;
+      // 6. Session with missing ID rejected safely (even when email is present, never substitute email)
+      const sessionMissingId = { email: 'no_id@oxshoes.pk', role: UserRole.CUSTOMER };
+      const missingIdRes = await verifyReferralsAuthorization(sessionMissingId);
+      const passMissingId =
+        missingIdRes.success === false && (missingIdRes.error || '').includes('Missing user identifier');
+
+      // 7. Invalid target ID rejected without attempting ObjectId conversion or database query
+      const invalidTargetRes = await verifyReferralsAuthorization(adminSession, 'invalid-target-not-hex');
+      const invalidSessionIdRes = await verifyReferralsAuthorization({ id: 'invalid-id-string', role: UserRole.CUSTOMER });
+      const passInvalidTarget =
+        invalidTargetRes.success === false &&
+        (invalidTargetRes.error || '').includes('valid MongoDB ID') &&
+        invalidSessionIdRes.success === false &&
+        (invalidSessionIdRes.error || '').includes('valid MongoDB ID');
+
+      allScenariosPassed =
+        passUnauth &&
+        passCustOwn &&
+        passCustCross &&
+        passMgrCross &&
+        passAdminCross &&
+        passSuperCross &&
+        passMissingId &&
+        passInvalidTarget;
+    } finally {
+      auditMockSession = null;
+      if (origAllowMock !== undefined) mutableEnv.ALLOW_OFFLINE_MOCK_AUTH = origAllowMock;
+      else delete mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+      if (origNodeEnv !== undefined) mutableEnv.NODE_ENV = origNodeEnv;
+      else delete mutableEnv.NODE_ENV;
+      if (origMongoUri !== undefined) mutableEnv.MONGODB_URI = origMongoUri;
+      else delete mutableEnv.MONGODB_URI;
+      if (origMongoDbName !== undefined) mutableEnv.MONGODB_DB_NAME = origMongoDbName;
+      else delete mutableEnv.MONGODB_DB_NAME;
+    }
 
     assert(
       allScenariosPassed,
-      'Referral Authorization Policy & ID Validation: 8 Boundaries Enforced',
-      'Verified: Unauth (Blocked), Customer Own (Allowed), Customer Cross (Blocked), Manager Cross (Blocked), Admin Cross (Allowed), SuperAdmin Cross (Allowed), Missing ID (Blocked), Invalid Target ID (Blocked)'
+      'Referral Authorization Policy & ID Validation: Live DB Cross-Customer Enforcement',
+      'Verified: Unauth (Blocked), Customer Own (Allowed), Customer Cross & Stale Claim (Blocked), Manager Cross (Blocked), Live Admin/SuperAdmin Cross (Allowed), Missing/Invalid IDs (Blocked)'
     );
   }
 
   // Test 32: Unauthenticated Server Action Protection for Financial Mutations & User Profiles (Action-Level Integration Test)
   {
-    const { addCredit, deductCredit, adminAdjustWallet } = await import('../actions/wallet.actions');
+    const walletActions = await import('../actions/wallet.actions');
+    const { adminAdjustWallet } = walletActions;
     const { cancelReferral } = await import('../actions/referral.actions');
     const { getUserProfile } = await import('../actions/user.actions');
 
     const dummyId = '507f1f77bcf86cd799439022';
-    const unauthAdd = await addCredit(dummyId, 500, 'Malicious credit');
-    const unauthDeduct = await deductCredit(dummyId, 200, 'Malicious debit');
+    const removedAddAndDeduct = !('addCredit' in walletActions) && !('deductCredit' in walletActions);
     const unauthAdjust = await adminAdjustWallet(dummyId, 300, 'credit', 'Unauthorized adjustment');
     const unauthCancelRef = await cancelReferral(dummyId);
     const unauthProfile = await getUserProfile(dummyId);
 
-    const passAdd = unauthAdd.success === false && (unauthAdd.error || '').includes('Unauthorized');
-    const passDeduct = unauthDeduct.success === false && (unauthDeduct.error || '').includes('Unauthorized');
     const passAdjust = unauthAdjust.success === false && (unauthAdjust.error || '').includes('Unauthorized');
     const passCancelRef = unauthCancelRef.success === false && (unauthCancelRef.error || '').includes('Unauthorized');
     const passProfile = unauthProfile.success === false && (unauthProfile.error || '').includes('Unauthenticated');
 
     assert(
-      passAdd && passDeduct && passAdjust && passCancelRef && passProfile,
-      'Financial & Profile Mutations: Unauthenticated Server Action Execution Blocked (Action-Level Test)',
-      'Direct invocations of addCredit, deductCredit, adminAdjustWallet, cancelReferral, and getUserProfile without session are strictly rejected'
+      removedAddAndDeduct && passAdjust && passCancelRef && passProfile,
+      'Financial & Profile Mutations: Removed addCredit/deductCredit Exports & Blocked Unauthenticated Actions',
+      'Verified addCredit/deductCredit are removed and direct unauthenticated calls to adminAdjustWallet, cancelReferral, and getUserProfile are rejected'
     );
   }
 
@@ -785,49 +879,85 @@ async function runSecurityAudit() {
     );
   }
 
-  // Test 36: cancelReferral Order State & Identifier Validation (Action-Level Test)
+  // Test 36: cancelReferral Order State, Authorization & Identifier Validation (Action-Level Test)
   {
-    const nextAuthNext = require('next-auth/next');
-    let mockSessionVal: any = null;
-
-    try {
-      Object.defineProperty(nextAuthNext, 'getServerSession', {
-        get: () => async () => mockSessionVal,
-        configurable: true,
-      });
-    } catch {
-      // Ignored if property cannot be redefined
-    }
-
     const { cancelReferral } = await import('../actions/referral.actions');
+    const { MockDb } = await import('../lib/db/mock-store');
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const origAllowMock = mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+    const origNodeEnv = mutableEnv.NODE_ENV;
+    const origMongoUri = mutableEnv.MONGODB_URI;
+    const origMongoDbName = mutableEnv.MONGODB_DB_NAME;
 
     // 1. Unauthenticated external invocation rejected with 401/403
-    mockSessionVal = null;
+    auditMockSession = null;
     const unauthRes = await cancelReferral('507f1f77bcf86cd799439022');
     const passUnauth = unauthRes.success === false && (unauthRes.error || '').includes('Unauthorized');
 
-    // 2. Empty or whitespace order identifier rejected
-    const emptyIdRes = await (cancelReferral as any)('');
-    const passEmptyId = emptyIdRes.success === false && (emptyIdRes.error || '').includes('Invalid order identifier');
-
+    let passNonAdminBlocked = false;
+    let passEmptyId = false;
     let passNonExistent = false;
     try {
-      // 3. Non-existent order rejected when caller is an authenticated administrator
-      mockSessionVal = {
-        user: { id: 'admin123', role: UserRole.SUPER_ADMIN, email: 'admin@oxshoes.pk' },
+      delete mutableEnv.MONGODB_URI;
+      delete mutableEnv.MONGODB_DB_NAME;
+      mutableEnv.NODE_ENV = 'test';
+      mutableEnv.ALLOW_OFFLINE_MOCK_AUTH = 'true';
+
+      const test36CustomerId = '507f1f77bcf86cd799439071';
+      const test36SuperAdminId = '507f1f77bcf86cd799439072';
+
+      MockDb.addUser({
+        _id: test36CustomerId,
+        name: 'Test 36 Customer',
+        email: 'test36-customer@oxshoes.pk',
+        role: UserRole.CUSTOMER,
+        isActive: true,
+        isDeleted: false,
+      });
+      MockDb.addUser({
+        _id: test36SuperAdminId,
+        name: 'Test 36 Super Admin',
+        email: 'test36-superadmin@oxshoes.pk',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+        isDeleted: false,
+      });
+
+      // 2. Non-elevated customer session rejected even with a valid order ID
+      auditMockSession = {
+        user: { id: test36CustomerId, role: UserRole.CUSTOMER, email: 'test36-customer@oxshoes.pk' },
+      };
+      const customerRes = await cancelReferral('507f1f77bcf86cd799439999');
+      passNonAdminBlocked = customerRes.success === false && (customerRes.error || '').includes('Unauthorized');
+
+      // 3. Authenticated live-verified MockDb Super Admin reaches input/DB validation
+      auditMockSession = {
+        user: { id: test36SuperAdminId, role: UserRole.SUPER_ADMIN, email: 'test36-superadmin@oxshoes.pk' },
       };
 
+      // Empty or whitespace order identifier rejected for authenticated admin
+      const emptyIdRes = await (cancelReferral as any)('');
+      passEmptyId = emptyIdRes.success === false && (emptyIdRes.error || '').includes('Invalid order identifier');
+
+      // Non-existent order rejected when caller is an authenticated MockDb Super Admin
       const nonExistentRes = await (cancelReferral as any)('507f1f77bcf86cd799439999');
       passNonExistent = nonExistentRes.success === false && (nonExistentRes.error || '').includes('Order not found');
     } finally {
-      // Reset mock session
-      mockSessionVal = null;
+      auditMockSession = null;
+      if (origAllowMock !== undefined) mutableEnv.ALLOW_OFFLINE_MOCK_AUTH = origAllowMock;
+      else delete mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+      if (origNodeEnv !== undefined) mutableEnv.NODE_ENV = origNodeEnv;
+      else delete mutableEnv.NODE_ENV;
+      if (origMongoUri !== undefined) mutableEnv.MONGODB_URI = origMongoUri;
+      else delete mutableEnv.MONGODB_URI;
+      if (origMongoDbName !== undefined) mutableEnv.MONGODB_DB_NAME = origMongoDbName;
+      else delete mutableEnv.MONGODB_DB_NAME;
     }
 
     assert(
-      passUnauth && passEmptyId && passNonExistent,
+      passUnauth && passNonAdminBlocked && passEmptyId && passNonExistent,
       'cancelReferral: Order Verification & Unauthorized Clawback Prevention (Action-Level Test)',
-      'Unauthenticated calls are blocked with 401/403; authenticated admin calls for valid non-existent order IDs return order-not-found'
+      'Unauthenticated & non-admin calls are blocked with 401/403; authenticated MockDb Super Admin calls reject empty and non-existent order IDs'
     );
   }
 
@@ -844,6 +974,320 @@ async function runSecurityAudit() {
       'getUserProfile: Unauthenticated Access Blocked & Sensitive Field Protection (Action-Level Test)',
       'Unauthenticated profile queries are rejected before database access, preventing customer information disclosure'
     );
+  }
+
+  /* --------------------------------------------------------------------------
+     SECTION 9: MASTER REMEDIATION HARDENING REGRESSION SUITE
+     -------------------------------------------------------------------------- */
+  console.log('\n--- SECTION 9: Master Remediation Hardening Regression Tests ---');
+
+  // Test 38: Session Revocation Blocks Referral & Review Access
+  {
+    const { verifyReferralsAuthorization } = await import('../lib/auth-guard');
+    const revokedAuth = await verifyReferralsAuthorization({
+      id: '507f1f77bcf86cd799439011',
+      role: UserRole.CUSTOMER,
+      revoked: true,
+    });
+    assert(
+      revokedAuth.success === false && (revokedAuth.error || '').includes('Unauthenticated'),
+      'Session Revocation: Revoked JWT Session Blocked by Authorization Policy',
+      `Returned error: ${!revokedAuth.success ? revokedAuth.error : 'none'}`
+    );
+  }
+
+  // Test 39: trackReferralClick Invalid Code Read-Only Safety
+  {
+    const { trackReferralClick } = await import('../actions/referral.actions');
+    const invalidClickRes = await trackReferralClick('../../malicious');
+    assert(
+      invalidClickRes.success === true && invalidClickRes.data?.tracked === false,
+      'Referral Tracking: Invalid Code Safely Ignored Without DB Write',
+      'trackReferralClick returns tracked=false for invalid codes'
+    );
+  }
+
+  // Test 40: Resend Email & Mobile OTP Fail-Closed Outside Mock Mode
+  {
+    const { sendEmailViaResend } = await import('../lib/email');
+    const { POST: postOtpSend } = await import('../app/api/otp/send/route');
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const origNodeEnv = mutableEnv.NODE_ENV;
+    const origAllowMock = mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+    const origResendKey = mutableEnv.RESEND_API_KEY;
+    const origResendFrom = mutableEnv.RESEND_FROM_EMAIL;
+
+    try {
+      mutableEnv.NODE_ENV = 'production';
+      delete mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+      delete mutableEnv.RESEND_API_KEY;
+      delete mutableEnv.RESEND_FROM_EMAIL;
+
+      const emailRes = await sendEmailViaResend({
+        to: 'customer@example.com',
+        subject: 'Verification',
+        html: '<p>Test</p>',
+        text: 'Test',
+      });
+      const otpRes = await postOtpSend(
+        new NextRequest('http://localhost:3000/api/otp/send', {
+          method: 'POST',
+          body: JSON.stringify({ phone: '+923001234567' }),
+        })
+      );
+
+      assert(
+        emailRes.accepted === false &&
+          emailRes.configured === false &&
+          otpRes.status === 503,
+        'Resend & Mobile OTP Security: Fail Closed When Unconfigured in Production',
+        `Resend accepted=${emailRes.accepted} configured=${emailRes.configured}; OTP send status=${otpRes.status}`
+      );
+    } finally {
+      if (origNodeEnv !== undefined) mutableEnv.NODE_ENV = origNodeEnv;
+      else delete mutableEnv.NODE_ENV;
+      if (origAllowMock !== undefined) mutableEnv.ALLOW_OFFLINE_MOCK_AUTH = origAllowMock;
+      else delete mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+      if (origResendKey !== undefined) mutableEnv.RESEND_API_KEY = origResendKey;
+      if (origResendFrom !== undefined) mutableEnv.RESEND_FROM_EMAIL = origResendFrom;
+    }
+  }
+
+  // Test 41: Persistent COD OTP Token Replay & OTP Generation Security
+  {
+    const { generateSecureOtpCode, setOtp, verifyOtp } = await import('../lib/otp-store');
+    const {
+      signCodOtpToken,
+      consumeCodOtpTokenPersistent,
+      releaseCodOtpTokenPersistent,
+    } = await import('../lib/guest-order-token');
+
+    const code = generateSecureOtpCode();
+    const isSixDigits = /^\d{6}$/.test(code);
+    setOtp('+923001119988', code);
+    const wrongCheck = verifyOtp('+923001119988', '000000');
+    const rightCheck = verifyOtp('+923001119988', code);
+
+    const tok = signCodOtpToken('+923001119988');
+    const c1 = await consumeCodOtpTokenPersistent(tok, '+923001119988');
+    const c2 = await consumeCodOtpTokenPersistent(tok, '+923001119988');
+    await releaseCodOtpTokenPersistent(c1.jti);
+    const c3 = await consumeCodOtpTokenPersistent(tok, '+923001119988');
+    await releaseCodOtpTokenPersistent(c3.jti);
+
+    assert(
+      isSixDigits && !wrongCheck.success && rightCheck.success && c1.valid && !c2.valid && c3.valid,
+      'OTP & JTI Replay Guard: CSPRNG 6-Digit Code, Hash Match & Single-Use JTI',
+      'Verified CSPRNG OTP matching and single-use persistent COD OTP JTI consumption/release'
+    );
+  }
+
+  // Test 42: Binary Magic-Byte Upload Validation Blocks SVG/HTML Polyglots
+  {
+    const { validateUploadedImageBuffer } = await import('../lib/image-validation');
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const validPng = validateUploadedImageBuffer({ name: 'shoe.png', type: 'image/png', size: pngBytes.length }, pngBytes);
+    const svgPolyglot = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    const blockedSvg = validateUploadedImageBuffer({ name: 'fake.png', type: 'image/png', size: svgPolyglot.length }, svgPolyglot);
+
+    assert(
+      validPng.valid === true && blockedSvg.valid === false,
+      'Upload Security: Magic-Byte Validation Accepts PNG and Blocks Disguised SVG/XSS',
+      'SVG/HTML polyglots disguised with .png filename & MIME type are rejected'
+    );
+  }
+
+  // Test 43: ReDoS Regex Escaping & Safe URL Sanitization
+  {
+    const { escapeRegex, sanitizeSafeLinkUrl, stripHtml } = await import('../lib/sanitize');
+    const escaped = escapeRegex('(a+)+$^*');
+    const safeInternal = sanitizeSafeLinkUrl('/shop?sale=eid');
+    const badJsUrl = sanitizeSafeLinkUrl('javascript:alert(1)');
+    const badProtoRel = sanitizeSafeLinkUrl('//evil.example.com/phish');
+    const stripped = stripHtml('<b>Hello</b><script>bad()</script>');
+
+    assert(
+      escaped === '\\(a\\+\\)\\+\\$\\^\\*' &&
+        safeInternal.valid &&
+        !badJsUrl.valid &&
+        !badProtoRel.valid &&
+        !stripped.includes('<'),
+      'Sanitization Guards: ReDoS Escaping, Safe Link Validation & HTML Stripping',
+      'Blocked javascript:, protocol-relative //, and unescaped regex quantifiers'
+    );
+  }
+
+  // Test 44: User-Bound Referral Coupon Restriction
+  {
+    const { validateCouponRules } = await import('../lib/coupon-validator');
+    const ownerId = new Types.ObjectId();
+    const attackerId = new Types.ObjectId();
+    const now = new Date();
+    const boundCoupon: ICoupon = {
+      _id: new Types.ObjectId(),
+      code: 'REF10-OWNER',
+      type: CouponType.PERCENTAGE,
+      value: 10,
+      minOrderAmount: 0,
+      usageLimit: 1,
+      usedCount: 0,
+      perUserLimit: 1,
+      applicableCategories: [],
+      applicableBrands: [],
+      isFirstOrderOnly: false,
+      assignedUserId: ownerId,
+      startsAt: new Date(now.getTime() - 60_000),
+      expiresAt: new Date(now.getTime() + 86_400_000),
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const ownerCheck = validateCouponRules(boundCoupon, 5000, [], false, ownerId.toString());
+    const attackerCheck = validateCouponRules(boundCoupon, 5000, [], false, attackerId.toString());
+    const guestCheck = validateCouponRules(boundCoupon, 5000, [], false, null);
+
+    assert(
+      ownerCheck.valid && !attackerCheck.valid && !guestCheck.valid,
+      'Coupon Ownership Binding: User-Bound Referral Coupon Rejects Other Users & Guests',
+      'assignedUserId strictly restricts coupon redemption to the owning customer account'
+    );
+  }
+
+  // Test 45: Hardened Endpoint Authorization & Public Disclosure Checks
+  {
+    const [resModels, resHealth, resUsersGet, resUsersPatch, resUpload, resNotif] = await Promise.all([
+      getDbModels(),
+      getDbHealth(),
+      getAdminUsers(new NextRequest('http://localhost:3000/api/admin/users')),
+      patchAdminUsers(
+        new NextRequest('http://localhost:3000/api/admin/users', {
+          method: 'PATCH',
+          body: JSON.stringify({ userId: '507f1f77bcf86cd799439011', role: 'super_admin' }),
+        })
+      ),
+      postUpload(new NextRequest('http://localhost:3000/api/upload', { method: 'POST' })),
+      getNotificationsList(new NextRequest('http://localhost:3000/api/notifications/list')),
+    ]);
+
+    const healthJson = (await resHealth.json()) as Record<string, unknown>;
+    const notifJson = (await resNotif.json()) as {
+      notifications?: Array<{ userId?: string }>;
+    };
+    const leaksTopology =
+      'host' in healthJson ||
+      'database' in healthJson ||
+      'activeCollections' in healthJson ||
+      'registeredModels' in healthJson;
+    const leaksGuestInbox = (notifJson.notifications || []).some((n) => n.userId === 'guest');
+
+    assert(
+      resModels.status === 401 &&
+        !leaksTopology &&
+        resUsersGet.status === 401 &&
+        resUsersPatch.status === 401 &&
+        resUpload.status === 401 &&
+        !leaksGuestInbox,
+      'Hardened Endpoints: Unauthenticated Auth Enforcement & Zero Topology/Guest Leaks',
+      `Statuses -> db/models:${resModels.status}, admin/users:${resUsersGet.status}/${resUsersPatch.status}, upload:${resUpload.status}; topologyLeak=${leaksTopology}, guestNotifLeak=${leaksGuestInbox}`
+    );
+  }
+
+  // Test 46: Product Query Filter & Slug Primitive Validation (No Operator Injection)
+  {
+    const { getProducts, getProductBySlug } = await import('../actions/product.actions');
+    const [opCatRes, opSlugRes, badNumRes, unknownKeyRes] = await Promise.all([
+      getProducts({ category: { $ne: null } } as never),
+      getProductBySlug({ $ne: '' } as never),
+      getProducts({ minPrice: NaN } as never),
+      getProducts({ $where: '1==1' } as never),
+    ]);
+    assert(
+      !opCatRes.success && !opSlugRes.success && !badNumRes.success && !unknownKeyRes.success,
+      'Product Queries Reject Operator Objects, Non-Finite Numbers & Unknown Filter Keys',
+      `opCat=${opCatRes.success}, opSlug=${opSlugRes.success}, nanMin=${badNumRes.success}, unknownKey=${unknownKeyRes.success}`
+    );
+  }
+
+  // Test 47: Coupon Brand Restriction Enforcement & Real Cart Item Resolution
+  {
+    const { validateCouponRules } = await import('../lib/coupon-validator');
+    const { validateCouponAction } = await import('../actions/coupon.actions');
+    const { Coupon } = await import('../models/Coupon');
+    const { Product } = await import('../models/Product');
+    const { ProductBrand, ProductCategory, CouponType } = await import('../types');
+
+    const brandCoupon = {
+      _id: new Types.ObjectId(),
+      code: 'BATA10',
+      type: CouponType.PERCENTAGE,
+      value: 10,
+      minOrderAmount: 1000,
+      usageLimit: 100,
+      usedCount: 0,
+      perUserLimit: 1,
+      applicableCategories: [],
+      applicableBrands: [ProductBrand.BATA],
+      isFirstOrderOnly: false,
+      startsAt: new Date(Date.now() - 86400000),
+      expiresAt: new Date(Date.now() + 86400000),
+      isActive: true,
+    } as never;
+
+    const matchRes = validateCouponRules(brandCoupon, 5000, [{ category: ProductCategory.MEN, brand: ProductBrand.BATA }], false, null);
+    const mismatchRes = validateCouponRules(brandCoupon, 5000, [{ category: ProductCategory.MEN, brand: ProductBrand.SERVIS }], false, null);
+    const emptyCartRes = validateCouponRules(brandCoupon, 5000, [], false, null);
+    const openCouponRes = validateCouponRules({ ...(brandCoupon as Record<string, unknown>), applicableBrands: [] } as never, 5000, [], false, null);
+
+    // Also verify validateCouponAction resolves real product brand/category from Product model
+    const origCouponFindOne = Coupon.findOne;
+    const origProdFind = Product.find;
+    const mongooseMod = await import('mongoose');
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongooseMod.default.connection, 'readyState');
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const origMongoUri = mutableEnv.MONGODB_URI;
+    try {
+      mutableEnv.MONGODB_URI = 'mongodb://offline-test.local/ox_shoes';
+      Object.defineProperty(mongooseMod.default.connection, 'readyState', {
+        configurable: true,
+        get: () => 1,
+      });
+      const matchingProdId = new Types.ObjectId().toString();
+      const wrongProdId = new Types.ObjectId().toString();
+      (Coupon as unknown as Record<string, unknown>).findOne = () => ({ lean: async () => brandCoupon });
+      (Product as unknown as Record<string, unknown>).find = (q: { _id?: { $in?: string[] } }) => ({
+        select: () => ({
+          lean: async () => {
+            const ids = q?._id?.$in || [];
+            return ids.map((id) => ({
+              _id: id,
+              category: ProductCategory.MEN,
+              brand: id === matchingProdId ? ProductBrand.BATA : ProductBrand.SERVIS,
+            }));
+          },
+        }),
+      });
+
+      const actionMatch = await validateCouponAction('BATA10', 5000, [{ productId: matchingProdId }]);
+      const actionMismatch = await validateCouponAction('BATA10', 5000, [{ productId: wrongProdId }]);
+
+      assert(
+        matchRes.valid &&
+          !mismatchRes.valid &&
+          !emptyCartRes.valid &&
+          openCouponRes.valid &&
+          actionMatch.success &&
+          !actionMismatch.success,
+        'Coupon Brand Restriction Enforced Across validateCouponRules & validateCouponAction',
+        `rulesMatch=${matchRes.valid}, rulesMismatch=${mismatchRes.valid}, emptyOpen=${openCouponRes.valid}, actionMatch=${actionMatch.success}, actionMismatch=${actionMismatch.success}`
+      );
+    } finally {
+      Coupon.findOne = origCouponFindOne;
+      Product.find = origProdFind;
+      if (origReadyDesc) Object.defineProperty(mongooseMod.default.connection, 'readyState', origReadyDesc);
+      if (origMongoUri !== undefined) mutableEnv.MONGODB_URI = origMongoUri;
+      else delete mutableEnv.MONGODB_URI;
+    }
   }
 
   console.log('\n=============================================================');

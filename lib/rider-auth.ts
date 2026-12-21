@@ -9,11 +9,29 @@ import crypto from 'crypto';
 
 export const RIDER_COOKIE_NAME = 'ox_rider_session';
 export const RIDER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const RIDER_PASSWORD_MIN_LENGTH = 8;
+
+export function validateRiderPassword(password: string): {
+  valid: boolean;
+  trimmed: string;
+  error?: string;
+} {
+  const trimmed = typeof password === 'string' ? password.trim() : '';
+  if (trimmed.length < RIDER_PASSWORD_MIN_LENGTH) {
+    return {
+      valid: false,
+      trimmed,
+      error: `Password must be at least ${RIDER_PASSWORD_MIN_LENGTH} characters long.`,
+    };
+  }
+  return { valid: true, trimmed };
+}
 
 export interface RiderSessionPayload {
   partnerId: string;
   phone: string;
   role: 'rider';
+  tokenVersion?: number;
   iat: number;
   exp: number;
 }

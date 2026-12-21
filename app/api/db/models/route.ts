@@ -6,6 +6,7 @@
  */
 
 import { NextResponse } from 'next/server';
+import { verifySuperAdminAuth } from '@/lib/auth-guard';
 
 export interface ModelMetadata {
   name: string;
@@ -283,6 +284,17 @@ const MODELS_METADATA: ModelMetadata[] = [
 ];
 
 export async function GET() {
+  const auth = await verifySuperAdminAuth();
+  if (!auth.authorized) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: auth.error || (auth.userId ? 'Forbidden: Super Administrator privilege required.' : 'Unauthorized: Authentication required.'),
+      },
+      { status: auth.userId ? 403 : 401 }
+    );
+  }
+
   return NextResponse.json({
     totalModels: MODELS_METADATA.length,
     models: MODELS_METADATA,

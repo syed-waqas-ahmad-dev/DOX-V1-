@@ -5,13 +5,15 @@
  */
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { verifyOtp } from '@/lib/otp-store';
+import { verifyOtpPersistent } from '@/lib/otp-store';
 import { signCodOtpToken } from '@/lib/guest-order-token';
+import { extractClientIp, rateLimit } from '@/lib/rate-limit';
 
 export async function POST(req: NextRequest) {
   try {
-    const body = (await req.json()) as { phone?: string; otp?: string };
-    const { phone, otp } = body;
+    const body = (await req.json().catch(() => ({}))) as { phone?: unknown; otp?: unknown };
+    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+    const otp = typeof body.otp === 'string' ? body.otp.trim() : '';
 
     if (!phone || !otp) {
       return NextResponse.json(
@@ -20,7 +22,26 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const verification = verifyOtp(phone.trim(), otp.trim());
+    const ip = extractClientIp(req.headers);
+    const [ipLimit, phoneLimit] = await Promise.all([
+      rateLimit(`otp-verify:ip:${ip}`, 20, 15 * 60 * 1000),
+      rateLimit(`otp-verify:phone:${phone}`, 10, 15 * 60 * 1000),
+    ]);
+
+    if (!ipLimit.success || !phoneLimit.success) {
+      if (ipLimit.unavailable || phoneLimit.unavailable) {
+        return NextResponse.json(
+          { error: 'Verification service temporarily unavailable. Please try again shortly.' },
+          { status: 503 }
+        );
+      }
+      return NextResponse.json(
+        { error: 'Too many verification attempts. Please wait and try again.' },
+        { status: 429 }
+      );
+    }
+
+    const verification = await verifyOtpPersistent(phone, otp);
 
     if (!verification.success) {
       return NextResponse.json(
@@ -29,7 +50,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const codOtpToken = signCodOtpToken(phone.trim());
+    const codOtpToken = signCodOtpToken(phone);
 
     return NextResponse.json({
       success: true,
@@ -38,7 +59,10 @@ export async function POST(req: NextRequest) {
       message: 'Phone number verified successfully.',
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Verification failed';
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error('[OTP Verify API] Unexpected error:', error);
+    return NextResponse.json(
+      { error: 'Verification failed. Please try again.' },
+      { status: 500 }
+    );
   }
 }

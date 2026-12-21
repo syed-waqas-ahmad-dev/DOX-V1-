@@ -1,19 +1,37 @@
 /**
  * @file app/api/search/route.ts
  * @description Fast auto-complete and search route handler for storefront navigation.
+ * Enforces IP rate limiting and ReDoS-safe regex escaping.
  * Strict TypeScript: ZERO `any`.
  */
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
+import { extractClientIp, rateLimit } from '@/lib/rate-limit';
+import { escapeRegex } from '@/lib/sanitize';
 import { Product } from '@/models/Product';
 import { MockDb } from '@/lib/db/mock-store';
 
 export async function GET(req: NextRequest) {
-  const searchParams = req.nextUrl.searchParams;
-  const q = searchParams.get('q') || '';
+  const ip = extractClientIp(req.headers);
+  const limitCheck = await rateLimit(`search:${ip}`, 60, 60_000);
+  if (!limitCheck.success) {
+    if (limitCheck.unavailable) {
+      return NextResponse.json(
+        { products: [], error: 'Database connection unavailable.' },
+        { status: 503 }
+      );
+    }
+    return NextResponse.json(
+      { products: [], error: 'Too many search requests. Please wait a moment.' },
+      { status: 429 }
+    );
+  }
 
-  if (!q.trim()) {
+  const searchParams = req.nextUrl.searchParams;
+  const rawQuery = (searchParams.get('q') || '').trim().slice(0, 80);
+
+  if (!rawQuery) {
     return NextResponse.json({ products: [], suggestions: [] });
   }
 
@@ -27,11 +45,15 @@ export async function GET(req: NextRequest) {
           { status: 503 }
         );
       }
-      const mockMatches = MockDb.searchProducts(q);
+      const mockMatches = MockDb.searchProducts(rawQuery);
       return NextResponse.json({ products: mockMatches });
     }
 
-    const regex = new RegExp(q.trim(), 'i');
+    const escaped = escapeRegex(rawQuery, 80);
+    if (!escaped) {
+      return NextResponse.json({ products: [], suggestions: [] });
+    }
+    const regex = new RegExp(escaped, 'i');
 
     const products = await Product.find({
       isActive: true,
@@ -55,7 +77,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ products: formatted });
   } catch {
     if (canUseMockDatabase()) {
-      const mockMatches = MockDb.searchProducts(q);
+      const mockMatches = MockDb.searchProducts(rawQuery);
       return NextResponse.json({ products: mockMatches });
     }
     return NextResponse.json(

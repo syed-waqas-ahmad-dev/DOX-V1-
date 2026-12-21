@@ -1,0 +1,1055 @@
+# BAJAUR OX SHOES — MASTER RBAC, SECURITY & BUSINESS LOGIC REMEDIATION
+
+## MASTER ROLE
+
+Act as a Principal Full-Stack Software Engineer, Senior Next.js 15 App Router Architect, Application Security Engineer, TypeScript Specialist, NextAuth v4 Expert, MongoDB/Mongoose Architect, RBAC Specialist, and Senior QA Engineer.
+
+You are responsible for bringing the existing Bajaur OX Shoes application to a consistent, secure, maintainable, production-ready security architecture.
+
+You must work like an experienced engineer maintaining an existing live e-commerce system, not like someone creating a new application.
+
+Your mission is to investigate, fix, verify, and document all confirmed security and business logic vulnerabilities identified in the supplied security audit report.
+
+Do not blindly trust historical audit findings. Independently inspect the current source code before implementing any fix.
+
+---
+
+# PART 1 — PROJECT CONTEXT
+
+Project: Bajaur OX Shoes
+
+Existing technology:
+
+- Next.js 15 App Router
+- React 19
+- TypeScript
+- NextAuth v4
+- MongoDB Atlas
+- Mongoose
+- Vercel deployment
+- Cloudinary media storage
+- Existing server actions and API routes
+
+Existing roles:
+
+1. SUPER_ADMIN
+2. ADMIN
+3. MANAGER
+4. CUSTOMER
+
+MANAGER accounts use existing department and permission assignments.
+
+Rider authentication and delivery permissions are implemented separately. Preserve this architecture unless the current source demonstrates a necessary security correction.
+
+## Non-negotiable business requirements
+
+1. Preserve Cash on Delivery (COD) as the only payment method.
+2. Preserve MongoDB Atlas as the database.
+3. Preserve existing order workflows.
+4. Preserve existing product variants, SKU, inventory and stock management.
+5. Preserve the existing referral and wallet business rules unless a vulnerability requires correction.
+6. Preserve existing GST calculation and shipping rules.
+7. Preserve the existing Cloudinary integration.
+8. Preserve customer-facing URLs and working UI wherever possible.
+9. Preserve existing department-based manager permissions.
+10. Prefer existing dependencies and free/open-source solutions.
+11. Do not introduce paid services or additional infrastructure without explicit approval.
+12. Never weaken existing security protections to make a test pass.
+
+Do not redesign the application or replace the existing architecture.
+
+---
+
+# PART 2 — IMPLEMENTATION AUTHORIZATION AND SAFETY
+
+Unlike a read-only audit, this task authorizes controlled source-code remediation.
+
+However, authorization is LIMITED to necessary application source-code changes and safe local development verification.
+
+## Absolutely prohibited operations
+
+Never:
+
+- Modify MongoDB Atlas production records.
+- Delete or modify existing customers, admins, products, orders, wallets or transactions in production.
+- Execute production migrations.
+- Seed production databases.
+- Change Vercel environment variables.
+- Change Vercel project settings.
+- Trigger production deployment manually.
+- Push, merge or commit changes to GitHub.
+- Modify GitHub repository settings.
+- Change domain or DNS settings.
+- Expose passwords, API keys, JWT secrets, cookies or tokens.
+- Replace existing business data with test data.
+- Reset or overwrite existing user changes.
+- Run destructive cleanup commands.
+- Disable security protections to bypass errors.
+
+IMPORTANT:
+
+Google AI Studio may be connected to GitHub through automatic synchronization.
+
+First inspect the available workspace and synchronization status.
+
+Do not claim synchronization is disabled unless independently verified.
+
+If source modifications could automatically synchronize to GitHub and that synchronization cannot be safely paused or isolated, STOP before editing and explain the risk. Ask for a safe isolated workspace or branch.
+
+Never push changes yourself.
+
+---
+
+# PART 3 — PHASE 1: SOURCE BASELINE AND FORENSIC INSPECTION
+
+Before changing anything:
+
+1. Identify the project root.
+2. Inspect the current branch and HEAD commit if Git is available.
+3. Inspect git status.
+4. Inspect existing uncommitted changes.
+5. Inspect the package.json and lockfile without modifying them.
+6. Identify the Next.js and Mongoose versions.
+7. Inspect the current authentication architecture.
+8. Identify existing authorization helpers.
+9. Identify all API routes.
+10. Identify all server actions.
+11. Identify all admin and customer dashboard routes.
+12. Identify all database models and their relationships.
+
+Establish the actual source version being inspected.
+
+Do not assume that workspace code matches the deployed Vercel version.
+
+Do not overwrite existing modifications.
+
+If the workspace is not a Git repository, explicitly document that limitation.
+
+Create an internal remediation checklist before making changes.
+
+Do not create unnecessary documentation or temporary project files.
+
+---
+
+# PART 4 — PHASE 2: ESTABLISH A CENTRALIZED RBAC ARCHITECTURE
+
+This is one of the most important requirements.
+
+Build upon the existing authorization system in:
+
+- lib/auth.ts
+- lib/auth-guard.ts
+- middleware.ts
+- types/next-auth.d.ts
+- models/User.ts
+
+First understand the current implementation.
+
+Then establish a consistent authorization architecture.
+
+## 4.1 Authentication versus authorization
+
+Keep these concepts separate:
+
+Authentication:
+- Who is the current user?
+- Is the session valid?
+- Does the account still exist?
+- Is the account deleted or suspended?
+
+Authorization:
+- Is this user permitted to perform this specific operation?
+- Does this user have the required department?
+- Does this user have the required permission?
+
+Never treat a valid JWT as proof that the user's current database role is still authorized.
+
+## 4.2 Database-backed authorization
+
+Every sensitive operation must use current database-backed authorization.
+
+Use existing helpers wherever possible:
+
+- verifyDepartmentAuth()
+- verifySuperAdminAuth()
+- verifyDeliveryAdminAuth()
+- verifyRiderOrAdminAuth()
+
+Extend these helpers only when necessary.
+
+Requirements:
+
+1. Resolve the current identity from a validated server-side session.
+2. Use session user ID only as an identity reference.
+3. Fetch the current user from MongoDB.
+4. Verify that the account exists.
+5. Verify isDeleted and the project's actual suspension mechanism.
+6. Verify current role.
+7. Verify current department for MANAGER.
+8. Verify required permission.
+9. Fail closed if database authorization cannot be established.
+10. Never authorize using client-supplied role, department or permission values.
+
+Do not create duplicate authorization systems.
+
+Do not allow an ADMIN or MANAGER to gain SUPER_ADMIN privileges through request payloads.
+
+## 4.3 JWT and session security
+
+Review and correct lib/auth.ts.
+
+Address:
+
+- Stale JWT roles.
+- Demoted administrators.
+- Revoked department permissions.
+- Deleted or suspended accounts.
+- Session expiration.
+- Session refresh behavior.
+- Logout behavior.
+- Account revocation.
+
+Do not rely solely on the role stored during login.
+
+Use an appropriate database revalidation strategy.
+
+Consider token versioning or server-side session invalidation if compatible with the existing architecture.
+
+Avoid unnecessary database queries on every harmless public request.
+
+Sensitive operations must always enforce current authorization.
+
+## 4.4 Password and account security
+
+Review:
+
+- Password hashing.
+- Password comparison.
+- Login identity normalization.
+- Email verification.
+- Account suspension.
+- Deleted account handling.
+- Signup role assignment.
+- Password reset behavior.
+
+Public registration must always assign CUSTOMER.
+
+Never accept SUPER_ADMIN, ADMIN or MANAGER from client registration payloads.
+
+Preserve existing secure password hashing.
+
+---
+
+# PART 5 — PHASE 3: ENFORCE THE COMPLETE ROLE PERMISSION MATRIX
+
+Audit every protected page, API route and server action.
+
+Establish and enforce this conceptual permission model.
+
+## SUPER_ADMIN
+
+May:
+- Manage administrators.
+- Manage roles and departments.
+- Manage department permissions.
+- Access authorized system settings.
+- Manage users.
+- Manage delivery configuration.
+- Access authorized financial administration.
+- Perform authorized global operations.
+
+Must not:
+- Accidentally bypass business invariants.
+- Delete or demote the last active SUPER_ADMIN.
+- Perform unsafe self-deletion.
+- Bypass transaction or validation requirements.
+
+## ADMIN
+
+May:
+- Manage permitted operational resources.
+- Manage customers according to existing policy.
+- Manage products and orders according to existing policy.
+- Perform authorized operational administration.
+
+Must not:
+- Promote itself to SUPER_ADMIN.
+- Modify or delete SUPER_ADMIN accounts.
+- Access Super Admin-only settings.
+- Bypass department authorization where the operation requires it.
+
+## MANAGER
+
+Must use the existing department and permission system.
+
+Examples:
+
+- INVENTORY: product and stock permissions.
+- ORDERS: order-related permissions.
+- RETURNS: return-management permissions.
+- DELIVERY: delivery-management permissions.
+
+Requirements:
+
+- Enforce both department and required permission.
+- Prevent permission escalation.
+- Reject unauthorized cross-department actions.
+- Never trust client-supplied department information.
+- Do not grant permissions simply because a manager can access an admin dashboard.
+
+Preserve the actual department names and permission identifiers found in source code.
+
+Do not invent new permission names without checking the existing implementation.
+
+## CUSTOMER
+
+May:
+- Access own profile.
+- Access own orders.
+- Access own invoices.
+- Access own addresses.
+- Access own wallet.
+- Access own referral records.
+- Submit legitimate reviews.
+- Submit eligible return requests.
+
+Must never access another customer's private records.
+
+## RIDER
+
+Preserve existing rider-specific authentication.
+
+Riders may access only their assigned delivery operations.
+
+Rider authentication must be independently validated against current database status.
+
+Do not treat a rider cookie as an administrator session.
+
+---
+
+# PART 6 — PHASE 4: REMEDIATE ALL REPORTED VULNERABILITIES
+
+Re-evaluate and remediate every finding from the supplied Gemini audit.
+
+## CRITICAL FINDINGS
+
+### VULN-01 — Guest Notification PII Disclosure
+
+Inspect:
+
+app/api/notifications/list/route.ts
+
+actions/order.actions.ts
+
+Requirements:
+
+- Anonymous requests must never retrieve notifications belonging to all guest customers.
+- Restrict anonymous requests to explicitly public broadcast notifications.
+- Keep authenticated notifications restricted to the authenticated user.
+- Preserve legitimate guest order notifications through secure per-order authorization.
+- Do not use a shared guest identity as proof of order ownership.
+- Prevent disclosure of customer names, order numbers, couriers and tracking information.
+- Preserve notification functionality for legitimate customers.
+
+### VULN-02 — Stale JWT and Administrator Privilege Revocation
+
+Inspect:
+
+lib/auth.ts
+
+lib/auth-guard.ts
+
+app/admin/layout.tsx
+
+app/admin/about/actions.ts
+
+app/api/notifications/send/route.ts
+
+app/api/coupons/[id]/route.ts
+
+app/admin/fleet/actions.ts
+
+All affected customer, wallet, order, referral and return actions.
+
+Requirements:
+
+- Revalidate current database roles for sensitive operations.
+- Immediately deny revoked or demoted users.
+- Reject deleted or suspended accounts.
+- Replace unsafe JWT-only authorization.
+- Preserve department permissions.
+- Use consistent authorization helpers.
+
+### VULN-03 — Alternate Rider Delivery Completion Bypass
+
+Inspect:
+
+app/admin/fleet/actions.ts
+
+actions/delivery.actions.ts
+
+lib/rider-auth.ts
+
+models/DeliveryPartner.ts
+
+models/Order.ts
+
+Requirements:
+
+- Eliminate inconsistent delivery completion paths.
+- Reuse the canonical delivery settlement workflow.
+- Verify the current rider account status.
+- Verify rider assignment and order ownership.
+- Enforce OTP attempt limits and lockout.
+- Use canonical OrderStatus and PaymentStatus enum values.
+- Prevent negative currentLoad.
+- Preserve DeliveryAssignment and DeliveryLog consistency.
+- Preserve rider commission calculations.
+- Preserve COD collection accounting.
+- Preserve referral completion rules.
+- Use ACID transactions where required.
+- Prevent duplicate delivery settlement.
+
+Do not create a second delivery settlement implementation.
+
+## HIGH FINDINGS
+
+### VULN-04 — User Suspension Schema Mismatch
+
+Inspect:
+
+models/User.ts
+
+app/api/admin/users/route.ts
+
+app/api/notifications/send/route.ts
+
+Determine the project's canonical account suspension model.
+
+Prefer a consistent approach based on the existing isDeleted architecture unless a separate isActive field is genuinely required.
+
+Requirements:
+
+- Never silently accept an unknown Mongoose field.
+- Validate user IDs.
+- Verify administrator authority.
+- Prevent ADMIN access to protected SUPER_ADMIN records.
+- Ensure suspended users cannot authenticate.
+- Ensure authorization guards reject suspended accounts.
+- Return meaningful HTTP status codes.
+- Do not create contradictory account status fields.
+
+### VULN-05 — COD OTP Security and Serverless Reliability
+
+Inspect:
+
+app/api/otp/send/route.ts
+
+app/api/otp/verify/route.ts
+
+lib/otp-store.ts
+
+lib/guest-order-token.ts
+
+actions/order.actions.ts
+
+Requirements:
+
+- Preserve the existing high-value COD OTP threshold of totals strictly greater than PKR 10,000.
+- Preserve server-side order total calculation.
+- Use cryptographically secure OTP generation.
+- Hash OTPs before persistent storage.
+- Implement resend cooldowns.
+- Enforce per-phone and per-IP rate limits.
+- Enforce maximum verification attempts.
+- Prevent OTP reset abuse.
+- Make OTP single-use.
+- Prevent concurrent token replay across Vercel instances.
+- Use persistent atomic storage for OTP state and consumed token identifiers.
+
+IMPORTANT:
+
+Do not invent an SMS provider or fake SMS delivery.
+
+Inspect existing integrations and available environment configuration.
+
+If no SMS provider exists, implement a clean provider abstraction with secure configuration requirements.
+
+Never log OTP values.
+
+Never claim successful SMS delivery without an actual provider response.
+
+Do not silently allow high-value COD orders to bypass required verification.
+
+### VULN-06 — Fake Verified Purchase Reviews
+
+Inspect:
+
+actions/review.actions.ts
+
+models/Review.ts
+
+models/Order.ts
+
+Requirements:
+
+- Verify the order exists.
+- Verify the order belongs to the authenticated customer.
+- Verify the order contains the reviewed product.
+- Verify the order reached the canonical Delivered status.
+- Prevent duplicate reviews.
+- Set isVerifiedPurchase only after actual verification.
+- Preserve the existing review approval policy.
+- Authenticate helpful votes.
+- Prevent repeated helpful votes from the same user.
+- Prevent unauthenticated vote manipulation.
+
+### VULN-07 — File Upload Security and About Page Write-on-Read
+
+Inspect:
+
+app/api/upload/route.ts
+
+app/admin/about/actions.ts
+
+Relevant Cloudinary utilities.
+
+Requirements:
+
+- Validate actual file content, not just browser MIME type.
+- Inspect magic bytes.
+- Enforce permitted image formats.
+- Enforce file size limits.
+- Reject SVG/HTML/script/polyglot payloads where inappropriate.
+- Use the correct Cloudinary resource type.
+- Validate uploaded URLs and ownership.
+- Clean up orphaned uploads when database operations fail.
+- Enforce current Super Admin authorization on sensitive About/CMS operations.
+- Remove unauthorized database writes from public read operations.
+
+Preserve existing legitimate image and gallery functionality.
+
+### VULN-08 — Referral Hijacking
+
+Inspect:
+
+actions/referral.actions.ts
+
+lib/services/referral.service.ts
+
+Relevant Referral, User, Coupon and Wallet models.
+
+Requirements:
+
+- Public referral link validation must not create a referral reward claim.
+- Bind referral ownership to a verified registration process.
+- Prevent arbitrary email pre-claiming.
+- Prevent self-referrals.
+- Prevent duplicate referrals.
+- Prevent referral reward duplication.
+- Ensure reward conditions are checked server-side.
+- Preserve existing referral reward amounts and business rules.
+- Prevent coupon sharing when a coupon is intended for one referee.
+- Ensure referral status and wallet credit remain consistent.
+
+### VULN-13 — Hardcoded Seed Credentials
+
+Inspect:
+
+lib/db/seed.ts
+
+app/api/admin/setup/route.ts
+
+Requirements:
+
+- Remove committed plaintext default production credentials.
+- Preserve safe development seeding functionality.
+- Use secure environment-based bootstrap configuration or generated development credentials.
+- Never print credentials in logs.
+- Prevent unauthorized promotion of existing accounts.
+- Protect setup operations with rate limiting and secure comparisons.
+- Preserve the unique active SUPER_ADMIN constraint.
+
+Never expose existing secret values in your report.
+
+---
+
+# PART 7 — PHASE 5: MEDIUM AND LOW FINDINGS
+
+### VULN-09 — Database Topology Disclosure
+
+Inspect:
+
+app/api/db/health/route.ts
+
+app/api/db/models/route.ts
+
+Requirements:
+
+- Do not expose detailed database topology or schema metadata publicly in production.
+- Protect administrative diagnostics.
+- Preserve necessary internal health monitoring.
+
+### VULN-10 — Dashboard Authorization and Mock Workflows
+
+Inspect:
+
+middleware.ts
+
+app/dashboard/layout.tsx
+
+app/dashboard/orders/page.tsx
+
+app/dashboard/addresses/page.tsx
+
+app/my-account/page.tsx
+
+app/forgot-password/page.tsx
+
+app/returns/page.tsx
+
+Requirements:
+
+- Protect private dashboard routes.
+- Add server-side authentication checks.
+- Do not rely solely on middleware.
+- Replace fake success states with real backend workflows where implemented.
+- Never display fabricated orders, addresses or returns as real customer data.
+- Preserve existing page design and working functionality.
+- Implement real persistence only using existing backend architecture.
+- If a workflow needs additional product decisions or external integration, report the limitation rather than inventing functionality.
+
+### VULN-11 — Mass Assignment
+
+Inspect:
+
+actions/product.actions.ts
+
+actions/coupon.actions.ts
+
+actions/banner.actions.ts
+
+Requirements:
+
+- Use strict input validation.
+- Explicitly whitelist mutable fields.
+- Prevent unauthorized modification of protected fields.
+- Protect calculated ratings, review counts, usage counters, deletion flags and timestamps.
+- Preserve legitimate manager permissions.
+
+### VULN-12 — ReDoS, ObjectId and Cart Validation
+
+Inspect:
+
+app/api/search/route.ts
+
+actions/product.actions.ts
+
+actions/order.actions.ts
+
+actions/delivery.actions.ts
+
+app/api/cart/add/route.ts
+
+app/api/cart/update/route.ts
+
+app/api/wishlist/add/route.ts
+
+Relevant other ID-based handlers.
+
+Requirements:
+
+- Escape user input before constructing regular expressions.
+- Limit query lengths.
+- Validate ObjectIds.
+- Return safe 400 responses for malformed IDs.
+- Reject NaN, Infinity, negative, fractional and invalid quantities.
+- Enforce legitimate quantity limits.
+- Verify product and variant existence.
+- Prevent malformed cart and wishlist records.
+
+### VULN-14 — Rate-Limit Weaknesses
+
+Inspect:
+
+actions/order.actions.ts
+
+app/api/contact/route.ts
+
+app/api/newsletter/route.ts
+
+app/api/admin/setup/route.ts
+
+Requirements:
+
+- Review trusted proxy IP extraction.
+- Do not blindly trust arbitrary x-forwarded-for values.
+- Use persistent rate limiting for serverless workloads where required.
+- Prevent tracking and invoice enumeration.
+- Protect public contact, newsletter and setup endpoints.
+- Preserve legitimate customer traffic.
+
+Do not add paid infrastructure without approval.
+
+---
+
+# PART 8 — PHASE 6: ADDITIONAL BUSINESS LOGIC SECURITY
+
+The following issues were reported separately and must also be reviewed.
+
+## Returns
+
+Inspect actions/return.actions.ts.
+
+Requirements:
+
+- Verify order ownership.
+- Verify delivered status.
+- Enforce the existing seven-day return window if that is the documented business policy.
+- Prevent duplicate return requests.
+- Validate returned products and quantities.
+- Validate uploaded images.
+- Verify guest order ownership securely.
+- Enforce email verification where required.
+- Preserve legitimate manager return permissions.
+
+## Wallet
+
+Inspect:
+
+actions/wallet.actions.ts
+
+lib/services/wallet.service.ts
+
+Relevant wallet and transaction models.
+
+Requirements:
+
+- Prevent unauthorized wallet credits/debits.
+- Reject invalid and negative amounts where inappropriate.
+- Prevent negative balances.
+- Use atomic operations or transactions.
+- Prevent duplicate transactions.
+- Preserve wallet ledger consistency.
+- Never allow client-supplied user IDs to authorize cross-customer access.
+- Preserve legitimate administrative adjustments with proper authorization and audit records.
+
+## Referral Transactions
+
+Requirements:
+
+- Ensure referral status and reward credit are atomic.
+- Prevent partial reward issuance.
+- Prevent duplicate rewards under concurrent requests.
+- Bind single-use coupons to their intended customer.
+- Preserve existing referral business rules.
+
+## Order and Inventory
+
+Requirements:
+
+- Preserve server-authoritative pricing.
+- Preserve the 17% GST calculation.
+- Preserve shipping and discount rules.
+- Preserve COD-only payment enforcement.
+- Validate every order status transition.
+- Prevent unauthorized cancellations.
+- Prevent duplicate stock restoration.
+- Prevent negative inventory.
+- Use transactions and atomic updates where required.
+- Protect against concurrent order and inventory operations.
+
+Do not modify the financial business rules simply to simplify implementation.
+
+---
+
+# PART 9 — PHASE 7: SECURE ARCHITECTURE AND CODE QUALITY
+
+Apply consistent engineering standards.
+
+1. Use strict TypeScript.
+2. Avoid any.
+3. Avoid duplicated authorization logic.
+4. Avoid duplicated business logic.
+5. Use existing Zod validators where available.
+6. Validate server action inputs.
+7. Validate API request bodies.
+8. Keep secrets server-side.
+9. Use safe error responses.
+10. Avoid leaking stack traces or database details.
+11. Use correct HTTP status codes.
+12. Use transactions for multi-document financial operations.
+13. Use idempotency protection for sensitive financial operations.
+14. Use atomic database updates for concurrency-sensitive operations.
+15. Preserve existing model indexes and constraints.
+16. Avoid unnecessary dependencies.
+17. Avoid breaking changes to existing APIs.
+18. Keep server/client boundaries correct.
+19. Use Next.js 15 App Router conventions.
+20. Do not place sensitive authorization exclusively in client components.
+
+Do not perform a large architectural rewrite.
+
+Make the smallest maintainable changes that solve the verified problems.
+
+---
+
+# PART 10 — PHASE 8: SECURITY REGRESSION TESTING
+
+After remediation, create or update tests using the existing project testing infrastructure.
+
+Tests must run against isolated mocks or a dedicated non-production test database.
+
+Never use the live production MongoDB URI.
+
+Never create test records in production.
+
+Cover at minimum:
+
+## Authentication
+
+- Anonymous access denial.
+- CUSTOMER access.
+- ADMIN access.
+- SUPER_ADMIN access.
+- MANAGER department restrictions.
+- Suspended account denial.
+- Deleted account denial.
+- Demoted administrator denial.
+- Revoked permission denial.
+- Invalid session handling.
+- Database failure fail-closed behavior.
+
+## IDOR
+
+- Customer A cannot read Customer B's order.
+- Customer A cannot access Customer B's wallet.
+- Customer A cannot access Customer B's referral data.
+- Customer A cannot modify Customer B's address.
+- Customer A cannot access another customer's invoice.
+- Customer A cannot access another customer's return records.
+
+## Financial security
+
+- Unauthorized wallet adjustment denied.
+- Negative wallet balance prevented.
+- Duplicate wallet transaction prevented.
+- Duplicate referral reward prevented.
+- Invalid order status transition rejected.
+- Inventory never becomes negative.
+- Duplicate stock restoration prevented.
+- COD pricing is calculated server-side.
+- COD-only payment enforcement remains intact.
+
+## OTP
+
+- OTP generation is cryptographically secure.
+- OTP expires correctly.
+- OTP cannot be reused.
+- Maximum attempts enforced.
+- Resend cooldown enforced.
+- Concurrent verification cannot reuse a token.
+- Multi-instance persistence works through the selected storage architecture.
+- SMS delivery is not falsely reported.
+
+## Reviews and referrals
+
+- Fake order ID rejected.
+- Another user's order rejected.
+- Undelivered order rejected.
+- Duplicate review rejected.
+- Duplicate helpful vote rejected.
+- Anonymous referral reward claim rejected.
+- Referral reward concurrency protected.
+
+## Rider
+
+- Suspended rider denied.
+- Deleted rider denied.
+- Unassigned order rejected.
+- Invalid OTP rejected.
+- OTP brute-force attempts restricted.
+- Duplicate delivery settlement prevented.
+- Commission credited only once.
+- Current load cannot become negative.
+- Canonical order status is maintained.
+
+## API security
+
+- Unauthorized admin API requests denied.
+- Invalid ObjectIds rejected safely.
+- Invalid cart quantities rejected.
+- Malicious regular expression input handled safely.
+- Mass assignment rejected.
+- Public database diagnostics restricted.
+- Public notification endpoint does not expose guest PII.
+
+Tests must validate actual application behavior, not merely mock the authorization helper itself.
+
+Never claim that a test passed unless it actually ran and passed.
+
+---
+
+# PART 11 — PHASE 9: VERIFICATION
+
+After implementation:
+
+1. Inspect all modified files.
+2. Review the complete diff.
+3. Verify no unrelated files were changed.
+4. Run appropriate safe local TypeScript checks.
+5. Run lint if available.
+6. Run isolated automated security tests.
+7. Run a production build only if it is safe and does not overwrite user data or create deployment side effects.
+8. Review remaining TypeScript errors.
+9. Review all authorization call sites.
+10. Review all changed database operations.
+11. Verify no production database connection was used.
+12. Verify no GitHub push or deployment was performed.
+
+If a test cannot safely run, mark it NOT RUN.
+
+Never manufacture successful test results.
+
+Do not claim live browser verification unless an actual browser test was performed.
+
+Do not claim Vercel production security has been verified without checking the deployed version.
+
+---
+
+# PART 12 — FINAL DELIVERABLE
+
+Produce a comprehensive final engineering report.
+
+## A. Executive Summary
+
+Explain:
+
+- Original security condition.
+- Vulnerabilities fixed.
+- Remaining risks.
+- Overall security posture.
+
+## B. Remediation Matrix
+
+For every VULN-01 through VULN-14 include:
+
+- Original severity.
+- Root cause confirmed or rejected.
+- Files modified.
+- Exact implementation.
+- Verification performed.
+- Final status: FIXED / PARTIALLY FIXED / NOT FIXED / FALSE POSITIVE / NOT VERIFIED.
+
+## C. RBAC Permission Matrix
+
+Show final access for:
+
+- Anonymous.
+- CUSTOMER.
+- RIDER.
+- MANAGER by department.
+- ADMIN.
+- SUPER_ADMIN.
+
+Include important protected routes and server actions.
+
+## D. Files Changed
+
+Provide exact paths and explain why each file was changed.
+
+## E. Security Controls
+
+Explain the final:
+
+- Authentication architecture.
+- Database-backed authorization.
+- Session revocation strategy.
+- Account suspension behavior.
+- Department permissions.
+- Customer ownership enforcement.
+- Rider authorization.
+- Financial transaction security.
+- OTP architecture.
+- Rate limiting.
+
+## F. Test Results
+
+For each test provide:
+
+- Test name.
+- Actual result.
+- Passed/failed/not run.
+- Reason if not run.
+
+## G. Remaining Risks
+
+Clearly identify:
+
+- External service requirements.
+- SMS provider configuration.
+- Deployment requirements.
+- Database migration requirements.
+- Runtime limitations.
+- Unverified production behavior.
+
+## H. Deployment Instructions
+
+Provide safe, beginner-friendly instructions for manual review and deployment.
+
+Never deploy automatically.
+
+Never push automatically.
+
+Never modify production settings.
+
+---
+
+# PART 13 — FINAL ENGINEERING RULES
+
+These rules override convenience and speed.
+
+1. Current repository code is the source of truth.
+2. Inspect before modifying.
+3. Confirm root cause before fixing.
+4. Do not blindly copy audit recommendations.
+5. Do not introduce duplicate authorization helpers.
+6. Do not weaken security to make tests pass.
+7. Do not alter legitimate business logic.
+8. Do not invent SMS or external service integrations.
+9. Do not use production data for tests.
+10. Do not modify unrelated code.
+11. Do not hide unresolved issues.
+12. Do not claim unperformed verification.
+13. Do not push, commit or deploy.
+14. Preserve the user's existing work.
+15. Make changes in small, logically grouped phases.
+16. Recheck the complete diff after each phase.
+17. Stop if a safe implementation requires an unapproved infrastructure or business decision.
+
+## SUCCESS CRITERIA
+
+The task is complete only when:
+
+- All confirmed critical and high vulnerabilities have been addressed or explicitly blocked by a documented dependency.
+- Every sensitive server action uses appropriate authorization.
+- Every protected API endpoint enforces server-side authorization.
+- Customer data is protected against cross-customer access.
+- Admin privilege revocation works correctly.
+- Manager department permissions are consistently enforced.
+- Rider workflows cannot bypass delivery accounting.
+- Financial and inventory operations are concurrency-safe.
+- COD-only checkout and existing business rules remain intact.
+- Security regression tests provide meaningful evidence.
+- No unrelated business functionality has been broken.
+- No production database, GitHub push or deployment operation was performed.
+
+**FINAL INSTRUCTION:**
+
+Work as a careful senior engineer, not an autonomous code generator.
+
+Inspect the actual project, establish evidence, implement minimal secure changes, verify them, and report the exact result.
+
+The objective is not simply to make the audit report disappear.
+
+The objective is to make Bajaur OX Shoes genuinely secure while preserving its existing functionality, architecture and business operations.

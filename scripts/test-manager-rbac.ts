@@ -13,6 +13,7 @@ import {
   hasRequiredRole,
   verifyDepartmentAuth,
   verifySuperAdminAuth,
+  verifyDeliveryAdminAuth,
 } from '../lib/auth-guard';
 import {
   ADMIN_PERMISSIONS,
@@ -21,7 +22,6 @@ import {
   isValidPermission,
 } from '../lib/admin/permissions';
 import { CreateAdminSchema } from '../lib/validators/manage-admins';
-import { verifyDeliveryAdminAuth } from '../actions/delivery.actions';
 
 let totalTests = 0;
 let passedTests = 0;

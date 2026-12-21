@@ -6,6 +6,7 @@
  * Calling these functions requires the caller to have already performed authorization.
  */
 
+import crypto from 'crypto';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { User } from '@/models/User';
 import { Referral } from '@/models/Referral';
@@ -14,7 +15,7 @@ import { Coupon } from '@/models/Coupon';
 import { Order } from '@/models/Order';
 import { addCreditInternal, executeWithOptionalTransaction } from './wallet.service';
 import { MockDb } from '@/lib/db/mock-store';
-import { TransactionStatus, ReferralStatus, CouponType, OrderStatus } from '@/types';
+import { TransactionStatus, ReferralStatus, CouponType } from '@/types';
 import mongoose, { Types } from 'mongoose';
 
 /**
@@ -23,7 +24,8 @@ import mongoose, { Types } from 'mongoose';
  */
 export async function completeReferralInternal(
   referredUserId: string,
-  orderId?: string
+  orderId?: string,
+  session?: mongoose.ClientSession
 ): Promise<{
   success: boolean;
   rewardAmount: number;
@@ -31,150 +33,196 @@ export async function completeReferralInternal(
   couponCode?: string;
 }> {
   try {
+    if (!referredUserId || typeof referredUserId !== 'string' || !referredUserId.trim()) {
+      return { success: false, rewardAmount: 0 };
+    }
+    const cleanUserId = referredUserId.trim();
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return { success: false, rewardAmount: 0 };
       }
-      const res = MockDb.completeReferral(referredUserId, orderId);
+      const res = MockDb.completeReferral(cleanUserId, orderId);
       return {
         success: res.success,
         rewardAmount: 200,
       };
     }
 
-    // 1. Find referred user to verify referredBy
-    const referee = await User.findById(referredUserId);
-    if (!referee) {
+    if (!Types.ObjectId.isValid(cleanUserId)) {
       return { success: false, rewardAmount: 0 };
     }
 
-    const cleanRefereeEmail = referee.email ? referee.email.toLowerCase().trim() : '';
+    return await executeWithOptionalTransaction(
+      async (activeSession) => {
+        const currentSession = session || activeSession;
 
-    if (!referee.referredBy) {
-      // Check if there is a pending referral by referee's email
-      const refByEmail = cleanRefereeEmail
-        ? await Referral.findOne({
-            referredEmail: cleanRefereeEmail,
-            status: { $in: [ReferralStatus.PENDING] },
-          })
-        : null;
+        // 1. Find referred user to verify referredBy
+        const referee = await User.findById(cleanUserId).session(currentSession || null);
+        if (!referee) {
+          return { success: false, rewardAmount: 0 };
+        }
 
-      if (!refByEmail) {
-        return { success: false, rewardAmount: 0 };
-      }
+        const cleanRefereeEmail = referee.email ? referee.email.toLowerCase().trim() : '';
 
-      refByEmail.refereeId = referee._id;
-      refByEmail.orderId = orderId && Types.ObjectId.isValid(orderId) ? new Types.ObjectId(orderId) : undefined;
-      refByEmail.status = ReferralStatus.APPROVED;
-      refByEmail.completedAt = new Date();
-      await refByEmail.save();
+        if (!referee.referredBy) {
+          // Check if there is a pending referral by referee's email
+          const refByEmail = cleanRefereeEmail
+            ? await Referral.findOne({
+                referredEmail: cleanRefereeEmail,
+                status: { $in: [ReferralStatus.PENDING] },
+              }).session(currentSession || null)
+            : null;
 
-      // Credit referrer internally
-      await addCreditInternal(
-        refByEmail.referrerId.toString(),
-        refByEmail.rewardAmount || 200,
-        `Referral Reward: ${referee.name || cleanRefereeEmail || 'Friend'} completed their 1st order!`,
-        `REF-${refByEmail._id.toString()}`,
-        TransactionStatus.COMPLETED
-      );
+          if (!refByEmail) {
+            return { success: false, rewardAmount: 0 };
+          }
 
-      return {
-        success: true,
-        rewardAmount: refByEmail.rewardAmount || 200,
-        referrerId: refByEmail.referrerId.toString(),
-      };
-    }
+          refByEmail.refereeId = referee._id;
+          refByEmail.orderId =
+            orderId && Types.ObjectId.isValid(orderId) ? new Types.ObjectId(orderId) : undefined;
+          refByEmail.status = ReferralStatus.APPROVED;
+          refByEmail.completedAt = new Date();
+          await refByEmail.save({ session: currentSession || undefined });
 
-    // 2. Check if referral was ALREADY approved (Strict Idempotency Guard)
-    const existingApproved = await Referral.findOne({
-      referrerId: referee.referredBy,
-      $or: [
-        { refereeId: referee._id },
-        ...(cleanRefereeEmail ? [{ referredEmail: cleanRefereeEmail }] : []),
-      ],
-      status: ReferralStatus.APPROVED,
-    });
+          // Credit referrer internally within transaction
+          const creditRes = await addCreditInternal(
+            refByEmail.referrerId.toString(),
+            refByEmail.rewardAmount || 200,
+            `Referral Reward: ${referee.name || cleanRefereeEmail || 'Friend'} completed their 1st order!`,
+            `REF-${refByEmail._id.toString()}`,
+            TransactionStatus.COMPLETED,
+            currentSession
+          );
+          if (!creditRes.success) {
+            throw new Error(creditRes.error || 'Failed to credit referrer wallet.');
+          }
 
-    if (existingApproved) {
-      return {
-        success: true,
-        rewardAmount: existingApproved.rewardAmount || 200,
-        referrerId: referee.referredBy.toString(),
-      };
-    }
+          return {
+            success: true,
+            rewardAmount: refByEmail.rewardAmount || 200,
+            referrerId: refByEmail.referrerId.toString(),
+          };
+        }
 
-    // 3. Atomically transition referral status from PENDING to APPROVED
-    let referralRecord = await Referral.findOneAndUpdate(
-      {
-        referrerId: referee.referredBy,
-        $or: [
-          { refereeId: referee._id },
-          ...(cleanRefereeEmail ? [{ referredEmail: cleanRefereeEmail }] : []),
-        ],
-        status: ReferralStatus.PENDING,
-      },
-      {
-        $set: {
+        // 2. Check if referral was ALREADY approved (Strict Idempotency Guard)
+        const existingApproved = await Referral.findOne({
+          referrerId: referee.referredBy,
+          $or: [
+            { refereeId: referee._id },
+            ...(cleanRefereeEmail ? [{ referredEmail: cleanRefereeEmail }] : []),
+          ],
           status: ReferralStatus.APPROVED,
-          completedAt: new Date(),
-          orderId: orderId && Types.ObjectId.isValid(orderId) ? new Types.ObjectId(orderId) : undefined,
-          refereeId: referee._id,
-        },
+        }).session(currentSession || null);
+
+        if (existingApproved) {
+          return {
+            success: true,
+            rewardAmount: existingApproved.rewardAmount || 200,
+            referrerId: referee.referredBy.toString(),
+          };
+        }
+
+        // 3. Atomically transition referral status from PENDING to APPROVED
+        let referralRecord = await Referral.findOneAndUpdate(
+          {
+            referrerId: referee.referredBy,
+            $or: [
+              { refereeId: referee._id },
+              ...(cleanRefereeEmail ? [{ referredEmail: cleanRefereeEmail }] : []),
+            ],
+            status: ReferralStatus.PENDING,
+          },
+          {
+            $set: {
+              status: ReferralStatus.APPROVED,
+              completedAt: new Date(),
+              orderId:
+                orderId && Types.ObjectId.isValid(orderId) ? new Types.ObjectId(orderId) : undefined,
+              refereeId: referee._id,
+            },
+          },
+          { new: true, session: currentSession || undefined }
+        );
+
+        if (!referralRecord) {
+          // Create and approve atomically if no prior pending record existed
+          const referrerUser = await User.findById(referee.referredBy)
+            .select('referralCode')
+            .session(currentSession || null)
+            .lean();
+          const createdRefs = await Referral.create(
+            [
+              {
+                referrerId: referee.referredBy,
+                refereeId: referee._id,
+                referredEmail: referee.email || '',
+                referredName: referee.name || '',
+                code: referrerUser?.referralCode || 'REF-REWARD',
+                rewardAmount: 200,
+                status: ReferralStatus.APPROVED,
+                completedAt: new Date(),
+                orderId:
+                  orderId && Types.ObjectId.isValid(orderId) ? new Types.ObjectId(orderId) : undefined,
+              },
+            ],
+            currentSession ? { session: currentSession } : {}
+          );
+          referralRecord = createdRefs[0];
+        }
+
+        // 4. Give Rs. 200 credit to referrer atomically inside transaction
+        const creditRes = await addCreditInternal(
+          referee.referredBy.toString(),
+          referralRecord.rewardAmount || 200,
+          `Referral Reward: ${referee.name || cleanRefereeEmail || 'Friend'} completed 1st shoe purchase!`,
+          `REF-${referralRecord._id.toString()}`,
+          TransactionStatus.COMPLETED,
+          currentSession
+        );
+        if (!creditRes.success) {
+          throw new Error(creditRes.error || 'Failed to credit referrer wallet.');
+        }
+
+        // 5. Generate CSPRNG 10% coupon strictly bound to the referee account
+        const couponCode = `FRIEND10-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        await Coupon.create(
+          [
+            {
+              code: couponCode,
+              type: CouponType.PERCENTAGE,
+              value: 10,
+              minOrderAmount: 1000,
+              maxDiscountAmount: 1000,
+              usageLimit: 1,
+              usedCount: 0,
+              perUserLimit: 1,
+              isFirstOrderOnly: false,
+              isReferralReward: true,
+              assignedUserId: referee._id,
+              startsAt: new Date(),
+              expiresAt: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000), // 60 days
+              isActive: true,
+            },
+          ],
+          currentSession ? { session: currentSession } : {}
+        );
+
+        return {
+          success: true,
+          rewardAmount: referralRecord.rewardAmount || 200,
+          referrerId: referee.referredBy.toString(),
+          couponCode,
+        };
       },
-      { new: true }
+      { existingSession: session, allowStandaloneFallback: true }
     );
-
-    if (!referralRecord) {
-      // Create and approve atomically if no prior pending record existed
-      const referrerUser = await User.findById(referee.referredBy);
-      referralRecord = await Referral.create({
-        referrerId: referee.referredBy,
-        refereeId: referee._id,
-        referredEmail: referee.email || '',
-        referredName: referee.name || '',
-        code: referrerUser?.referralCode || 'REF-REWARD',
-        rewardAmount: 200,
-        status: ReferralStatus.APPROVED,
-        completedAt: new Date(),
-        orderId: orderId && Types.ObjectId.isValid(orderId) ? new Types.ObjectId(orderId) : undefined,
-      });
-    }
-
-    // 4. Give Rs. 200 credit to referrer atomically
-    await addCreditInternal(
-      referee.referredBy.toString(),
-      referralRecord.rewardAmount || 200,
-      `Referral Reward: ${referee.name || cleanRefereeEmail || 'Friend'} completed 1st shoe purchase!`,
-      `REF-${referralRecord._id.toString()}`
-    );
-
-    // 5. Generate 10% coupon for the referee
-    const couponCode = `FRIEND10-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-    await Coupon.create({
-      code: couponCode,
-      type: CouponType.PERCENTAGE,
-      value: 10,
-      minOrderAmount: 1000,
-      maxDiscountAmount: 1000,
-      usageLimit: 1,
-      usedCount: 0,
-      perUserLimit: 1,
-      isFirstOrderOnly: false,
-      isReferralReward: true,
-      startsAt: new Date(),
-      expiresAt: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000), // 60 days
-      isActive: true,
-    });
-
-    return {
-      success: true,
-      rewardAmount: referralRecord.rewardAmount || 200,
-      referrerId: referee.referredBy.toString(),
-      couponCode,
-    };
   } catch (error) {
+    if (session) {
+      throw error;
+    }
     console.error('[Referral Service] completeReferralInternal error:', error);
     return { success: false, rewardAmount: 0 };
   }

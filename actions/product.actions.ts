@@ -6,20 +6,100 @@
  * Strict TypeScript: ZERO `any`.
  */
 
+import crypto from 'node:crypto';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Product } from '@/models/Product';
 import { Category } from '@/models/Category';
 import { paginateQuery } from '@/lib/db/pagination';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
 import { handleActionError } from '@/lib/error-handler';
-import { ProductCategory, ProductSubCategory, Department, type IProduct, type ProductFilters } from '@/types';
+import { z } from 'zod';
+import {
+  ProductCategory,
+  ProductSubCategory,
+  ProductBrand,
+  Department,
+  type IProduct,
+  type ProductFilters,
+} from '@/types';
 import { MockDb } from '@/lib/db/mock-store';
 import { revalidatePath } from 'next/cache';
 import type { Filter } from 'mongodb';
 import { Types } from 'mongoose';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
 import { verifyDepartmentAuth } from '@/lib/auth-guard';
+import { escapeRegex } from '@/lib/sanitize';
+
+const productFiltersSchema = z
+  .object({
+    category: z.union([z.nativeEnum(ProductCategory), z.literal('')]).optional(),
+    subCategory: z.union([z.nativeEnum(ProductSubCategory), z.literal('')]).optional(),
+    brand: z.union([z.nativeEnum(ProductBrand), z.literal('')]).optional(),
+    minPrice: z.number().finite().min(0).optional(),
+    maxPrice: z.number().finite().min(0).optional(),
+    inStock: z.boolean().optional(),
+    onSale: z.boolean().optional(),
+    search: z.string().max(200).optional(),
+    sortBy: z.enum(['price-asc', 'price-desc', 'rating', 'newest']).optional(),
+    page: z.number().int().min(1).optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  })
+  .strict();
+
+const productColorInputSchema = z
+  .object({
+    name: z.string().trim().min(1).max(100),
+    hex: z.string().trim().regex(/^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$/),
+  })
+  .strict();
+
+const productVariantInputSchema = z
+  .object({
+    _id: z.string().trim().max(64).optional(),
+    size: z.string().trim().min(1).max(50),
+    color: z.string().trim().min(1).max(100),
+    stock: z.number().int().min(0),
+    sku: z.string().trim().min(1).max(100),
+  })
+  .strict();
+
+const createProductInputSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    nameUr: z.string().trim().min(1).max(250).optional(),
+    category: z.nativeEnum(ProductCategory).optional(),
+    subCategory: z.nativeEnum(ProductSubCategory).optional(),
+    brand: z.nativeEnum(ProductBrand).optional(),
+    price: z.number().finite().min(0),
+    originalPrice: z.number().finite().min(0).optional(),
+    stock: z.number().int().min(0).optional(),
+    weight: z.number().finite().min(0).optional(),
+    sku: z.string().trim().max(100).optional(),
+    images: z.array(z.string().trim().max(2000)).max(20).optional(),
+    description: z.string().trim().min(1).max(5000).optional(),
+    shortDescription: z.string().trim().max(500).optional(),
+    isFeatured: z.boolean().optional(),
+    isActive: z.boolean().optional(),
+    sizes: z.array(z.string().trim().min(1).max(50)).max(50).optional(),
+    colors: z.array(productColorInputSchema).max(30).optional(),
+    variants: z.array(productVariantInputSchema).max(200).optional(),
+    slug: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+
+const updateProductInputSchema = z
+  .object({
+    price: z.number().finite().min(0).optional(),
+    variants: z.array(productVariantInputSchema).max(200).optional(),
+    sizes: z.array(z.string().trim().min(1).max(50)).max(50).optional(),
+    colors: z.array(productColorInputSchema).max(30).optional(),
+    stock: z.number().int().min(0).optional(),
+    isFeatured: z.boolean().optional(),
+    images: z.array(z.string().trim().max(2000)).max(20).optional(),
+  })
+  .strict()
+  .refine((obj) => Object.keys(obj).length > 0, {
+    message: 'At least one valid product update field is required.',
+  });
 
 export interface CartValidationItemInput {
   productId: string;
@@ -289,60 +369,74 @@ export async function getProducts(filters: ProductFilters = {}): Promise<
   }>
 > {
   try {
+    const parsedFilters = productFiltersSchema.safeParse(filters ?? {});
+    if (!parsedFilters.success) {
+      return errorResponse('Invalid product filter parameters.');
+    }
+    const validFilters: ProductFilters = {
+      ...parsedFilters.data,
+      category: parsedFilters.data.category || undefined,
+      subCategory: parsedFilters.data.subCategory || undefined,
+      brand: parsedFilters.data.brand || undefined,
+    };
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Please try again later.');
       }
-      return successResponse(MockDb.getProducts(filters));
+      return successResponse(MockDb.getProducts(validFilters));
     }
 
-    const query: Filter<IProduct> = {
+    const query: Record<string, unknown> = {
       isActive: true,
       isDeleted: { $ne: true },
     };
 
-    if (filters.category) {
-      query.category = filters.category;
+    if (validFilters.category) {
+      query.category = validFilters.category;
     }
-    if (filters.subCategory) {
-      query.subCategory = filters.subCategory;
+    if (validFilters.subCategory) {
+      query.subCategory = validFilters.subCategory;
     }
-    if (filters.brand) {
-      query.brand = filters.brand as any;
+    if (validFilters.brand) {
+      query.brand = validFilters.brand;
     }
-    if (filters.minPrice !== undefined || filters.maxPrice !== undefined) {
+    if (validFilters.minPrice !== undefined || validFilters.maxPrice !== undefined) {
       const priceFilter: Record<string, number> = {};
-      if (filters.minPrice !== undefined) priceFilter.$gte = filters.minPrice;
-      if (filters.maxPrice !== undefined) priceFilter.$lte = filters.maxPrice;
-      query.price = priceFilter as any;
+      if (validFilters.minPrice !== undefined) priceFilter.$gte = validFilters.minPrice;
+      if (validFilters.maxPrice !== undefined) priceFilter.$lte = validFilters.maxPrice;
+      query.price = priceFilter;
     }
-    if (filters.inStock) {
-      query.stock = { $gt: 0 } as any;
+    if (validFilters.inStock) {
+      query.stock = { $gt: 0 };
     }
-    if (filters.onSale) {
-      query.discount = { $gt: 0 } as any;
+    if (validFilters.onSale) {
+      query.discount = { $gt: 0 };
     }
-    if (filters.search) {
-      const regex = new RegExp(filters.search.trim(), 'i');
-      query.$or = [
-        { name: regex } as any,
-        { nameUr: regex } as any,
-        { tags: regex } as any,
-        { sku: regex } as any,
-      ];
+    if (validFilters.search) {
+      const escapedSearch = escapeRegex(validFilters.search);
+      if (escapedSearch) {
+        const regex = new RegExp(escapedSearch, 'i');
+        query.$or = [
+          { name: regex },
+          { nameUr: regex },
+          { tags: regex },
+          { sku: regex },
+        ];
+      }
     }
 
     let sort: Record<string, 1 | -1> = { createdAt: -1 };
-    if (filters.sortBy === 'price-asc') sort = { price: 1 };
-    if (filters.sortBy === 'price-desc') sort = { price: -1 };
-    if (filters.sortBy === 'rating') sort = { rating: -1, price: 1 };
+    if (validFilters.sortBy === 'price-asc') sort = { price: 1 };
+    if (validFilters.sortBy === 'price-desc') sort = { price: -1 };
+    if (validFilters.sortBy === 'rating') sort = { rating: -1, price: 1 };
 
-    const page = filters.page || 1;
-    const limit = filters.limit || 12;
+    const page = validFilters.page || 1;
+    const limit = validFilters.limit || 12;
 
-    const result = await paginateQuery(Product, query, {
+    const result = await paginateQuery(Product, query as Filter<IProduct>, {
       page,
       limit,
       sort,
@@ -362,20 +456,29 @@ export async function getProducts(filters: ProductFilters = {}): Promise<
 
 export async function getProductBySlug(slug: string): Promise<ActionResult<IProduct>> {
   try {
+    if (typeof slug !== 'string' || !slug.trim() || slug.trim().length > 200) {
+      return errorResponse('Invalid product slug.');
+    }
+    const cleanSlug = slug.trim();
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Please try again later.');
       }
-      const mockProduct = MockDb.getProductBySlug(slug);
-      if (!mockProduct) {
+      const mockProduct = MockDb.getProductBySlug(cleanSlug);
+      if (!mockProduct || mockProduct.isDeleted || mockProduct.isActive === false) {
         return errorResponse('Product not found or is no longer available.');
       }
       return successResponse(mockProduct);
     }
 
-    const product = await Product.findOne({ slug, isDeleted: { $ne: true } })
+    const product = await Product.findOne({
+      slug: cleanSlug,
+      isActive: true,
+      isDeleted: { $ne: true },
+    })
       .populate('sizeGuideId')
       .lean();
 
@@ -450,7 +553,11 @@ export async function searchProducts(queryStr: string): Promise<
       return successResponse(MockDb.searchProducts(queryStr));
     }
 
-    const regex = new RegExp(queryStr.trim(), 'i');
+    const escapedQuery = escapeRegex(queryStr);
+    if (!escapedQuery) {
+      return successResponse([]);
+    }
+    const regex = new RegExp(escapedQuery, 'i');
 
     const matches = await Product.find({
       isActive: true,
@@ -501,8 +608,11 @@ export async function getAllAdminProducts(search?: string): Promise<ActionResult
 
     const query: Record<string, unknown> = { isDeleted: { $ne: true } };
     if (search && search.trim()) {
-      const regex = new RegExp(search.trim(), 'i');
-      query.$or = [{ name: regex }, { nameUr: regex }, { sku: regex }, { category: regex }, { subCategory: regex }];
+      const escapedSearch = escapeRegex(search);
+      if (escapedSearch) {
+        const regex = new RegExp(escapedSearch, 'i');
+        query.$or = [{ name: regex }, { nameUr: regex }, { sku: regex }, { category: regex }, { subCategory: regex }];
+      }
     }
 
     const products = await Product.find(query).sort({ createdAt: -1 }).limit(100).lean();
@@ -523,26 +633,31 @@ export async function createProduct(payload: Partial<IProduct>): Promise<ActionR
       return errorResponse(auth.error || 'Unauthorized: Inventory write clearance required.');
     }
 
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return errorResponse('Invalid product payload.');
+    }
+
+    // Silently strip only the UI-only `image` field (sent by CreateProductModal spread)
+    const { image: _ignoredUiImage, ...rawCreateInput } = payload as Record<string, unknown>;
+    const parsedCreate = createProductInputSchema.safeParse(rawCreateInput);
+    if (!parsedCreate.success) {
+      return errorResponse('Invalid product fields or unsupported keys provided.');
+    }
+    const validInput = parsedCreate.data;
+
     await connectToDatabase();
 
     // Validate variants if provided
-    if (payload.variants && payload.variants.length > 0) {
+    let normalizedVariants: IProduct['variants'] | undefined;
+    let resolvedStock = validInput.stock;
+    if (validInput.variants && validInput.variants.length > 0) {
       const seen = new Set<string>();
       const seenSkus = new Set<string>();
-      const normalizedVariants = [];
-      for (const v of payload.variants) {
-        const cleanSize = (v.size || '').trim();
-        const cleanColor = (v.color || '').trim();
-        const cleanSku = (v.sku || '').trim();
-        if (!cleanSize || !cleanColor) {
-          return errorResponse('Each variant must specify a valid size and color.');
-        }
-        if (!cleanSku) {
-          return errorResponse(`Variant SKU is required for Size ${cleanSize} (${cleanColor}).`);
-        }
-        if (typeof v.stock !== 'number' || !Number.isInteger(v.stock) || v.stock < 0) {
-          return errorResponse(`Variant stock for Size ${cleanSize} (${cleanColor}) must be a non-negative integer.`);
-        }
+      const nextVariants = [];
+      for (const v of validInput.variants) {
+        const cleanSize = v.size.trim();
+        const cleanColor = v.color.trim();
+        const cleanSku = v.sku.trim();
         const key = `${cleanSize.toLowerCase()}_${cleanColor.toLowerCase()}`;
         if (seen.has(key)) {
           return errorResponse(`Duplicate variant detected for Size ${cleanSize} (${cleanColor}).`);
@@ -555,63 +670,116 @@ export async function createProduct(payload: Partial<IProduct>): Promise<ActionR
         }
         seenSkus.add(skuKey);
 
-        normalizedVariants.push({
-          ...v,
+        nextVariants.push({
           size: cleanSize,
           color: cleanColor,
           sku: cleanSku,
           stock: v.stock,
         });
       }
-      payload.variants = normalizedVariants;
+      normalizedVariants = nextVariants as IProduct['variants'];
       // Authoritative aggregate stock calculation
-      payload.stock = normalizedVariants.reduce((sum, v) => sum + v.stock, 0);
-    } else if (payload.stock !== undefined) {
-      if (typeof payload.stock !== 'number' || !Number.isInteger(payload.stock) || payload.stock < 0) {
-        return errorResponse('Stock must be a non-negative integer.');
-      }
+      resolvedStock = nextVariants.reduce((sum, v) => sum + v.stock, 0);
     }
 
     const shortDesc =
-      payload.shortDescription ||
-      (payload.description ? payload.description.slice(0, 200) : 'Handcrafted Pakistani Footwear by OX Shoes');
-    const slugBase =
-      payload.slug ||
-      (payload.name
-        ? `${payload.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '')}-${Math.random().toString(36).substring(2, 6)}`
-        : `ox-${Date.now()}`);
-    const finalSku = payload.sku?.trim() ? payload.sku.trim() : `OX-${Math.floor(1000 + Math.random() * 9000)}`;
+      validInput.shortDescription ||
+      (validInput.description ? validInput.description.slice(0, 200) : 'Handcrafted Pakistani Footwear by OX Shoes');
+    const alnumLower = '0123456789abcdefghijklmnopqrstuvwxyz';
+    const generateSlugSuffix = () => {
+      let s = '';
+      for (let i = 0; i < 4; i++) s += alnumLower[crypto.randomInt(0, alnumLower.length)];
+      return s;
+    };
+    const buildSlugBase = () =>
+      validInput.slug ||
+      (validInput.name
+        ? `${validInput.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '')}-${generateSlugSuffix()}`
+        : `ox-${Date.now()}-${generateSlugSuffix()}`);
+    const buildFinalSku = () =>
+      validInput.sku?.trim() ? validInput.sku.trim() : `OX-${crypto.randomInt(1000, 10000)}`;
+
+    const allowlistedProductData: Partial<IProduct> = {
+      name: validInput.name,
+      ...(validInput.nameUr !== undefined ? { nameUr: validInput.nameUr } : {}),
+      ...(validInput.category !== undefined ? { category: validInput.category } : {}),
+      ...(validInput.subCategory !== undefined ? { subCategory: validInput.subCategory } : {}),
+      ...(validInput.brand !== undefined ? { brand: validInput.brand } : {}),
+      price: validInput.price,
+      ...(validInput.originalPrice !== undefined ? { originalPrice: validInput.originalPrice } : {}),
+      ...(resolvedStock !== undefined ? { stock: resolvedStock } : {}),
+      weight: validInput.weight || 750,
+      sku: buildFinalSku(),
+      images:
+        validInput.images && validInput.images.length > 0
+          ? validInput.images
+          : ['https://images.unsplash.com/photo-1549298916-b41d501d3772?auto=format&fit=crop&w=800&q=80'],
+      ...(validInput.description !== undefined ? { description: validInput.description } : {}),
+      shortDescription: shortDesc,
+      ...(validInput.isFeatured !== undefined ? { isFeatured: validInput.isFeatured } : {}),
+      isActive: validInput.isActive !== undefined ? validInput.isActive : true,
+      sizes:
+        validInput.sizes && validInput.sizes.length > 0
+          ? validInput.sizes
+          : ['39', '40', '41', '42', '43', '44'],
+      colors:
+        validInput.colors && validInput.colors.length > 0
+          ? validInput.colors
+          : [{ name: 'Mustard Brown', hex: '#8B4513' }],
+      ...(normalizedVariants !== undefined ? { variants: normalizedVariants } : {}),
+      slug: buildSlugBase(),
+    };
 
     if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot create product.');
       }
-      const newProd = MockDb.addProduct({
-        ...payload,
-        shortDescription: shortDesc,
-        slug: slugBase,
-        sku: finalSku,
-      });
+      const newProd = MockDb.addProduct(allowlistedProductData);
       revalidatePath('/shop');
       revalidatePath('/admin');
       revalidatePath('/');
       return successResponse(newProd);
     }
 
-    const doc = await Product.create({
-      ...payload,
-      shortDescription: shortDesc,
-      slug: slugBase,
-      sku: finalSku,
-      isDeleted: false,
-      isActive: payload.isActive !== undefined ? payload.isActive : true,
-      rating: payload.rating || 5.0,
-      numReviews: payload.numReviews || 0,
-      weight: payload.weight || 750,
-      sizes: payload.sizes && payload.sizes.length > 0 ? payload.sizes : ['39', '40', '41', '42', '43', '44'],
-      colors: payload.colors && payload.colors.length > 0 ? payload.colors : [{ name: 'Mustard Brown', hex: '#8B4513' }],
-      images: payload.images && payload.images.length > 0 ? payload.images : ['https://images.unsplash.com/photo-1549298916-b41d501d3772?auto=format&fit=crop&w=800&q=80'],
-    });
+    let doc = null;
+    const hasAutoGeneratedSlug = !validInput.slug;
+    const hasAutoGeneratedSku = !validInput.sku?.trim();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        doc = await Product.create({
+          ...allowlistedProductData,
+          isDeleted: false,
+          rating: 5.0,
+          numReviews: 0,
+        });
+        break;
+      } catch (createErr: unknown) {
+        const errObj =
+          createErr && typeof createErr === 'object'
+            ? (createErr as { code?: number; message?: string; keyPattern?: Record<string, unknown> })
+            : {};
+        const isDup =
+          errObj.code === 11000 ||
+          (typeof errObj.message === 'string' && errObj.message.includes('E11000'));
+        const dupSlug =
+          hasAutoGeneratedSlug &&
+          ((errObj.keyPattern && 'slug' in errObj.keyPattern) ||
+            String(errObj.message || '').includes('slug'));
+        const dupSku =
+          hasAutoGeneratedSku &&
+          ((errObj.keyPattern && 'sku' in errObj.keyPattern) ||
+            String(errObj.message || '').includes('sku'));
+        if (isDup && (dupSlug || dupSku) && attempt < 4) {
+          if (dupSlug) allowlistedProductData.slug = buildSlugBase();
+          if (dupSku) allowlistedProductData.sku = buildFinalSku();
+          continue;
+        }
+        throw createErr;
+      }
+    }
+    if (!doc) {
+      return errorResponse('Failed to generate unique product identifier. Please try again.');
+    }
 
     const plainDoc = JSON.parse(JSON.stringify(doc.toObject ? doc.toObject() : doc));
 
@@ -639,11 +807,29 @@ export async function updateProduct(
       return errorResponse(auth.error || 'Unauthorized: Inventory write clearance required.');
     }
 
+    if (typeof productId !== 'string' || !productId.trim()) {
+      return errorResponse('Invalid product ID.');
+    }
+
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      return errorResponse('Invalid product update payload.');
+    }
+
+    const parsedUpdates = updateProductInputSchema.safeParse(updates);
+    if (!parsedUpdates.success) {
+      return errorResponse('Invalid product update fields or unsupported keys provided.');
+    }
+    const validUpdates = parsedUpdates.data;
+
     await connectToDatabase();
 
     const dbConnected = isDatabaseConnected();
     if (!dbConnected && !canUseMockDatabase()) {
       return errorResponse('Database connection unavailable. Cannot update product.');
+    }
+
+    if (dbConnected && !Types.ObjectId.isValid(productId)) {
+      return errorResponse('Invalid product ID.');
     }
 
     const existingProduct = dbConnected
@@ -654,27 +840,24 @@ export async function updateProduct(
       return errorResponse('Product not found.');
     }
 
-    const sanitizedUpdates: Partial<IProduct> = { ...updates };
+    const sanitizedUpdates: Partial<IProduct> = {
+      ...(validUpdates.price !== undefined ? { price: validUpdates.price } : {}),
+      ...(validUpdates.sizes !== undefined ? { sizes: validUpdates.sizes } : {}),
+      ...(validUpdates.colors !== undefined ? { colors: validUpdates.colors } : {}),
+      ...(validUpdates.isFeatured !== undefined ? { isFeatured: validUpdates.isFeatured } : {}),
+      ...(validUpdates.images !== undefined ? { images: validUpdates.images } : {}),
+    };
 
     // If variants are updated, validate integrity and re-synchronize aggregate stock
-    if (sanitizedUpdates.variants && Array.isArray(sanitizedUpdates.variants)) {
+    if (validUpdates.variants && Array.isArray(validUpdates.variants)) {
       const seen = new Set<string>();
       const seenSkus = new Set<string>();
       const normalizedVariants = [];
 
-      for (const v of sanitizedUpdates.variants) {
-        const cleanSize = (v.size || '').trim();
-        const cleanColor = (v.color || '').trim();
-        const cleanSku = (v.sku || '').trim();
-        if (!cleanSize || !cleanColor) {
-          return errorResponse('Each variant must specify a valid size and color.');
-        }
-        if (!cleanSku) {
-          return errorResponse(`Variant SKU is required for Size ${cleanSize} (${cleanColor}).`);
-        }
-        if (typeof v.stock !== 'number' || !Number.isInteger(v.stock) || v.stock < 0) {
-          return errorResponse(`Variant stock for Size ${cleanSize} (${cleanColor}) must be a non-negative integer.`);
-        }
+      for (const v of validUpdates.variants) {
+        const cleanSize = v.size.trim();
+        const cleanColor = v.color.trim();
+        const cleanSku = v.sku.trim();
         const key = `${cleanSize.toLowerCase()}_${cleanColor.toLowerCase()}`;
         if (seen.has(key)) {
           return errorResponse(`Duplicate variant detected for Size ${cleanSize} (${cleanColor}).`);
@@ -688,7 +871,7 @@ export async function updateProduct(
         seenSkus.add(skuKey);
 
         normalizedVariants.push({
-          ...v,
+          ...(v._id ? { _id: v._id } : {}),
           size: cleanSize,
           color: cleanColor,
           sku: cleanSku,
@@ -696,12 +879,12 @@ export async function updateProduct(
         });
       }
 
-      sanitizedUpdates.variants = normalizedVariants;
+      sanitizedUpdates.variants = normalizedVariants as IProduct['variants'];
       // Re-synchronize parent stock to equal exact sum of valid variants
       if (normalizedVariants.length > 0) {
         sanitizedUpdates.stock = normalizedVariants.reduce((sum, v) => sum + v.stock, 0);
       }
-    } else if (sanitizedUpdates.stock !== undefined) {
+    } else if (validUpdates.stock !== undefined) {
       const hasExistingVariants =
         Array.isArray(existingProduct.variants) && existingProduct.variants.length > 0;
       if (hasExistingVariants) {
@@ -709,13 +892,7 @@ export async function updateProduct(
           'Cannot overwrite aggregate stock directly on a variant product. Please update individual size/color variants instead.'
         );
       }
-      if (
-        typeof sanitizedUpdates.stock !== 'number' ||
-        !Number.isInteger(sanitizedUpdates.stock) ||
-        sanitizedUpdates.stock < 0
-      ) {
-        return errorResponse('Stock must be a non-negative integer.');
-      }
+      sanitizedUpdates.stock = validUpdates.stock;
     }
 
     if (!dbConnected) {
@@ -773,6 +950,10 @@ export async function updateVariantStock(
     await connectToDatabase();
     if (!isDatabaseConnected()) {
       return errorResponse('Database connection unavailable for variant stock adjustment.');
+    }
+
+    if (!Types.ObjectId.isValid(productId)) {
+      return errorResponse('Invalid product ID.');
     }
 
     const product = await Product.findById(productId);
@@ -834,6 +1015,10 @@ export async function deleteProduct(productId: string): Promise<ActionResult<{ d
       revalidatePath('/admin');
       revalidatePath('/');
       return successResponse({ deleted: ok });
+    }
+
+    if (!Types.ObjectId.isValid(productId)) {
+      return errorResponse('Invalid product ID.');
     }
 
     const deletedDoc = await Product.findByIdAndDelete(productId);

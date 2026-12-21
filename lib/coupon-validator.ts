@@ -17,12 +17,24 @@ export function validateCouponRules(
   coupon: ICoupon,
   subtotal: number,
   items: Array<{ category?: string; brand?: string }> = [],
-  isFirstOrder = false
+  isFirstOrder = false,
+  userId?: string | null
 ): CouponValidationResult {
   const now = new Date();
 
   if (!coupon.isActive) {
     return { valid: false, message: 'This coupon code is currently disabled.', discountAmount: 0 };
+  }
+
+  if (coupon.assignedUserId) {
+    const cleanUserId = userId ? userId.toString().trim() : '';
+    if (!cleanUserId || coupon.assignedUserId.toString() !== cleanUserId) {
+      return {
+        valid: false,
+        message: 'This promotional coupon is bound to another customer account.',
+        discountAmount: 0,
+      };
+    }
   }
 
   if (coupon.startsAt && new Date(coupon.startsAt) > now) {
@@ -62,6 +74,21 @@ export function validateCouponRules(
       return {
         valid: false,
         message: 'This coupon is not applicable to the shoe categories in your cart.',
+        discountAmount: 0,
+      };
+    }
+  }
+
+  if (coupon.applicableBrands && coupon.applicableBrands.length > 0) {
+    const hasBrandMatch = items.some(
+      (item) =>
+        item.brand &&
+        coupon.applicableBrands.includes(item.brand as (typeof coupon.applicableBrands)[number])
+    );
+    if (!hasBrandMatch) {
+      return {
+        valid: false,
+        message: 'This coupon is not applicable to the brands in your cart.',
         discountAmount: 0,
       };
     }

@@ -7,18 +7,14 @@
  * Strict TypeScript: ZERO `any` types. Strictly NO wallet bonus.
  */
 
-import { getServerSession } from 'next-auth';
-import bcrypt from 'bcryptjs';
-import { authOptions } from '@/lib/auth';
+import { Types } from 'mongoose';
 import { connectToDatabase } from '@/lib/db/connect';
 import { Order } from '@/models/Order';
 import { DeliveryPartner } from '@/models/DeliveryPartner';
 import { DeliveryPartnerStatus } from '@/types';
-
-import { cookies } from 'next/headers';
-import { RIDER_COOKIE_NAME, verifyRiderToken } from '@/lib/rider-auth';
-import { verifySuperAdminAuth, isElevatedAdminRole } from '@/lib/auth-guard';
-import { verifyDeliveryAdminAuth } from '@/actions/delivery.actions';
+import { verifySuperAdminAuth, verifyDeliveryAdminAuth } from '@/lib/auth-guard';
+import { validateRiderPassword } from '@/lib/rider-auth';
+import { handleActionError } from '@/lib/error-handler';
 
 /**
  * Assigns an order to a rider with delivery:dispatch permission and city matching verification.
@@ -37,16 +33,26 @@ export async function assignOrderToRider(
       return { success: false, error: 'Order ID and Rider ID are required' };
     }
 
+    const cleanOrderId = orderId.trim();
+    const cleanRiderId = riderId.trim();
+    if (!Types.ObjectId.isValid(cleanOrderId) || !Types.ObjectId.isValid(cleanRiderId)) {
+      return { success: false, error: 'Invalid Order ID or Rider ID format.' };
+    }
+
     await connectToDatabase();
 
-    const order = await Order.findById(orderId);
+    const order = await Order.findById(cleanOrderId);
     if (!order) {
       return { success: false, error: 'Order not found' };
     }
 
-    const rider = await DeliveryPartner.findById(riderId);
+    const rider = await DeliveryPartner.findOne({
+      _id: cleanRiderId,
+      isDeleted: false,
+      status: DeliveryPartnerStatus.ACTIVE,
+    });
     if (!rider) {
-      return { success: false, error: 'Rider not found' };
+      return { success: false, error: 'Active rider not found' };
     }
 
     const orderCity = order.shippingAddress?.city?.trim().toLowerCase();
@@ -57,7 +63,7 @@ export async function assignOrderToRider(
     }
 
     const updateData: Record<string, unknown> = {
-      riderId,
+      riderId: cleanRiderId,
       riderStatus: 'assigned',
     };
 
@@ -65,15 +71,18 @@ export async function assignOrderToRider(
       updateData.lastUpdatedBy = auth.adminId;
     }
 
-    await Order.findByIdAndUpdate(orderId, {
+    await Order.findByIdAndUpdate(cleanOrderId, {
       $set: updateData,
       $inc: { version: 1 },
     });
 
     return { success: true };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to assign order to rider';
-    return { success: false, error: message };
+    const handled = handleActionError(error);
+    return {
+      success: false,
+      error: handled.success ? 'An unexpected error occurred. Please try again.' : handled.error,
+    };
   }
 }
 
@@ -97,6 +106,11 @@ export async function createRiderBySuperAdmin(data: {
       return { success: false, error: 'All fields (name, phone, password, city) are required' };
     }
 
+    const passwordCheck = validateRiderPassword(data.password);
+    if (!passwordCheck.valid) {
+      return { success: false, error: passwordCheck.error };
+    }
+
     await connectToDatabase();
 
     const cleanPhone = data.phone.trim();
@@ -105,12 +119,10 @@ export async function createRiderBySuperAdmin(data: {
       return { success: false, error: 'Phone number already registered' };
     }
 
-    const hashedPassword = await bcrypt.hash(data.password, 10);
-
     await DeliveryPartner.create({
       name: data.name.trim(),
       phone: cleanPhone,
-      password: hashedPassword,
+      password: passwordCheck.trimmed,
       city: data.city.trim(),
       cnic: '00000-0000000-0',
       bikeNumber: 'N/A',
@@ -125,107 +137,10 @@ export async function createRiderBySuperAdmin(data: {
 
     return { success: true };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to create rider';
-    return { success: false, error: message };
-  }
-}
-
-/**
- * Validates delivery OTP and marks the order as delivered and paid.
- * Enforces cryptographic HMAC rider session cookie verification and assignment riderId matching.
- * Preserves separate explicit Admin completion path.
- */
-export async function riderAction_markDelivered(
-  orderId: string,
-  otp: string
-): Promise<{ success: boolean; error?: string }> {
-  try {
-    if (!orderId || !otp?.trim()) {
-      return { success: false, error: 'Order ID and OTP are required' };
-    }
-
-    await connectToDatabase();
-
-    const order = await Order.findById(orderId).select('+codOtp +deliveryOTP');
-    if (!order) {
-      return { success: false, error: 'Order not found' };
-    }
-
-    const orderWithOtp = order as unknown as {
-      status?: string;
-      deliveryOTP?: string;
-      codOtp?: string;
-      riderId?: string;
+    const handled = handleActionError(error);
+    return {
+      success: false,
+      error: handled.success ? 'An unexpected error occurred. Please try again.' : handled.error,
     };
-
-    if (orderWithOtp.status === 'cancelled' || orderWithOtp.status === 'delivered') {
-      return { success: false, error: `Order cannot be marked delivered in ${orderWithOtp.status} status` };
-    }
-
-    // Determine authorization:
-    // 1. Separate & explicitly verified Admin path
-    const session = await getServerSession(authOptions);
-    const sessionRole = (session?.user as { role?: string })?.role;
-    const isAdmin = isElevatedAdminRole(sessionRole);
-
-    let authenticatedRiderId: string | null = null;
-
-    if (!isAdmin) {
-      // 2. Rider path: Must possess valid cryptographic HMAC cookie token matching assigned order riderId
-      let token: string | undefined;
-      try {
-        const cookieStore = await cookies();
-        token = cookieStore.get(RIDER_COOKIE_NAME)?.value;
-      } catch {
-        token = undefined;
-      }
-
-      if (!token) {
-        return { success: false, error: 'Unauthorized: Valid rider session cookie required' };
-      }
-
-      const payload = verifyRiderToken(token);
-      if (!payload || !payload.partnerId || payload.role !== 'rider') {
-        return { success: false, error: 'Unauthorized: Invalid or expired rider session token' };
-      }
-
-      authenticatedRiderId = payload.partnerId;
-
-      const orderRiderIdStr = orderWithOtp.riderId ? orderWithOtp.riderId.toString() : '';
-      if (!orderRiderIdStr || orderRiderIdStr !== authenticatedRiderId) {
-        return { success: false, error: 'Unauthorized: You are not the assigned rider for this order' };
-      }
-    }
-
-    // OTP Verification (Preserve existing logic)
-    const expectedOtp = orderWithOtp.deliveryOTP || orderWithOtp.codOtp;
-    if (!expectedOtp || expectedOtp !== otp.trim()) {
-      return { success: false, error: 'Invalid OTP' };
-    }
-
-    // Execute delivery completion
-    await Order.findByIdAndUpdate(
-      orderId,
-      {
-        $set: {
-          status: 'delivered',
-          paymentStatus: 'paid',
-          deliveredAt: new Date(),
-        },
-      },
-      { runValidators: false }
-    );
-
-    const targetRiderId = orderWithOtp.riderId || authenticatedRiderId;
-    if (targetRiderId) {
-      await DeliveryPartner.findByIdAndUpdate(targetRiderId, {
-        $inc: { currentLoad: -1, totalDeliveries: 1 },
-      });
-    }
-
-    return { success: true };
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Failed to mark order as delivered';
-    return { success: false, error: message };
   }
 }

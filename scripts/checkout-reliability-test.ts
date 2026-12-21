@@ -29,6 +29,7 @@ import { useCartStore } from '../lib/store/cart';
 import { Product } from '../models/Product';
 import { Order } from '../models/Order';
 import { Coupon } from '../models/Coupon';
+import { RateLimit } from '../models/RateLimit';
 import {
   OrderStatus,
   PaymentMethod,
@@ -428,6 +429,7 @@ async function runTests() {
     const origOrderFindOne = Order.findOne;
     const origOrderCreate = Order.create;
     const origCouponFindOne = Coupon.findOne;
+    const origRateLimitFindOneAndUpdate = RateLimit.findOneAndUpdate;
 
     Object.defineProperty(mongoose.connection, 'readyState', {
       configurable: true,
@@ -530,6 +532,37 @@ async function runTests() {
     };
 
     (Coupon as unknown as { findOne: unknown }).findOne = () => null;
+
+    const mockRateLimits = new Map<string, { count: number; resetAt: Date }>();
+    (RateLimit as unknown as { findOneAndUpdate: unknown }).findOneAndUpdate = (
+      filter: Record<string, unknown> = {},
+      update: Record<string, unknown> = {}
+    ) => {
+      const key = String(filter.key || '');
+      const existing = mockRateLimits.get(key);
+      const now = new Date();
+      if (filter.resetAt && typeof filter.resetAt === 'object' && '$gt' in (filter.resetAt as Record<string, unknown>)) {
+        if (existing && existing.resetAt.getTime() > now.getTime()) {
+          const incVal = ((update.$inc as Record<string, number> | undefined)?.count) || 0;
+          existing.count += incVal;
+          return makeChainableQuery({ key, count: existing.count, resetAt: existing.resetAt });
+        }
+        return makeChainableQuery(null);
+      }
+      if (Array.isArray(filter.$or)) {
+        if (!existing || existing.resetAt.getTime() <= now.getTime()) {
+          const setObj = (update.$set as Record<string, unknown>) || {};
+          const next = {
+            count: Number(setObj.count ?? 1),
+            resetAt: (setObj.resetAt as Date) || new Date(Date.now() + 900000),
+          };
+          mockRateLimits.set(key, next);
+          return makeChainableQuery({ key, ...next });
+        }
+        return makeChainableQuery(null);
+      }
+      return makeChainableQuery(null);
+    };
 
     try {
       // 2a. Cart store variant scoping & removing stale MockDb item
@@ -868,6 +901,8 @@ async function runTests() {
       (Order as unknown as { findOne: unknown }).findOne = origOrderFindOne;
       (Order as unknown as { create: unknown }).create = origOrderCreate;
       (Coupon as unknown as { findOne: unknown }).findOne = origCouponFindOne;
+      (RateLimit as unknown as { findOneAndUpdate: unknown }).findOneAndUpdate =
+        origRateLimitFindOneAndUpdate;
     }
   } finally {
     await disconnectFromDatabase().catch(() => undefined);

@@ -19,6 +19,13 @@ export function getAppBaseUrl(): string {
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!envUrl || !envUrl.trim()) {
+    if (
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      window.location.origin !== 'null'
+    ) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
     if (isProd) {
       throw new Error('[CONFIGURATION ERROR] APP_URL environment variable is required in production.');
     }
@@ -161,7 +168,15 @@ export function generateInvoiceData(order: IOrder): InvoiceData {
     };
   });
 
-  const tracking = order.trackingNumber || `TCS-${Math.floor(10000000 + Math.random() * 90000000)}`;
+  const generateRandom8Digits = (): number => {
+    if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+      const buf = new Uint32Array(1);
+      globalThis.crypto.getRandomValues(buf);
+      return 10000000 + (buf[0] % 90000000);
+    }
+    return crypto.randomInt(10000000, 100000000);
+  };
+  const tracking = order.trackingNumber || `TCS-${generateRandom8Digits()}`;
 
   // Public verification URL for QR code (no PII, secure token)
   const baseUrl = getAppBaseUrl();

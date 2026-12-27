@@ -601,11 +601,12 @@ export async function verifyDeliveryAdminAuth(requiredPermission: string): Promi
   authorized: boolean;
   adminId: string | null;
   adminName: string | null;
+  role: UserRole | null;
 }> {
   try {
     const cleanPermission = typeof requiredPermission === 'string' ? requiredPermission.trim() : '';
     if (!cleanPermission) {
-      return { authorized: false, adminId: null, adminName: null };
+      return { authorized: false, adminId: null, adminName: null, role: null };
     }
 
     const auth = await verifyDepartmentAuth({
@@ -614,7 +615,7 @@ export async function verifyDeliveryAdminAuth(requiredPermission: string): Promi
     });
 
     if (!auth.authorized) {
-      return { authorized: false, adminId: null, adminName: null };
+      return { authorized: false, adminId: null, adminName: null, role: null };
     }
 
     const session = await getServerSession(authOptions);
@@ -627,9 +628,10 @@ export async function verifyDeliveryAdminAuth(requiredPermission: string): Promi
       authorized: true,
       adminId: auth.userId,
       adminName,
+      role: auth.role,
     };
   } catch {
-    return { authorized: false, adminId: null, adminName: null };
+    return { authorized: false, adminId: null, adminName: null, role: null };
   }
 }
 

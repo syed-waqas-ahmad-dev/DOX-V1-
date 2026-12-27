@@ -8,12 +8,12 @@
 
 import React from 'react';
 import dynamic from 'next/dynamic';
-import type { IDeliveryPartner } from '@/types';
+import type { DeliveryPartnerOperationalDTO } from '@/types';
 
 interface DeliveryPartnersMapProps {
-  partners: IDeliveryPartner[];
+  partners: DeliveryPartnerOperationalDTO[];
   selectedCity?: string;
-  onSelectPartner?: (partner: IDeliveryPartner) => void;
+  onSelectPartner?: (partner: DeliveryPartnerOperationalDTO) => void;
 }
 
 const DeliveryPartnersMapComponent = dynamic(

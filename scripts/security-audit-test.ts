@@ -14,6 +14,8 @@
 import Module from 'node:module';
 
 let auditMockSession: unknown = null;
+let getServerSessionCallCount = 0;
+let sessionTraceCallback: ((step: string) => void) | null = null;
 
 const moduleRuntime = Module as unknown as {
   _load: (request: string, parent: unknown, isMain: boolean) => unknown;
@@ -31,7 +33,11 @@ moduleRuntime._load = function patchedAuditLoad(
     const actual = originalLoad.call(this, request, parent, isMain) as Record<string, unknown>;
     return {
       ...actual,
-      getServerSession: async () => auditMockSession,
+      getServerSession: async () => {
+        getServerSessionCallCount += 1;
+        sessionTraceCallback?.('getServerSession');
+        return auditMockSession;
+      },
     };
   }
   return originalLoad.call(this, request, parent, isMain);
@@ -1158,7 +1164,7 @@ async function runSecurityAudit() {
   {
     const [resModels, resHealth, resUsersGet, resUsersPatch, resUpload, resNotif] = await Promise.all([
       getDbModels(),
-      getDbHealth(),
+      getDbHealth(new NextRequest('http://localhost:3000/api/db/health')),
       getAdminUsers(new NextRequest('http://localhost:3000/api/admin/users')),
       patchAdminUsers(
         new NextRequest('http://localhost:3000/api/admin/users', {
@@ -1287,6 +1293,842 @@ async function runSecurityAudit() {
       if (origReadyDesc) Object.defineProperty(mongooseMod.default.connection, 'readyState', origReadyDesc);
       if (origMongoUri !== undefined) mutableEnv.MONGODB_URI = origMongoUri;
       else delete mutableEnv.MONGODB_URI;
+    }
+  }
+
+  /* --------------------------------------------------------------------------
+     SECTION 10: HEALTH ENDPOINT PASSIVE REPORTING, JWT PRE-FILTER & RATE LIMIT
+     -------------------------------------------------------------------------- */
+  console.log('\n--- SECTION 10: /api/db/health Security & Passive Reporting Suite ---');
+
+  {
+    const { encode } = await import('next-auth/jwt');
+    const mongooseMod = await import('mongoose');
+    const mongooseInst = mongooseMod.default;
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const origNodeEnv = mutableEnv.NODE_ENV;
+    const origMongoUri = mutableEnv.MONGODB_URI;
+    const origMongoDbName = mutableEnv.MONGODB_DB_NAME;
+    const origNextAuthSecret = mutableEnv.NEXTAUTH_SECRET;
+    const origConnect = mongooseInst.connect;
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongooseInst.connection, 'readyState');
+    const origDbDesc = Object.getOwnPropertyDescriptor(mongooseInst.connection, 'db');
+    const origUserFindById = User.findById;
+    const origDateNow = Date.now;
+
+    const testSecret = 'offline-health-audit-test-secret-0123456789abcdef';
+    const superId = new Types.ObjectId().toString();
+    const customerId = new Types.ObjectId().toString();
+    const managerId = new Types.ObjectId().toString();
+    const adminId = new Types.ObjectId().toString();
+
+    let simReadyState = 0;
+    let connectCallCount = 0;
+    let listCollectionsCallCount = 0;
+    let userFindByIdCallCount = 0;
+    let liveDbUser: { role: UserRole; isDeleted: boolean; isActive: boolean } | null = {
+      role: UserRole.SUPER_ADMIN,
+      isDeleted: false,
+      isActive: true,
+    };
+
+    try {
+      mutableEnv.NODE_ENV = 'production';
+      mutableEnv.MONGODB_URI = 'mongodb+srv://audit:secret@offline-test.invalid/ox_shoes';
+      mutableEnv.MONGODB_DB_NAME = 'ox_shoes_offline_test';
+      mutableEnv.NEXTAUTH_SECRET = testSecret;
+
+      Object.defineProperty(mongooseInst.connection, 'readyState', {
+        configurable: true,
+        get: () => simReadyState,
+      });
+      Object.defineProperty(mongooseInst.connection, 'db', {
+        configurable: true,
+        get: () =>
+          simReadyState === 1
+            ? {
+                listCollections: () => ({
+                  toArray: async () => {
+                    listCollectionsCallCount += 1;
+                    return [{ name: 'orders' }, { name: 'products' }];
+                  },
+                }),
+              }
+            : undefined,
+      });
+      mongooseInst.connect = (async () => {
+        connectCallCount += 1;
+        return mongooseInst;
+      }) as unknown as typeof mongooseInst.connect;
+
+      (User as unknown as Record<string, unknown>).findById = () => {
+        userFindByIdCallCount += 1;
+        return {
+          select: () => ({
+            lean: async () => liveDbUser,
+          }),
+        };
+      };
+
+      const hasTopologyKeys = (payload: Record<string, unknown>): boolean =>
+        'host' in payload ||
+        'database' in payload ||
+        'activeCollections' in payload ||
+        'registeredModels' in payload ||
+        'readyState' in payload ||
+        'latencyMs' in payload ||
+        'isConfigured' in payload;
+
+      const makeJwtCookieReq = (ip: string, jwtToken?: string) =>
+        new NextRequest('http://localhost:3000/api/db/health', {
+          headers: {
+            'x-forwarded-for': ip,
+            ...(jwtToken ? { cookie: `next-auth.session-token=${jwtToken}` } : {}),
+          },
+        });
+
+      // Test 48: Unauthenticated cold connection makes zero DB / auth calls
+      {
+        simReadyState = 0;
+        connectCallCount = 0;
+        listCollectionsCallCount = 0;
+        userFindByIdCallCount = 0;
+        getServerSessionCallCount = 0;
+        auditMockSession = null;
+
+        const headerlessReqRes = await getDbHealth(
+          new NextRequest('http://localhost:3000/api/db/health')
+        );
+        const headerlessReqJson = (await headerlessReqRes.json()) as Record<string, unknown>;
+        const unauthReqRes = await getDbHealth(makeJwtCookieReq('198.51.100.1'));
+        const unauthReqJson = (await unauthReqRes.json()) as Record<string, unknown>;
+
+        assert(
+          headerlessReqRes.status === 200 &&
+            unauthReqRes.status === 200 &&
+            headerlessReqJson.status === 'disconnected' &&
+            headerlessReqJson.connectionError === 'Database connection unavailable' &&
+            unauthReqJson.status === 'disconnected' &&
+            unauthReqJson.connectionError === 'Database connection unavailable' &&
+            connectCallCount === 0 &&
+            getServerSessionCallCount === 0 &&
+            userFindByIdCallCount === 0 &&
+            listCollectionsCallCount === 0 &&
+            !hasTopologyKeys(headerlessReqJson) &&
+            !hasTopologyKeys(unauthReqJson),
+          'Health Endpoint: Unauthenticated Cold Requests Return Passive Response with Zero DB/Auth Calls',
+          `connect=${connectCallCount}, session=${getServerSessionCallCount}, listCol=${listCollectionsCallCount}`
+        );
+      }
+
+      // Test 49: Non-Super-Admin signed tokens & invalid/revoked JWTs rejected at pre-filter with 0 DB calls
+      {
+        simReadyState = 0;
+        connectCallCount = 0;
+        listCollectionsCallCount = 0;
+        userFindByIdCallCount = 0;
+        getServerSessionCallCount = 0;
+        // Even if server session stub holds SUPER_ADMIN, JWT pre-filter must block before verifySuperAdminAuth()
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+
+        const [customerJwt, managerJwt, adminJwt, revokedSuperJwt, missingIdJwt] = await Promise.all([
+          encode({ token: { id: customerId, role: UserRole.CUSTOMER, revoked: false }, secret: testSecret }),
+          encode({ token: { id: managerId, role: UserRole.MANAGER, revoked: false }, secret: testSecret }),
+          encode({ token: { id: adminId, role: UserRole.ADMIN, revoked: false }, secret: testSecret }),
+          encode({ token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: true }, secret: testSecret }),
+          encode({ token: { id: '', role: UserRole.SUPER_ADMIN, revoked: false }, secret: testSecret }),
+        ]);
+
+        const responses = await Promise.all([
+          getDbHealth(makeJwtCookieReq('198.51.100.2', customerJwt)),
+          getDbHealth(makeJwtCookieReq('198.51.100.3', managerJwt)),
+          getDbHealth(makeJwtCookieReq('198.51.100.4', adminJwt)),
+          getDbHealth(makeJwtCookieReq('198.51.100.5', revokedSuperJwt)),
+          getDbHealth(makeJwtCookieReq('198.51.100.6', missingIdJwt)),
+          getDbHealth(makeJwtCookieReq('198.51.100.7', 'not-a-valid-jwe-token')),
+        ]);
+
+        const payloads = await Promise.all(
+          responses.map((r) => r.json() as Promise<Record<string, unknown>>)
+        );
+
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+        delete mutableEnv.NEXTAUTH_SECRET;
+        const missingSecretRes = await getDbHealth(makeJwtCookieReq('198.51.100.8', superJwt));
+        const missingSecretJson = (await missingSecretRes.json()) as Record<string, unknown>;
+        mutableEnv.NEXTAUTH_SECRET = testSecret;
+
+        const allPassiveOnly =
+          responses.every((r) => r.status === 200) &&
+          payloads.every((p) => p.status === 'disconnected' && !hasTopologyKeys(p)) &&
+          missingSecretRes.status === 200 &&
+          missingSecretJson.status === 'disconnected' &&
+          !hasTopologyKeys(missingSecretJson);
+
+        assert(
+          allPassiveOnly &&
+            getServerSessionCallCount === 0 &&
+            userFindByIdCallCount === 0 &&
+            connectCallCount === 0 &&
+            listCollectionsCallCount === 0,
+          'Health Endpoint: Customer, Manager, Admin, Revoked, Missing-ID, Invalid JWT & Missing Secret Blocked at Pre-Filter',
+          `sessionCalls=${getServerSessionCallCount}, userQueries=${userFindByIdCallCount}, connectCalls=${connectCallCount}`
+        );
+      }
+
+      // Test 50: Candidate Super Admin JWT with stale/demoted/deactivated/deleted DB status rejected by live gate
+      {
+        simReadyState = 1;
+        connectCallCount = 0;
+        listCollectionsCallCount = 0;
+        userFindByIdCallCount = 0;
+        getServerSessionCallCount = 0;
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        liveDbUser = { role: UserRole.ADMIN, isDeleted: false, isActive: true };
+        const demotedRes = await getDbHealth(makeJwtCookieReq('198.51.100.9', superJwt));
+        const demotedJson = (await demotedRes.json()) as Record<string, unknown>;
+
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: false };
+        const inactiveRes = await getDbHealth(makeJwtCookieReq('198.51.100.9', superJwt));
+        const inactiveJson = (await inactiveRes.json()) as Record<string, unknown>;
+
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: true, isActive: true };
+        const deletedRes = await getDbHealth(makeJwtCookieReq('198.51.100.9', superJwt));
+        const deletedJson = (await deletedRes.json()) as Record<string, unknown>;
+
+        liveDbUser = null;
+        const missingUserRes = await getDbHealth(makeJwtCookieReq('198.51.100.9', superJwt));
+        const missingUserJson = (await missingUserRes.json()) as Record<string, unknown>;
+
+        assert(
+          getServerSessionCallCount === 4 &&
+            userFindByIdCallCount === 4 &&
+            connectCallCount === 0 &&
+            listCollectionsCallCount === 0 &&
+            [demotedRes, inactiveRes, deletedRes, missingUserRes].every((r) => r.status === 200) &&
+            [demotedJson, inactiveJson, deletedJson, missingUserJson].every(
+              (p) => p.status === 'connected' && p.connectionError === null && !hasTopologyKeys(p)
+            ),
+          'Health Endpoint: Demoted, Inactive, Deleted, or Missing Super Admin Rejected by Live DB Check Without Diagnostics',
+          `liveAuthChecks=${userFindByIdCallCount}, listCollections=${listCollectionsCallCount}, connectCalls=${connectCallCount}`
+        );
+      }
+
+      // Test 51: Warm connection passive public vs authorized Super Admin active reuse
+      {
+        simReadyState = 1;
+        connectCallCount = 0;
+        listCollectionsCallCount = 0;
+        userFindByIdCallCount = 0;
+        getServerSessionCallCount = 0;
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: true };
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+
+        const publicWarmRes = await getDbHealth(makeJwtCookieReq('198.51.100.10'));
+        const publicWarmJson = (await publicWarmRes.json()) as Record<string, unknown>;
+
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+        const superWarmRes = await getDbHealth(makeJwtCookieReq('198.51.100.11', superJwt));
+        const superWarmJson = (await superWarmRes.json()) as Record<string, unknown>;
+
+        const activeCols = Array.isArray(superWarmJson.activeCollections)
+          ? (superWarmJson.activeCollections as string[])
+          : [];
+
+        assert(
+          publicWarmRes.status === 200 &&
+            publicWarmJson.status === 'connected' &&
+            publicWarmJson.connectionError === null &&
+            !hasTopologyKeys(publicWarmJson) &&
+            superWarmRes.status === 200 &&
+            superWarmJson.status === 'connected' &&
+            superWarmJson.readyState === 1 &&
+            'host' in superWarmJson &&
+            'database' in superWarmJson &&
+            superWarmJson.isConfigured === true &&
+            typeof superWarmJson.latencyMs === 'number' &&
+            activeCols.includes('orders') &&
+            Array.isArray(superWarmJson.registeredModels) &&
+            getServerSessionCallCount === 1 &&
+            userFindByIdCallCount === 1 &&
+            listCollectionsCallCount === 1 &&
+            connectCallCount === 0,
+          'Health Endpoint: Warm Connection Reports Passive Connected Publicly and Reuses Active Connection for Verified Super Admin',
+          `connectCalls=${connectCallCount}, listColCalls=${listCollectionsCallCount}, cols=${activeCols.join(',')}`
+        );
+      }
+
+      // Test 52: Process-local bounded rate limiter (429, zero DB calls, expired pruning, 1000-entry cap)
+      {
+        simReadyState = 0;
+        connectCallCount = 0;
+        listCollectionsCallCount = 0;
+        userFindByIdCallCount = 0;
+        getServerSessionCallCount = 0;
+        auditMockSession = null;
+
+        let fakeNowMs = origDateNow() + 10_000_000;
+        Date.now = () => fakeNowMs;
+
+        // 1. Threshold enforcement for a single IP (30 allowed, 31st -> 429)
+        const burstIp = '198.51.100.50';
+        const burstStatuses: number[] = [];
+        for (let i = 0; i < 30; i += 1) {
+          const r = await getDbHealth(makeJwtCookieReq(burstIp));
+          burstStatuses.push(r.status);
+        }
+        const limitedRes = await getDbHealth(makeJwtCookieReq(burstIp));
+        const limitedJson = (await limitedRes.json()) as Record<string, unknown>;
+        const limitedText = JSON.stringify(limitedJson);
+        const passThresholdAndSanitized429 =
+          burstStatuses.every((s) => s === 200) &&
+          limitedRes.status === 429 &&
+          limitedJson.connectionError === 'Too many requests' &&
+          !limitedText.includes(burstIp) &&
+          !limitedText.includes('31');
+
+        // 2. Expired entry pruning before eviction
+        for (let i = 0; i < 500; i += 1) {
+          const ip = `198.51.${110 + Math.floor(i / 250)}.${(i % 250) + 1}`;
+          await getDbHealth(makeJwtCookieReq(ip));
+        }
+        // Advance clock past 60_000ms window so burstIp and all 500 entries above expire
+        fakeNowMs += 61_000;
+        const postExpiryBurstRes = await getDbHealth(makeJwtCookieReq(burstIp));
+
+        // Exhaust activeIpB (31 requests -> 429), then add 600 distinct active IPs.
+        // Because the 500 expired entries were pruned, active count stays <= 1000 and activeIpB remains blocked.
+        const activeIpB = '198.51.100.52';
+        for (let i = 0; i < 31; i += 1) {
+          await getDbHealth(makeJwtCookieReq(activeIpB));
+        }
+        for (let i = 0; i < 600; i += 1) {
+          const ip = `198.51.${120 + Math.floor(i / 250)}.${(i % 250) + 1}`;
+          await getDbHealth(makeJwtCookieReq(ip));
+        }
+        const activeIpBStillLimited = await getDbHealth(makeJwtCookieReq(activeIpB));
+
+        // 3. Hard Map cap bound (1000): inserting 1000 newer distinct active IPs evicts oldest tracked entries
+        const capEvictTargetIp = '198.51.100.53';
+        for (let i = 0; i < 31; i += 1) {
+          await getDbHealth(makeJwtCookieReq(capEvictTargetIp));
+        }
+        for (let i = 0; i < 1000; i += 1) {
+          const ip = `198.51.${130 + Math.floor(i / 250)}.${(i % 250) + 1}`;
+          await getDbHealth(makeJwtCookieReq(ip));
+        }
+        const postCapEvictionRes = await getDbHealth(makeJwtCookieReq(capEvictTargetIp));
+
+        // 4. Headerless ('unknown' IP) request still returns 200 after other IPs saturate the cap
+        const postRateLimitHeaderlessRes = await getDbHealth(
+          new NextRequest('http://localhost:3000/api/db/health')
+        );
+
+        assert(
+          passThresholdAndSanitized429 &&
+            postExpiryBurstRes.status === 200 &&
+            activeIpBStillLimited.status === 429 &&
+            postCapEvictionRes.status === 200 &&
+            postRateLimitHeaderlessRes.status === 200 &&
+            connectCallCount === 0 &&
+            getServerSessionCallCount === 0 &&
+            userFindByIdCallCount === 0 &&
+            listCollectionsCallCount === 0,
+          'Health Endpoint: Rate Limit Enforces 429 Without DB Calls, Prunes Expired Entries & Bounds Map at 1000 Entries',
+          `429=${limitedRes.status}, postExpiry=${postExpiryBurstRes.status}, retainedUnderCap=${activeIpBStillLimited.status}, evictedAtCap=${postCapEvictionRes.status}, headerless=${postRateLimitHeaderlessRes.status}`
+        );
+      }
+    } finally {
+      Date.now = origDateNow;
+      mongooseInst.connect = origConnect;
+      if (origReadyDesc) {
+        Object.defineProperty(mongooseInst.connection, 'readyState', origReadyDesc);
+      }
+      if (origDbDesc) {
+        Object.defineProperty(mongooseInst.connection, 'db', origDbDesc);
+      }
+      (User as unknown as Record<string, unknown>).findById = origUserFindById;
+      auditMockSession = null;
+      getServerSessionCallCount = 0;
+      if (origNodeEnv !== undefined) mutableEnv.NODE_ENV = origNodeEnv;
+      else delete mutableEnv.NODE_ENV;
+      if (origMongoUri !== undefined) mutableEnv.MONGODB_URI = origMongoUri;
+      else delete mutableEnv.MONGODB_URI;
+      if (origMongoDbName !== undefined) mutableEnv.MONGODB_DB_NAME = origMongoDbName;
+      else delete mutableEnv.MONGODB_DB_NAME;
+      if (origNextAuthSecret !== undefined) mutableEnv.NEXTAUTH_SECRET = origNextAuthSecret;
+      else delete mutableEnv.NEXTAUTH_SECRET;
+    }
+  }
+
+  /* --------------------------------------------------------------------------
+     SECTION 11: SUPER ADMIN-ONLY ?hello=1 TOPOLOGY DIAGNOSTIC TESTS
+     -------------------------------------------------------------------------- */
+  console.log('\n--- SECTION 11: /api/db/health?hello=1 Topology Diagnostic Suite ---');
+
+  {
+    const { encode } = await import('next-auth/jwt');
+    const mongooseMod = await import('mongoose');
+    const mongooseInst = mongooseMod.default;
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const origNodeEnv = mutableEnv.NODE_ENV;
+    const origMongoUri = mutableEnv.MONGODB_URI;
+    const origMongoDbName = mutableEnv.MONGODB_DB_NAME;
+    const origNextAuthSecret = mutableEnv.NEXTAUTH_SECRET;
+    const origConnect = mongooseInst.connect;
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongooseInst.connection, 'readyState');
+    const origDbDesc = Object.getOwnPropertyDescriptor(mongooseInst.connection, 'db');
+    const origUserFindById = User.findById;
+    const origDateNow = Date.now;
+
+    const testSecret = 'offline-hello-diag-test-secret-0123456789abcdef';
+    const superId = new Types.ObjectId().toString();
+    const customerId = new Types.ObjectId().toString();
+    const managerId = new Types.ObjectId().toString();
+    const adminId = new Types.ObjectId().toString();
+
+    let simReadyState = 0;
+    let connectCallCount = 0;
+    let helloCommandCallCount = 0;
+    let userFindByIdCallCount = 0;
+    let callOrder: string[] = [];
+    let nextHelloPayload: Record<string, unknown> = {};
+    let nextHelloError: Error | null = null;
+    let liveDbUser: { role: UserRole; isDeleted: boolean; isActive: boolean } | null = {
+      role: UserRole.SUPER_ADMIN,
+      isDeleted: false,
+      isActive: true,
+    };
+
+    try {
+      mutableEnv.NODE_ENV = 'production';
+      mutableEnv.MONGODB_URI = 'mongodb+srv://audit:secret@offline-test.invalid/ox_shoes';
+      mutableEnv.MONGODB_DB_NAME = 'ox_shoes_offline_test';
+      mutableEnv.NEXTAUTH_SECRET = testSecret;
+
+      sessionTraceCallback = (step: string) => {
+        callOrder.push(step);
+      };
+
+      Object.defineProperty(mongooseInst.connection, 'readyState', {
+        configurable: true,
+        get: () => simReadyState,
+      });
+      Object.defineProperty(mongooseInst.connection, 'db', {
+        configurable: true,
+        get: () =>
+          simReadyState === 1
+            ? {
+                listCollections: () => ({
+                  toArray: async () => [{ name: 'orders' }],
+                }),
+                admin: () => ({
+                  command: async (cmd: Record<string, unknown>) => {
+                    if (cmd && cmd.hello === 1) {
+                      helloCommandCallCount += 1;
+                      callOrder.push('hello');
+                      if (nextHelloError) {
+                        throw nextHelloError;
+                      }
+                      return nextHelloPayload;
+                    }
+                    throw new Error('Unexpected admin command');
+                  },
+                }),
+              }
+            : undefined,
+      });
+      mongooseInst.connect = (async () => {
+        connectCallCount += 1;
+        return mongooseInst;
+      }) as unknown as typeof mongooseInst.connect;
+
+      (User as unknown as Record<string, unknown>).findById = () => {
+        userFindByIdCallCount += 1;
+        callOrder.push('User.findById');
+        return {
+          select: () => ({
+            lean: async () => liveDbUser,
+          }),
+        };
+      };
+
+      const makeHelloReq = (ip: string, jwtToken?: string, path = '/api/db/health?hello=1') =>
+        new NextRequest(`http://localhost:3000${path}`, {
+          headers: {
+            'x-forwarded-for': ip,
+            ...(jwtToken ? { cookie: `next-auth.session-token=${jwtToken}` } : {}),
+          },
+        });
+
+      const allowedHelloKeys = [
+        'hasMe',
+        'hostsCount',
+        'isWritablePrimary',
+        'logicalSessionTimeoutMinutes',
+        'maxWireVersion',
+        'secondary',
+        'setName',
+      ];
+
+      const hasHelloKeys = (payload: Record<string, unknown>): boolean =>
+        allowedHelloKeys.some((k) => k in payload) ||
+        'hosts' in payload ||
+        'me' in payload ||
+        'saslSupportedMechs' in payload ||
+        'topologyVersion' in payload;
+
+      const resetCounters = () => {
+        connectCallCount = 0;
+        helloCommandCallCount = 0;
+        userFindByIdCallCount = 0;
+        getServerSessionCallCount = 0;
+        callOrder = [];
+        nextHelloError = null;
+      };
+
+      // Test 53: Unauthorized & non-Super-Admin requests cannot execute hello
+      {
+        simReadyState = 1;
+        resetCounters();
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+
+        const [customerJwt, managerJwt, adminJwt, revokedJwt] = await Promise.all([
+          encode({ token: { id: customerId, role: UserRole.CUSTOMER, revoked: false }, secret: testSecret }),
+          encode({ token: { id: managerId, role: UserRole.MANAGER, revoked: false }, secret: testSecret }),
+          encode({ token: { id: adminId, role: UserRole.ADMIN, revoked: false }, secret: testSecret }),
+          encode({ token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: true }, secret: testSecret }),
+        ]);
+
+        const responses = await Promise.all([
+          getDbHealth(makeHelloReq('203.0.113.10')),
+          getDbHealth(makeHelloReq('203.0.113.11', customerJwt)),
+          getDbHealth(makeHelloReq('203.0.113.12', managerJwt)),
+          getDbHealth(makeHelloReq('203.0.113.13', adminJwt)),
+          getDbHealth(makeHelloReq('203.0.113.14', revokedJwt)),
+        ]);
+
+        const payloads = await Promise.all(
+          responses.map((r) => r.json() as Promise<Record<string, unknown>>)
+        );
+
+        assert(
+          responses.every(
+            (r) =>
+              r.status === 200 &&
+              r.headers.get('cache-control') === 'no-store, private'
+          ) &&
+            payloads.every((p) => p.status === 'connected' && !hasHelloKeys(p)) &&
+            helloCommandCallCount === 0 &&
+            getServerSessionCallCount === 0 &&
+            userFindByIdCallCount === 0 &&
+            connectCallCount === 0,
+          'Hello Diagnostic: Unauthenticated, Customer, Manager, Admin & Revoked Requests Cannot Execute hello',
+          `helloCalls=${helloCommandCallCount}, sessionCalls=${getServerSessionCallCount}`
+        );
+      }
+
+      // Test 54: Candidate Super Admin JWT without valid live DB Super Admin record cannot execute hello
+      {
+        simReadyState = 1;
+        resetCounters();
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        liveDbUser = { role: UserRole.ADMIN, isDeleted: false, isActive: true };
+        const demotedRes = await getDbHealth(makeHelloReq('203.0.113.15', superJwt));
+        const demotedJson = (await demotedRes.json()) as Record<string, unknown>;
+
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: true, isActive: true };
+        const deletedRes = await getDbHealth(makeHelloReq('203.0.113.15', superJwt));
+        const deletedJson = (await deletedRes.json()) as Record<string, unknown>;
+
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: false };
+        const inactiveRes = await getDbHealth(makeHelloReq('203.0.113.15', superJwt));
+        const inactiveJson = (await inactiveRes.json()) as Record<string, unknown>;
+
+        liveDbUser = null;
+        const missingRes = await getDbHealth(makeHelloReq('203.0.113.15', superJwt));
+        const missingJson = (await missingRes.json()) as Record<string, unknown>;
+
+        assert(
+          userFindByIdCallCount === 4 &&
+            helloCommandCallCount === 0 &&
+            connectCallCount === 0 &&
+            [demotedRes, deletedRes, inactiveRes, missingRes].every(
+              (r) => r.status === 200 && r.headers.get('cache-control') === 'no-store, private'
+            ) &&
+            [demotedJson, deletedJson, inactiveJson, missingJson].every(
+              (p) => p.status === 'connected' && !hasHelloKeys(p)
+            ),
+          'Hello Diagnostic: Candidate JWT Without Valid Live Super Admin DB Record Cannot Execute hello',
+          `liveChecks=${userFindByIdCallCount}, helloCalls=${helloCommandCallCount}`
+        );
+      }
+
+      // Test 55: Cold connection fails closed without invoking verifySuperAdminAuth() or opening a connection
+      {
+        simReadyState = 0;
+        resetCounters();
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: true };
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        const coldRes = await getDbHealth(makeHelloReq('203.0.113.16', superJwt));
+        const coldJson = (await coldRes.json()) as Record<string, unknown>;
+
+        assert(
+          coldRes.status === 200 &&
+            coldRes.headers.get('cache-control') === 'no-store, private' &&
+            coldJson.status === 'disconnected' &&
+            coldJson.connectionError === 'Database connection unavailable' &&
+            !hasHelloKeys(coldJson) &&
+            getServerSessionCallCount === 0 &&
+            userFindByIdCallCount === 0 &&
+            connectCallCount === 0 &&
+            helloCommandCallCount === 0,
+          'Hello Diagnostic: Cold Connection Skips verifySuperAdminAuth() and Opens Zero Connections',
+          `sessionCalls=${getServerSessionCallCount}, userQueries=${userFindByIdCallCount}, connectCalls=${connectCallCount}, helloCalls=${helloCommandCallCount}`
+        );
+      }
+
+      // Test 56: Warm connection + live Super Admin runs hello AFTER auth, returns exact 7 allowlisted fields & strips raw/hostnames
+      {
+        simReadyState = 1;
+        resetCounters();
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: true };
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        nextHelloPayload = {
+          setName: 'atlas-test-shard-0',
+          isWritablePrimary: true,
+          secondary: false,
+          logicalSessionTimeoutMinutes: 30,
+          maxWireVersion: 21,
+          hosts: [
+            'cluster0-shard-00-00.example.mongodb.net:27017',
+            'cluster0-shard-00-01.example.mongodb.net:27017',
+            'cluster0-shard-00-02.example.mongodb.net:27017',
+          ],
+          me: 'cluster0-shard-00-00.example.mongodb.net:27017',
+          primary: 'cluster0-shard-00-00.example.mongodb.net:27017',
+          saslSupportedMechs: ['SCRAM-SHA-1', 'SCRAM-SHA-256'],
+          topologyVersion: { processId: 'abc', counter: 5 },
+          ok: 1,
+        };
+
+        const helloRes = await getDbHealth(makeHelloReq('203.0.113.17', superJwt));
+        const helloJson = (await helloRes.json()) as Record<string, unknown>;
+        const jsonText = JSON.stringify(helloJson);
+        const actualKeys = Object.keys(helloJson).sort();
+
+        assert(
+          helloRes.status === 200 &&
+            helloRes.headers.get('cache-control') === 'no-store, private' &&
+            connectCallCount === 0 &&
+            helloCommandCallCount === 1 &&
+            JSON.stringify(callOrder) === JSON.stringify(['getServerSession', 'User.findById', 'hello']) &&
+            JSON.stringify(actualKeys) === JSON.stringify(allowedHelloKeys) &&
+            helloJson.setName === 'atlas-test-shard-0' &&
+            helloJson.isWritablePrimary === true &&
+            helloJson.secondary === false &&
+            helloJson.logicalSessionTimeoutMinutes === 30 &&
+            helloJson.maxWireVersion === 21 &&
+            helloJson.hostsCount === 3 &&
+            helloJson.hasMe === true &&
+            !jsonText.includes('example.mongodb.net') &&
+            !jsonText.includes('saslSupportedMechs') &&
+            !jsonText.includes('topologyVersion') &&
+            !jsonText.includes('primary'),
+          'Hello Diagnostic: Warm Super Admin Executes 1 Post-Auth hello Returning Exact 7 Allowlisted Fields With Zero Hostnames',
+          `order=${callOrder.join('->')}, keys=${actualKeys.join(',')}`
+        );
+      }
+
+      // Test 57: Missing or malformed hello fields receive safe null/false fallbacks
+      {
+        simReadyState = 1;
+        resetCounters();
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: true };
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        nextHelloPayload = {
+          setName: '   ',
+          isWritablePrimary: 'true',
+          secondary: 0,
+          logicalSessionTimeoutMinutes: Number.POSITIVE_INFINITY,
+          maxWireVersion: 21.5,
+          hosts: 'not-an-array',
+          me: '',
+        };
+
+        const fallbackRes = await getDbHealth(makeHelloReq('203.0.113.18', superJwt));
+        const fallbackJson = (await fallbackRes.json()) as Record<string, unknown>;
+        const actualKeys = Object.keys(fallbackJson).sort();
+
+        assert(
+          fallbackRes.status === 200 &&
+            fallbackRes.headers.get('cache-control') === 'no-store, private' &&
+            JSON.stringify(actualKeys) === JSON.stringify(allowedHelloKeys) &&
+            fallbackJson.setName === null &&
+            fallbackJson.isWritablePrimary === null &&
+            fallbackJson.secondary === null &&
+            fallbackJson.logicalSessionTimeoutMinutes === null &&
+            fallbackJson.maxWireVersion === null &&
+            fallbackJson.hostsCount === null &&
+            fallbackJson.hasMe === false,
+          'Hello Diagnostic: Missing or Mistyped Fields Receive Safe null/false Fallbacks',
+          `payload=${JSON.stringify(fallbackJson)}`
+        );
+      }
+
+      // Test 58: MongoDB command errors produce generic sanitized responses without credential/hostname leaks
+      {
+        simReadyState = 1;
+        resetCounters();
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: true };
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        nextHelloError = new Error(
+          'MongoServerError: not authorized for mongodb+srv://adminUser:TopSecret99@cluster0.private.mongodb.net/ox_shoes'
+        );
+
+        const errRes = await getDbHealth(makeHelloReq('203.0.113.19', superJwt));
+        const errJson = (await errRes.json()) as Record<string, unknown>;
+        const errText = JSON.stringify(errJson);
+
+        assert(
+          errRes.status === 500 &&
+            errRes.headers.get('cache-control') === 'no-store, private' &&
+            errJson.status === 'error' &&
+            errJson.connectionError === 'Database topology check failed' &&
+            !errText.includes('TopSecret99') &&
+            !errText.includes('adminUser') &&
+            !errText.includes('private.mongodb.net') &&
+            !errText.includes('not authorized'),
+          'Hello Diagnostic: MongoDB Command Failures Return Generic Sanitized Error Without Leaking Raw Errors or URIs',
+          `status=${errRes.status}, msg=${String(errJson.connectionError)}`
+        );
+      }
+
+      // Test 59: Default /api/db/health behavior remains unchanged without ?hello=1
+      {
+        simReadyState = 1;
+        resetCounters();
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: true };
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        const defaultRes = await getDbHealth(makeHelloReq('203.0.113.20', superJwt, '/api/db/health'));
+        const defaultJson = (await defaultRes.json()) as Record<string, unknown>;
+
+        assert(
+          defaultRes.status === 200 &&
+            defaultJson.status === 'connected' &&
+            Array.isArray(defaultJson.activeCollections) &&
+            !('hostsCount' in defaultJson) &&
+            !('hasMe' in defaultJson) &&
+            helloCommandCallCount === 0,
+          'Hello Diagnostic: Default /api/db/health Behavior Unchanged When ?hello=1 Is Omitted',
+          `helloCalls=${helloCommandCallCount}, status=${String(defaultJson.status)}`
+        );
+      }
+
+      // Test 60: Rate limiting remains enforced on ?hello=1 with Cache-Control: no-store, private and zero hello calls
+      {
+        simReadyState = 1;
+        resetCounters();
+        liveDbUser = { role: UserRole.SUPER_ADMIN, isDeleted: false, isActive: true };
+        auditMockSession = { user: { id: superId, role: UserRole.SUPER_ADMIN } };
+        const superJwt = await encode({
+          token: { id: superId, role: UserRole.SUPER_ADMIN, revoked: false },
+          secret: testSecret,
+        });
+
+        nextHelloPayload = {
+          setName: 'atlas-test-shard-0',
+          isWritablePrimary: true,
+          secondary: false,
+          logicalSessionTimeoutMinutes: 30,
+          maxWireVersion: 21,
+          hosts: ['node1:27017'],
+          me: 'node1:27017',
+        };
+
+        const rateIp = '203.0.113.21';
+        let sawOk = 0;
+        for (let i = 0; i < 30; i += 1) {
+          const r = await getDbHealth(makeHelloReq(rateIp, superJwt));
+          if (r.status === 200) sawOk += 1;
+        }
+        const preLimitHelloCalls = helloCommandCallCount;
+        const limitedRes = await getDbHealth(makeHelloReq(rateIp, superJwt));
+        const limitedJson = (await limitedRes.json()) as Record<string, unknown>;
+
+        assert(
+          sawOk === 30 &&
+            limitedRes.status === 429 &&
+            limitedRes.headers.get('cache-control') === 'no-store, private' &&
+            limitedJson.status === 'rate_limited' &&
+            helloCommandCallCount === preLimitHelloCalls,
+          'Hello Diagnostic: Pre-Auth Rate Limit Enforces 429 on ?hello=1 Without Executing hello',
+          `ok=${sawOk}, 429status=${limitedRes.status}, helloCallsAfterLimit=${helloCommandCallCount - preLimitHelloCalls}`
+        );
+      }
+    } finally {
+      sessionTraceCallback = null;
+      Date.now = origDateNow;
+      mongooseInst.connect = origConnect;
+      if (origReadyDesc) {
+        Object.defineProperty(mongooseInst.connection, 'readyState', origReadyDesc);
+      }
+      if (origDbDesc) {
+        Object.defineProperty(mongooseInst.connection, 'db', origDbDesc);
+      }
+      (User as unknown as Record<string, unknown>).findById = origUserFindById;
+      auditMockSession = null;
+      getServerSessionCallCount = 0;
+      if (origNodeEnv !== undefined) mutableEnv.NODE_ENV = origNodeEnv;
+      else delete mutableEnv.NODE_ENV;
+      if (origMongoUri !== undefined) mutableEnv.MONGODB_URI = origMongoUri;
+      else delete mutableEnv.MONGODB_URI;
+      if (origMongoDbName !== undefined) mutableEnv.MONGODB_DB_NAME = origMongoDbName;
+      else delete mutableEnv.MONGODB_DB_NAME;
+      if (origNextAuthSecret !== undefined) mutableEnv.NEXTAUTH_SECRET = origNextAuthSecret;
+      else delete mutableEnv.NEXTAUTH_SECRET;
     }
   }
 

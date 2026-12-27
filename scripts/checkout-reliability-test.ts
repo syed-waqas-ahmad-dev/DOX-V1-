@@ -225,7 +225,9 @@ async function runTests() {
     mutableEnv.NODE_ENV = 'production';
     mutableEnv.MONGODB_URI = 'mongodb+srv://user:secretpass@cluster0.invalid.mongodb.net/ox';
     delete mutableEnv.ALLOW_OFFLINE_MOCK_AUTH;
+    let healthConnectCalls = 0;
     mongoose.connect = (async () => {
+      healthConnectCalls += 1;
       throw new Error('Replica set unreachable');
     }) as unknown as typeof mongoose.connect;
 
@@ -234,17 +236,40 @@ async function runTests() {
       'canUseMockDatabase() returns false in production with MONGODB_URI set'
     );
 
-    const healthRes = await healthGET();
-    const healthJson = (await healthRes.json()) as {
-      status: string;
-      readyState: number;
-      connectionError: string | null;
-    };
+    const healthRes = await healthGET(new NextRequest('http://localhost:3000/api/db/health'));
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert(
-      healthJson.status !== 'connected' && healthJson.connectionError === 'Database connection unavailable',
-      '/api/db/health does not report false-positive connected when connectToDatabase returns null',
-      `status=${healthJson.status}`
+      healthRes.status === 200 &&
+        healthConnectCalls === 0 &&
+        healthJson.status !== 'connected' &&
+        healthJson.connectionError === 'Database connection unavailable' &&
+        !('host' in healthJson) &&
+        !('database' in healthJson) &&
+        !('activeCollections' in healthJson) &&
+        !('registeredModels' in healthJson) &&
+        !('readyState' in healthJson),
+      '/api/db/health headerless cold public check reports passive disconnected state with 0 mongoose.connect() calls',
+      `status=${String(healthJson.status)}, connectCalls=${healthConnectCalls}`
     );
+
+    const coldReqRes = await healthGET(
+      new NextRequest('http://localhost:3000/api/db/health', {
+        headers: { 'x-forwarded-for': '203.0.113.10' },
+      })
+    );
+    const coldReqJson = (await coldReqRes.json()) as Record<string, unknown>;
+    assert(
+      coldReqRes.status === 200 &&
+        healthConnectCalls === 0 &&
+        coldReqJson.status === 'disconnected' &&
+        coldReqJson.connectionError === 'Database connection unavailable',
+      '/api/db/health forwarded-IP unauthenticated NextRequest cold check makes 0 mongoose.connect() calls',
+      `status=${String(coldReqJson.status)}, connectCalls=${healthConnectCalls}`
+    );
+
+    mongoose.connect = (async () => {
+      throw new Error('Replica set unreachable');
+    }) as unknown as typeof mongoose.connect;
 
     const prodOrderFail = await createOrder({
       items: [
@@ -887,6 +912,34 @@ async function runTests() {
           e11000RecoveryRes.data.order._id.toString() === validOrderRes.data.order._id.toString(),
         'E11000 duplicate idempotencyKey race recovers existing owner order safely'
       );
+
+      // Warm connection passive public health check (readyState === 1, unauthenticated)
+      let warmHealthConnectCalls = 0;
+      const prevConnect = mongoose.connect;
+      mongoose.connect = (async () => {
+        warmHealthConnectCalls += 1;
+        return mongoose;
+      }) as unknown as typeof mongoose.connect;
+      try {
+        const warmHealthRes = await healthGET(
+          new NextRequest('http://localhost:3000/api/db/health')
+        );
+        const warmHealthJson = (await warmHealthRes.json()) as Record<string, unknown>;
+        assert(
+          warmHealthRes.status === 200 &&
+            warmHealthConnectCalls === 0 &&
+            warmHealthJson.status === 'connected' &&
+            warmHealthJson.connectionError === null &&
+            !('host' in warmHealthJson) &&
+            !('database' in warmHealthJson) &&
+            !('activeCollections' in warmHealthJson) &&
+            !('registeredModels' in warmHealthJson),
+          '/api/db/health warm public check passively reports connected with 0 mongoose.connect() calls and no topology leakage',
+          `status=${String(warmHealthJson.status)}, connectCalls=${warmHealthConnectCalls}`
+        );
+      } finally {
+        mongoose.connect = prevConnect;
+      }
     } finally {
       if (origReadyDesc) {
         Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);

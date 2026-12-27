@@ -6,10 +6,13 @@ import { Department } from '@/types';
  * Runtime consumer alignment:
  * - products:read, products:write, products:delete, stock:update -> actions/product.actions.ts
  * - orders:read, orders:update_status -> actions/order.actions.ts
- * - delivery:view, delivery:partners, delivery:dispatch, delivery:settle -> actions/delivery.actions.ts
+ * - delivery:view, delivery:partners, delivery:dispatch -> actions/delivery.actions.ts
  * - returns:read -> actions/return.actions.ts
  *
  * Backward-compatibility retention:
+ * - delivery:settle:
+ *   Retained ONLY in ADMIN_PERMISSIONS for legacy stored records; excluded from DEPARTMENT_PERMISSIONS
+ *   and DEFAULT_MANAGER_PERMISSIONS. Financial mutations require verifyElevatedAdminAuth() (SUPER_ADMIN/ADMIN).
  * - orders:assign_courier, returns:write, delivery:read, delivery:write:
  *   Retained so existing stored Manager documents in MongoDB remain valid.
  * - marketing:manage, finance:view_reports:
@@ -49,7 +52,6 @@ export const DEPARTMENT_PERMISSIONS: Record<Department, AdminPermission[]> = {
     'delivery:view',
     'delivery:partners',
     'delivery:dispatch',
-    'delivery:settle', // Allowed but NOT default
     'delivery:read',   // Legacy compatibility
     'delivery:write',  // Legacy compatibility
   ],
@@ -57,7 +59,7 @@ export const DEPARTMENT_PERMISSIONS: Record<Department, AdminPermission[]> = {
 
 /**
  * Default permissions assigned when a Manager is provisioned.
- * delivery:settle is explicitly excluded from defaults.
+ * delivery:settle is prohibited for managers and excluded from both department and default sets.
  */
 export const DEFAULT_MANAGER_PERMISSIONS: Record<Department, AdminPermission[]> = {
   [Department.INVENTORY]: ['products:read'],

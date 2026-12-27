@@ -755,6 +755,7 @@ async function runMatrix() {
   const { DeliveryAssignment } = await import('../models/DeliveryAssignment');
   const { DeliveryPartner } = await import('../models/DeliveryPartner');
   const { DeliveryLog } = await import('../models/DeliveryLog');
+  const { RiderLedgerEntry } = await import('../models/RiderLedgerEntry');
   const { Product } = await import('../models/Product');
   const { Category } = await import('../models/Category');
   const { ReturnRequest } = await import('../models/ReturnRequest');
@@ -843,10 +844,13 @@ async function runMatrix() {
   const origNotifInsertMany = Notification.insertMany;
   const origPartnerFindById = DeliveryPartner.findById;
   const origPartnerFindOne = DeliveryPartner.findOne;
+  const origPartnerCreate = DeliveryPartner.create;
   const origPartnerUpdate = DeliveryPartner.findByIdAndUpdate;
   const origAssignFind = DeliveryAssignment.find;
   const origAssignFindById = DeliveryAssignment.findById;
   const origLogCreate = DeliveryLog.create;
+  const origLedgerFindOne = RiderLedgerEntry.findOne;
+  const origLedgerCreate = RiderLedgerEntry.create;
   const origProdCount = Product.countDocuments;
   const origCatCount = Category.countDocuments;
   const origReturnFindOne = ReturnRequest.findOne;
@@ -1274,8 +1278,14 @@ async function runMatrix() {
       return doc;
     };
 
-    (DeliveryPartner as unknown as Record<string, unknown>).findById = (id: string) =>
-      makeChainQuery(String(id) === IDS.partnerId ? buildPartnerDoc() : null);
+    const syntheticCreatedPartners = new Map<string, Record<string, unknown>>();
+    const syntheticLedgerEntries: Array<Record<string, unknown>> = [];
+
+    (DeliveryPartner as unknown as Record<string, unknown>).findById = (id: string) => {
+      const idStr = String(id);
+      if (idStr === IDS.partnerId) return makeChainQuery(buildPartnerDoc());
+      return makeChainQuery(syntheticCreatedPartners.get(idStr) ?? null);
+    };
     (DeliveryPartner as unknown as Record<string, unknown>).findOne = (filter: Record<string, unknown> = {}) => {
       const idFilter = filter._id;
       const matchesId =
@@ -1292,15 +1302,63 @@ async function runMatrix() {
       }
       return makeChainQuery(null);
     };
-    (DeliveryPartner as unknown as Record<string, unknown>).create = async (doc: Record<string, unknown>) => {
-      const createdId = new Types.ObjectId();
-      const created = { _id: createdId, tokenVersion: 0, ...doc };
-      return {
-        ...created,
-        toObject: () => ({ ...created }),
+    (DeliveryPartner as unknown as Record<string, unknown>).create = async (
+      input: Record<string, unknown> | Array<Record<string, unknown>>
+    ) => {
+      const wrapOne = (doc: Record<string, unknown>) => {
+        const createdId = new Types.ObjectId();
+        const created: Record<string, unknown> = {
+          _id: createdId,
+          walletBalance: 0,
+          codCollectedBalance: 0,
+          tokenVersion: 0,
+          isDeleted: false,
+          ...doc,
+        };
+        const wrapped = {
+          ...created,
+          toObject: () => ({ ...created }),
+        };
+        syntheticCreatedPartners.set(createdId.toString(), wrapped);
+        return wrapped;
       };
+      return Array.isArray(input) ? input.map((d) => wrapOne(d)) : wrapOne(input);
     };
     (DeliveryPartner as unknown as Record<string, unknown>).findByIdAndUpdate = async () => ({ _id: IDS.partnerId });
+
+    (RiderLedgerEntry as unknown as Record<string, unknown>).findOne = (
+      filter: Record<string, unknown> = {}
+    ) => {
+      const found = syntheticLedgerEntries.find((entry) => {
+        if (filter.partnerId !== undefined && String(entry.partnerId) !== String(filter.partnerId)) return false;
+        if (filter.bucket !== undefined && entry.bucket !== filter.bucket) return false;
+        const entryTypeFilter = filter.entryType;
+        if (entryTypeFilter && typeof entryTypeFilter === 'object' && '$ne' in (entryTypeFilter as Record<string, unknown>)) {
+          if (entry.entryType === (entryTypeFilter as Record<string, unknown>).$ne) return false;
+        } else if (entryTypeFilter !== undefined && entry.entryType !== entryTypeFilter) {
+          return false;
+        }
+        return true;
+      });
+      return makeChainQuery(found ?? null);
+    };
+    (RiderLedgerEntry as unknown as Record<string, unknown>).create = async (
+      input: Record<string, unknown> | Array<Record<string, unknown>>
+    ) => {
+      const wrapLedger = (doc: Record<string, unknown>) => {
+        const created: Record<string, unknown> = {
+          _id: new Types.ObjectId(),
+          createdAt: new Date(),
+          ...doc,
+        };
+        syntheticLedgerEntries.push(created);
+        return {
+          ...created,
+          toObject: () => ({ ...created }),
+        };
+      };
+      return Array.isArray(input) ? input.map((d) => wrapLedger(d)) : wrapLedger(input);
+    };
 
     const mockAssignmentDoc = {
       _id: new Types.ObjectId(IDS.assignmentId),
@@ -1509,7 +1567,9 @@ async function runMatrix() {
     const custBalAfterProdStandalone = syntheticUsers.get(IDS.customer)!.walletBalance;
     assert(
       prodStandaloneWalletRes.success === false &&
-        prodStandaloneWalletRes.error === 'An unexpected error occurred. Please try again.' &&
+        prodStandaloneWalletRes.error ===
+          'Transaction service unavailable. Financial operation was not applied; please retry when the database replica set is available.' &&
+        !/SINGLE|STANDALONE|27017|mongodb|10\.|127\./i.test(prodStandaloneWalletRes.error) &&
         custBalAfterProdStandalone === custBalBeforeProdStandalone,
       'adminAdjustWallet refuses standalone fallback in NODE_ENV=production without modifying wallet balance or leaking internal transaction errors'
     );
@@ -2609,24 +2669,38 @@ async function runMatrix() {
       let storedFleetPartner: Record<string, unknown> | null = null;
       try {
         (DeliveryPartner as unknown as Record<string, unknown>).create = async (
-          doc: Record<string, unknown>
+          input: Record<string, unknown> | Array<Record<string, unknown>>
         ) => {
-          passedRawPassword = String(doc.password || '');
-          // Simulate models/DeliveryPartner.ts pre('save') single bcrypt hash
-          const hashed = await bcryptHashFn(passedRawPassword, 10);
-          const newId = new Types.ObjectId();
-          createdPartnerId = newId.toString();
-          storedFleetPartner = {
-            _id: newId,
-            ...doc,
-            password: hashed,
-            tokenVersion: 0,
-            status: DeliveryPartnerStatus.ACTIVE,
-            isDeleted: false,
-            comparePassword: async (cand: string) => bcryptCompareFn(cand, hashed),
-            toObject: () => ({ ...storedFleetPartner }),
+          const wrapFleetDoc = async (doc: Record<string, unknown>) => {
+            passedRawPassword = String(doc.password || '');
+            // Simulate models/DeliveryPartner.ts pre('save') single bcrypt hash
+            const hashed = await bcryptHashFn(passedRawPassword, 10);
+            const newId = new Types.ObjectId();
+            createdPartnerId = newId.toString();
+            const createdDoc: Record<string, unknown> = {
+              _id: newId,
+              walletBalance: 0,
+              codCollectedBalance: 0,
+              ...doc,
+              password: hashed,
+              tokenVersion: 0,
+              status: DeliveryPartnerStatus.ACTIVE,
+              isDeleted: false,
+              comparePassword: async (cand: string) => bcryptCompareFn(cand, hashed),
+              toObject: () => ({ ...createdDoc }),
+            };
+            storedFleetPartner = createdDoc;
+            syntheticCreatedPartners.set(createdPartnerId, createdDoc);
+            return createdDoc;
           };
-          return storedFleetPartner;
+          if (Array.isArray(input)) {
+            const results: Array<Record<string, unknown>> = [];
+            for (const item of input) {
+              results.push(await wrapFleetDoc(item));
+            }
+            return results;
+          }
+          return wrapFleetDoc(input);
         };
         (DeliveryPartner as unknown as Record<string, unknown>).findOne = (
           filter: Record<string, unknown> = {}
@@ -3380,14 +3454,19 @@ async function runMatrix() {
 
     const { AppError, handleActionError } = await import('../lib/error-handler');
     const appErrResult = handleActionError(new AppError('Promotional coupon usage limit has been reached.', { coupon: ['Limit reached'] }));
-    const rawErrResult = handleActionError(new Error('MongoServerError: E11000 internal replica host 10.0.0.5 detail'));
+    const rawDupErrResult = handleActionError(new Error('MongoServerError: E11000 internal replica host 10.0.0.5 detail'));
+    const rawGenericErrResult = handleActionError(new Error('Internal replica host 10.0.0.5 connection reset detail'));
     assert(
       appErrResult.success === false &&
         appErrResult.error === 'Promotional coupon usage limit has been reached.' &&
         appErrResult.fieldErrors?.coupon?.[0] === 'Limit reached' &&
-        rawErrResult.success === false &&
-        rawErrResult.error === 'An unexpected error occurred. Please try again.',
-      'handleActionError exposes only AppError/ZodError details and sanitizes internal Error messages'
+        rawDupErrResult.success === false &&
+        rawDupErrResult.error === 'Duplicate record conflict. Operation was safely rejected.' &&
+        !/E11000|10\.0\.0\.5|MongoServerError|internal replica host/i.test(rawDupErrResult.error) &&
+        rawGenericErrResult.success === false &&
+        rawGenericErrResult.error === 'An unexpected error occurred. Please try again.' &&
+        !/10\.0\.0\.5|internal replica host/i.test(rawGenericErrResult.error),
+      'handleActionError exposes only AppError/ZodError details, returns sanitized conflict message for E11000, and sanitizes generic internal Error messages'
     );
 
     const throwingHeaders = {
@@ -4528,10 +4607,13 @@ async function runMatrix() {
     (Notification as unknown as Record<string, unknown>).insertMany = origNotifInsertMany;
     (DeliveryPartner as unknown as Record<string, unknown>).findById = origPartnerFindById;
     (DeliveryPartner as unknown as Record<string, unknown>).findOne = origPartnerFindOne;
+    (DeliveryPartner as unknown as Record<string, unknown>).create = origPartnerCreate;
     (DeliveryPartner as unknown as Record<string, unknown>).findByIdAndUpdate = origPartnerUpdate;
     (DeliveryAssignment as unknown as Record<string, unknown>).find = origAssignFind;
     (DeliveryAssignment as unknown as Record<string, unknown>).findById = origAssignFindById;
     (DeliveryLog as unknown as Record<string, unknown>).create = origLogCreate;
+    (RiderLedgerEntry as unknown as Record<string, unknown>).findOne = origLedgerFindOne;
+    (RiderLedgerEntry as unknown as Record<string, unknown>).create = origLedgerCreate;
     (Product as unknown as Record<string, unknown>).countDocuments = origProdCount;
     (Category as unknown as Record<string, unknown>).countDocuments = origCatCount;
     (ReturnRequest as unknown as Record<string, unknown>).findOne = origReturnFindOne;

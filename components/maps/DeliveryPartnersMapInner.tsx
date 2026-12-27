@@ -3,7 +3,7 @@
 /**
  * @file components/maps/DeliveryPartnersMapInner.tsx
  * @description Leaflet + OpenStreetMap Live Fleet Radar for Admin.
- * Displays all active delivery partner locations with green status dots, bike badges, and COD summaries.
+ * Displays all active delivery partner locations with green status dots and bike badges.
  * 100% Free - Zero Google Maps API keys or billing.
  * Strict TypeScript: ZERO `any`.
  */
@@ -12,18 +12,16 @@ import React, { useMemo } from 'react';
 import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Phone, Bike, ShieldCheck, MapPin, Wallet, PackageCheck } from 'lucide-react';
-import { formatPKR } from '@/lib/formatters/currency';
 import { resolveCityCoordinates, isValidCoordinatePair } from '@/lib/cities';
-import type { IDeliveryPartner } from '@/types';
+import type { DeliveryPartnerOperationalDTO } from '@/types';
 
 interface DeliveryPartnersMapInnerProps {
-  partners: IDeliveryPartner[];
+  partners: DeliveryPartnerOperationalDTO[];
   selectedCity?: string;
-  onSelectPartner?: (partner: IDeliveryPartner) => void;
+  onSelectPartner?: (partner: DeliveryPartnerOperationalDTO) => void;
 }
 
-function getGpsFreshnessInfo(partner: IDeliveryPartner): {
+function getGpsFreshnessInfo(partner: DeliveryPartnerOperationalDTO): {
   isFallback: boolean;
   label: string;
   badgeClass: string;
@@ -175,12 +173,6 @@ export default function DeliveryPartnersMapInner({
                     <div className="flex justify-between">
                       <span className="text-neutral-500">Total Deliveries:</span>
                       <span className="font-bold text-neutral-900">{partner.totalDeliveries}</span>
-                    </div>
-                    <div className="flex justify-between border-t pt-1">
-                      <span className="text-neutral-500 font-bold">COD in Hand:</span>
-                      <span className="font-bold text-amber-700 font-mono">
-                        {formatPKR(partner.codCollectedBalance || 0)}
-                      </span>
                     </div>
                   </div>
 

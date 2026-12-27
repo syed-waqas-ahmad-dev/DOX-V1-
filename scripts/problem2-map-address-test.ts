@@ -35,17 +35,13 @@ import {
 import { Order } from '../models/Order';
 import { DeliveryAssignment } from '../models/DeliveryAssignment';
 import { MockDb } from '../lib/db/mock-store';
+import Module from 'node:module';
 import {
   DeliveryPartnerStatus,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
 } from '../types';
-import { createOrder, trackOrder } from '../actions/order.actions';
-import {
-  assignOrderToPartner,
-  getActiveRidersForCity,
-} from '../actions/delivery.actions';
 
 let totalTests = 0;
 let passedTests = 0;
@@ -65,11 +61,31 @@ function assert(condition: boolean, testName: string, detail?: string) {
 }
 
 async function runProblem2Tests() {
+  // Shim `server-only` before dynamically importing server actions referencing server-only services
+  const moduleRuntime = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const origModuleLoad = moduleRuntime._load;
+  moduleRuntime._load = function patchedProblem2Load(
+    request: string,
+    parent: unknown,
+    isMain: boolean
+  ): unknown {
+    if (request === 'server-only') {
+      return {};
+    }
+    return origModuleLoad.call(this, request, parent, isMain);
+  };
+
+  try {
   // Ensure CLI run uses MockDb safely without touching any remote DB
   delete process.env.MONGODB_URI;
   delete process.env.MONGODB_DB_NAME;
   (process.env as Record<string, string | undefined>).NODE_ENV = 'test';
   process.env.ALLOW_OFFLINE_MOCK_AUTH = 'true';
+
+  const { createOrder, trackOrder } = await import('../actions/order.actions');
+  const { assignOrderToPartner, getActiveRidersForCity } = await import('../actions/delivery.actions');
 
   console.log('\n======================================================================');
   console.log('BAJAUR OX SHOES — PROBLEM 2 DELIVERY MAP & ADDRESS VERIFICATION SUITE');
@@ -558,6 +574,9 @@ async function runProblem2Tests() {
 
   if (failedTests > 0) {
     process.exit(1);
+  }
+  } finally {
+    moduleRuntime._load = origModuleLoad;
   }
 }
 

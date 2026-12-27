@@ -17,6 +17,41 @@ export class AppError extends Error {
   }
 }
 
+interface DuplicateKeyErrorLike {
+  code?: number;
+  message?: string;
+  keyPattern?: Record<string, unknown>;
+}
+
+function getDuplicateKeyMessage(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null;
+  const candidate = error as DuplicateKeyErrorLike;
+  const msg = typeof candidate.message === 'string' ? candidate.message : '';
+  const isDup = candidate.code === 11000 || msg.includes('E11000');
+  if (!isDup) return null;
+
+  const keyPattern = candidate.keyPattern ?? {};
+  if (
+    ('partnerId' in keyPattern && 'bucket' in keyPattern) ||
+    msg.includes('partner_bucket_opening_unique')
+  ) {
+    return 'An opening balance entry already exists for this rider and bucket.';
+  }
+  if ('reversesEntryId' in keyPattern || msg.includes('reverses_entry_unique') || msg.includes('reversesEntryId')) {
+    return 'This ledger entry has already been reversed.';
+  }
+  if ('idempotencyKey' in keyPattern || msg.includes('partner_idempotency_unique') || msg.includes('idempotencyKey')) {
+    return 'Duplicate request detected: this idempotency key has already been processed.';
+  }
+  if (
+    msg.includes('assignment_delivery_commission_unique') ||
+    msg.includes('assignment_cod_collected_unique')
+  ) {
+    return 'Delivery ledger entries have already been recorded for this assignment.';
+  }
+  return 'Duplicate record conflict. Operation was safely rejected.';
+}
+
 export function handleActionError<T = never>(error: unknown): ActionResult<T> {
   if (error instanceof ZodError) {
     const fieldErrors: Record<string, string[]> = {};
@@ -32,6 +67,17 @@ export function handleActionError<T = never>(error: unknown): ActionResult<T> {
 
   if (error instanceof AppError) {
     return errorResponse<T>(error.message, error.fieldErrors);
+  }
+
+  if (error instanceof Error && error.name === 'TransactionUnavailableError') {
+    return errorResponse<T>(
+      'Transaction service unavailable. Financial operation was not applied; please retry when the database replica set is available.'
+    );
+  }
+
+  const dupMessage = getDuplicateKeyMessage(error);
+  if (dupMessage) {
+    return errorResponse<T>(dupMessage);
   }
 
   console.error('[ActionError] Unhandled internal error:', error);

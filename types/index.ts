@@ -878,6 +878,50 @@ export interface IDeliveryPartner {
   updatedAt: Date | string;
 }
 
+/**
+ * Operational Delivery Partner DTO returned for non-elevated roles (e.g., DELIVERY MANAGER)
+ * and UI/map components that must never access financial balances or auth metadata.
+ * Explicitly omits password, tokenVersion, walletBalance, and codCollectedBalance.
+ */
+export interface DeliveryPartnerOperationalDTO {
+  _id: string;
+  name: string;
+  phone: string;
+  cnic: string;
+  bikeNumber: string;
+  area: string;
+  city: string;
+  status: DeliveryPartnerStatus;
+  role?: 'rider' | 'partner' | string;
+  currentLoad?: number;
+  totalDeliveries: number;
+  rating: number;
+  photo: string;
+  currentLat?: number;
+  currentLng?: number;
+  lastLocationUpdate?: string;
+  isDeleted: boolean;
+  createdByAdminId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Elevated Delivery Partner DTO returned exclusively to SUPER_ADMIN / ADMIN callers
+ * and the authenticated rider's own terminal session (excludes password and tokenVersion).
+ */
+export interface DeliveryPartnerElevatedDTO extends DeliveryPartnerOperationalDTO {
+  walletBalance: number;
+  codCollectedBalance: number;
+}
+
+/**
+ * Role-scoped Delivery Partner client record supporting optional financial balances
+ * populated strictly for authorized SUPER_ADMIN / ADMIN callers and omitted for MANAGER.
+ */
+export type DeliveryPartnerClientRecord = DeliveryPartnerOperationalDTO &
+  Partial<Pick<DeliveryPartnerElevatedDTO, 'walletBalance' | 'codCollectedBalance'>>;
+
 export interface IDeliveryAssignment {
   _id: Types.ObjectId | string;
   orderId: Types.ObjectId | string;
@@ -918,6 +962,154 @@ export interface IDeliveryLog {
   note?: string;
   photoUrl?: string;
   createdAt: Date | string;
+}
+
+export enum RiderLedgerBucket {
+  WALLET = 'wallet',
+  COD = 'cod',
+}
+
+export enum RiderLedgerEntryType {
+  OPENING_BALANCE = 'opening_balance',
+  DELIVERY_COMMISSION = 'delivery_commission',
+  ADMIN_ADJUSTMENT_CREDIT = 'admin_adjustment_credit',
+  ADMIN_ADJUSTMENT_DEBIT = 'admin_adjustment_debit',
+  COD_COLLECTED = 'cod_collected',
+  COD_OFFICE_SETTLEMENT = 'cod_office_settlement',
+  REVERSAL = 'reversal',
+}
+
+export enum RiderLedgerDirection {
+  CREDIT = 'credit',
+  DEBIT = 'debit',
+  INCREASE = 'increase',
+  DECREASE = 'decrease',
+  OPENING = 'opening',
+}
+
+export enum RiderLedgerActorType {
+  ADMIN = 'admin',
+  MANAGER = 'manager',
+  RIDER = 'rider',
+  SYSTEM = 'system',
+}
+
+export interface IRiderLedgerMetadata {
+  expectedBalance?: number;
+  cutoverBatchId?: string;
+}
+
+export interface IRiderLedgerEntry {
+  _id: Types.ObjectId | string;
+  partnerId: Types.ObjectId | string;
+  bucket: RiderLedgerBucket;
+  entryType: RiderLedgerEntryType;
+  direction: RiderLedgerDirection;
+  amount: number;
+  signedDelta: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  assignmentId?: Types.ObjectId | string;
+  orderId?: Types.ObjectId | string;
+  orderNumber?: string;
+  actorType: RiderLedgerActorType;
+  actorId: string;
+  actorName?: string;
+  note?: string;
+  idempotencyKey: string;
+  reversesEntryId?: Types.ObjectId | string;
+  metadata?: IRiderLedgerMetadata;
+  createdAt: Date | string;
+}
+
+export interface RiderLedgerActorInput {
+  actorType: RiderLedgerActorType;
+  actorId: string;
+  actorName?: string;
+}
+
+export interface SettleRiderCodInput {
+  partnerId: string;
+  amountReceived: number;
+  idempotencyKey: string;
+  note?: string;
+  actor: RiderLedgerActorInput;
+}
+
+export interface AdjustRiderWalletInput {
+  partnerId: string;
+  delta: number;
+  idempotencyKey: string;
+  note?: string;
+  actor: RiderLedgerActorInput;
+}
+
+export interface RecordDeliveryCompletionLedgerInput {
+  partnerId: string;
+  assignmentId: string;
+  orderId: string;
+  orderNumber: string;
+  commissionAmount: number;
+  codAmount: number;
+  actor: RiderLedgerActorInput;
+}
+
+export interface ReverseRiderLedgerEntryInput {
+  originalEntryId: string;
+  idempotencyKey: string;
+  note?: string;
+  actor: RiderLedgerActorInput;
+}
+
+export interface RecordOpeningBalanceInput {
+  partnerId: string;
+  bucket: RiderLedgerBucket;
+  cutoverBatchId: string;
+  note?: string;
+  actor: RiderLedgerActorInput;
+}
+
+export interface OpeningBalanceCutoverResult {
+  status: 'created' | 'already_exists' | 'skipped_negative';
+  bucket: RiderLedgerBucket;
+  actualBalance: number;
+  entry?: IRiderLedgerEntry;
+  manualReviewReason?: string;
+}
+
+export type RiderLedgerReconciliationStatus = 'PASS' | 'FAIL' | 'UNINITIALIZED';
+
+export interface RiderLedgerBucketReconciliation {
+  status: RiderLedgerReconciliationStatus;
+  reason?: string;
+  liveBalance: number;
+  ledgerBalance: number;
+  openingBalance: number;
+  signedDeltaSum: number;
+  drift: number;
+  balanced: boolean;
+  entryCount: number;
+  hasOpeningBalance: boolean;
+  openingEntryCount: number;
+}
+
+export interface ReconcileRiderLedgerResult {
+  partnerId: string;
+  wallet: RiderLedgerBucketReconciliation;
+  cod: RiderLedgerBucketReconciliation;
+}
+
+export interface GetRiderLedgerEntriesInput {
+  partnerId: string;
+  bucket?: RiderLedgerBucket;
+  limit?: number;
+  offset?: number;
+}
+
+export interface RiderLedgerCallerContext {
+  actorType: RiderLedgerActorType;
+  actorId: string;
+  partnerId?: string;
 }
 
 export interface CreateDeliveryPartnerInput {

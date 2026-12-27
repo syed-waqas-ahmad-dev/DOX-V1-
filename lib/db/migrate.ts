@@ -453,7 +453,223 @@ export const migrationRegistry: MigrationStep[] = [
       await executeStep006(true);
     },
   },
+  /* ==========================================================================
+     Step 007 README — Rider Ledger Unique, Partial & Reporting Indexes
+     ==========================================================================
+     Additive only: never drops/renames indexes and never deletes/alters records.
+     No destructive down() handler is registered.
+
+     Always pass NODE_ENV=production so lib/db/connect.ts keeps autoIndex: false
+     during dry-runs and explicit migrations:
+       1. Dry-run (read-only conflict & compound duplicate checks; no writes):
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=007_create_rider_ledger_indexes --dry-run
+       2. Apply Step 007 only:
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=007_create_rider_ledger_indexes
+     ========================================================================== */
+  {
+    name: '007_create_rider_ledger_indexes',
+    description:
+      'Verify and create unique, partial, and reporting indexes for rider_ledger_entries (additive only; no drops or data mutations)',
+    up: async () => {
+      await executeStep007(false);
+    },
+    dryRun: async () => {
+      await executeStep007(true);
+    },
+  },
 ];
+
+interface CompoundUniqueCheckSpec {
+  indexName: string;
+  match?: Record<string, unknown>;
+  groupId: Record<string, string>;
+}
+
+async function executeStep007(dryRun: boolean): Promise<void> {
+  const collectionName = 'rider_ledger_entries';
+  const { RiderLedgerEntry } = await import('@/models/RiderLedgerEntry');
+
+  // 1. Inspect existing indexes (treat non-existent collection / NamespaceNotFound code 26 as empty)
+  let existingIndexes: RawMongoIndexInfo[] = [];
+  try {
+    existingIndexes = (await RiderLedgerEntry.collection.indexes()) as RawMongoIndexInfo[];
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    const isNamespaceMissing =
+      details.code === 26 ||
+      details.codeName === 'NamespaceNotFound' ||
+      details.message.includes('ns does not exist');
+    if (!isNamespaceMissing) {
+      throw new Error(
+        `[${collectionName}] Failed to inspect existing indexes: ${details.message}`
+      );
+    }
+    existingIndexes = [];
+  }
+
+  // 2. Compare existing indexes against expected schema indexes for key/option conflicts
+  const expectedSpecs = RiderLedgerEntry.schema.indexes();
+  for (const [expectedKey, expectedOpts] of expectedSpecs) {
+    const expectedName =
+      typeof expectedOpts.name === 'string' && expectedOpts.name.trim()
+        ? expectedOpts.name
+        : buildDefaultIndexName(expectedKey);
+
+    for (const existing of existingIndexes) {
+      if (existing.name === '_id_') continue;
+
+      const sameKeys = indexKeysEqual(existing.key, expectedKey);
+      const sameName = existing.name === expectedName;
+
+      if (sameKeys) {
+        const mismatchReasons: string[] = [];
+        if (Boolean(existing.unique) !== Boolean(expectedOpts.unique)) {
+          mismatchReasons.push(
+            `unique (existing=${Boolean(existing.unique)}, expected=${Boolean(expectedOpts.unique)})`
+          );
+        }
+        if (Boolean(existing.sparse) !== Boolean(expectedOpts.sparse)) {
+          mismatchReasons.push(
+            `sparse (existing=${Boolean(existing.sparse)}, expected=${Boolean(expectedOpts.sparse)})`
+          );
+        }
+        const existingExpire =
+          typeof existing.expireAfterSeconds === 'number' ? existing.expireAfterSeconds : undefined;
+        const expectedExpire =
+          typeof expectedOpts.expireAfterSeconds === 'number'
+            ? expectedOpts.expireAfterSeconds
+            : undefined;
+        if (existingExpire !== expectedExpire) {
+          mismatchReasons.push(
+            `expireAfterSeconds (existing=${String(existingExpire)}, expected=${String(expectedExpire)})`
+          );
+        }
+        if (
+          stableJson(existing.partialFilterExpression ?? null) !==
+          stableJson(expectedOpts.partialFilterExpression ?? null)
+        ) {
+          mismatchReasons.push('partialFilterExpression differs');
+        }
+        if (
+          typeof expectedOpts.name === 'string' &&
+          expectedOpts.name.trim() &&
+          existing.name !== expectedOpts.name
+        ) {
+          mismatchReasons.push(
+            `name (existing=${String(existing.name)}, expected=${expectedOpts.name})`
+          );
+        }
+
+        if (mismatchReasons.length > 0) {
+          throw new Error(
+            `[IndexOptionsConflict] Collection "${collectionName}" index "${String(existing.name || expectedName)}" on ${JSON.stringify(expectedKey)} conflicts with expected schema options: ${mismatchReasons.join('; ')}. Inspect and resolve manually without data loss before retrying.`
+          );
+        }
+      } else if (sameName) {
+        throw new Error(
+          `[IndexKeySpecsConflict] Collection "${collectionName}" already has index named "${expectedName}" on ${JSON.stringify(existing.key)} instead of expected ${JSON.stringify(expectedKey)}. Inspect and resolve manually before retrying.`
+        );
+      }
+    }
+  }
+
+  // 3. Read-only compound duplicate pre-checks matching each unique index's exact partial filter
+  const uniqueChecks: CompoundUniqueCheckSpec[] = [
+    {
+      indexName: 'partner_idempotency_unique',
+      groupId: { partnerId: '$partnerId', idempotencyKey: '$idempotencyKey' },
+    },
+    {
+      indexName: 'assignment_delivery_commission_unique',
+      match: {
+        assignmentId: { $type: 'objectId' },
+        entryType: 'delivery_commission',
+      },
+      groupId: { assignmentId: '$assignmentId', entryType: '$entryType' },
+    },
+    {
+      indexName: 'assignment_cod_collected_unique',
+      match: {
+        assignmentId: { $type: 'objectId' },
+        entryType: 'cod_collected',
+      },
+      groupId: { entryType: '$entryType', assignmentId: '$assignmentId' },
+    },
+    {
+      indexName: 'reverses_entry_unique',
+      match: {
+        reversesEntryId: { $type: 'objectId' },
+        entryType: 'reversal',
+      },
+      groupId: { reversesEntryId: '$reversesEntryId' },
+    },
+    {
+      indexName: 'partner_bucket_opening_unique',
+      match: {
+        entryType: 'opening_balance',
+      },
+      groupId: { partnerId: '$partnerId', bucket: '$bucket' },
+    },
+  ];
+
+  for (const check of uniqueChecks) {
+    const pipeline: PipelineStage[] = [
+      ...(check.match ? [{ $match: check.match }] : []),
+      { $group: { _id: check.groupId, count: { $sum: 1 } } },
+      { $match: { count: { $gt: 1 } } },
+      { $limit: 5 },
+    ];
+
+    const duplicates = await RiderLedgerEntry.aggregate<{ _id: unknown; count: number }>(pipeline);
+    if (duplicates.length > 0) {
+      throw new Error(
+        `Cannot create unique index "${check.indexName}" on ${collectionName}: found ${duplicates.length}+ duplicate group(s) (sample key=${JSON.stringify(duplicates[0]?._id)}). Resolve duplicates manually before retrying; no documents were deleted or modified.`
+      );
+    }
+  }
+
+  if (dryRun) {
+    const missingNames = expectedSpecs
+      .map(([k, o]) =>
+        typeof o.name === 'string' && o.name.trim() ? o.name : buildDefaultIndexName(k)
+      )
+      .filter((expectedName, idx) => {
+        const [expectedKey] = expectedSpecs[idx];
+        return !existingIndexes.some(
+          (ex) => ex.name === expectedName || indexKeysEqual(ex.key, expectedKey)
+        );
+      });
+    console.log(
+      `[dry-run][007] ${collectionName}: existing=${existingIndexes.length}, duplicateGroups=0, pendingCreate=${missingNames.length > 0 ? missingNames.join(', ') : 'none'}`
+    );
+    return;
+  }
+
+  // 4. Create indexes additively using standard createIndexes() (no drops, no renames)
+  try {
+    await RiderLedgerEntry.createIndexes();
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    if (details.code === 11000 || details.message.includes('E11000')) {
+      throw new Error(
+        `Duplicate key error (E11000) creating unique index on ${collectionName}: ${details.message}. Resolve duplicate documents manually; no documents were deleted.`
+      );
+    }
+    if (
+      details.code === 85 ||
+      details.code === 86 ||
+      details.codeName === 'IndexOptionsConflict' ||
+      details.codeName === 'IndexKeySpecsConflict' ||
+      details.message.includes('IndexOptionsConflict') ||
+      details.message.includes('IndexKeySpecsConflict')
+    ) {
+      throw new Error(
+        `Index conflict (${details.codeName || details.code || 'IndexOptionsConflict'}) on ${collectionName}: ${details.message}. Inspect db.${collectionName}.getIndexes() before retrying.`
+      );
+    }
+    throw new Error(`[${collectionName}] createIndexes() failed: ${details.message}`);
+  }
+}
 
 /**
  * Migration execution options

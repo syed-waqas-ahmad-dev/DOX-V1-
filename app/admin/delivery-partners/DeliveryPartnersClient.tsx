@@ -6,10 +6,8 @@
  * 100% Free Stack (MongoDB, Leaflet + OpenStreetMap, Haversine routing).
  * Features:
  *  - Partner Management CRUD (Create, Edit, Soft Delete, Deactivate)
- *  - Live Radar Map on OpenStreetMap with green status dots & COD tracking
+ *  - Live Radar Map on OpenStreetMap with green status dots
  *  - Order Assignment & Dispatch Engine with Haversine distance
- *  - Office COD Reconciliation & Settlement ("Mark as Received in Office")
- *  - Rider Wallet Adjustment & Commission Credits
  *  - Delivery History, Proof Photo Viewer & Performance Metrics
  * Strict TypeScript: ZERO `any`.
  */
@@ -21,9 +19,7 @@ import { Logo } from '@/components/layout/Logo';
 import { DeliveryPartnersMap } from '@/components/maps/DeliveryPartnersMap';
 import {
   getAllDeliveryPartners,
-  updateDeliveryPartner,
   deleteDeliveryPartner,
-  markCodReceivedInOffice,
   getAllDeliveryAssignments,
   assignOrderToPartner,
   reassignOrder,
@@ -38,7 +34,8 @@ import { DELIVERY_PARTNER_CITIES } from '@/lib/constants';
 import {
   DeliveryPartnerStatus,
   DeliveryAssignmentStatus,
-  type IDeliveryPartner,
+  type DeliveryPartnerClientRecord,
+  type DeliveryPartnerOperationalDTO,
   type IDeliveryAssignment,
   type IOrder,
 } from '@/types';
@@ -56,8 +53,6 @@ import {
   AlertCircle,
   Clock,
   ArrowLeft,
-  DollarSign,
-  Wallet,
   Navigation,
   Edit2,
   Trash2,
@@ -160,9 +155,9 @@ async function parseDeliveryPartnerApiResponse(
 }
 
 export default function AdminDeliveryPartnersPage() {
-  const [activeTab, setActiveTab] = useState<'partners' | 'map' | 'assignments' | 'cod'>('partners');
+  const [activeTab, setActiveTab] = useState<'partners' | 'map' | 'assignments'>('partners');
   const [loading, setLoading] = useState(true);
-  const [partners, setPartners] = useState<IDeliveryPartner[]>([]);
+  const [partners, setPartners] = useState<DeliveryPartnerClientRecord[]>([]);
   const [assignments, setAssignments] = useState<IDeliveryAssignment[]>([]);
   const [pendingOrders, setPendingOrders] = useState<IOrder[]>([]);
   const [selectedCity, setSelectedCity] = useState<string>('all');
@@ -177,17 +172,18 @@ export default function AdminDeliveryPartnersPage() {
     deliveredCount: 0,
     outForDeliveryCount: 0,
     failedCount: 0,
-    totalCodInTransit: 0,
   });
 
   // Modal States
   const [showAddPartnerModal, setShowAddPartnerModal] = useState(false);
-  const [editingPartner, setEditingPartner] = useState<IDeliveryPartner | null>(null);
+  const [editingPartner, setEditingPartner] = useState<
+    (DeliveryPartnerOperationalDTO & { password?: string }) | null
+  >(null);
   const [assigningOrder, setAssigningOrder] = useState<IOrder | null>(null);
-  const [candidateRiders, setCandidateRiders] = useState<Array<IDeliveryPartner & { distanceKm?: number }>>([]);
+  const [candidateRiders, setCandidateRiders] = useState<
+    Array<DeliveryPartnerOperationalDTO & { distanceKm?: number }>
+  >([]);
   const [reassigningAssignment, setReassigningAssignment] = useState<IDeliveryAssignment | null>(null);
-  const [adjustingWalletPartner, setAdjustingWalletPartner] = useState<IDeliveryPartner | null>(null);
-  const [walletAmount, setWalletAmount] = useState<number>(500);
 
   // Form State for New Partner
   const [newPartner, setNewPartner] = useState({
@@ -260,7 +256,16 @@ export default function AdminDeliveryPartnersPage() {
 
       if (pRes.success && pRes.data) setPartners(pRes.data);
       if (aRes.success && aRes.data) setAssignments(aRes.data);
-      if (mRes.success && mRes.data) setMetrics(mRes.data);
+      if (mRes.success && mRes.data) {
+        setMetrics({
+          totalPartners: mRes.data.totalPartners,
+          activePartners: mRes.data.activePartners,
+          totalAssignments: mRes.data.totalAssignments,
+          deliveredCount: mRes.data.deliveredCount,
+          outForDeliveryCount: mRes.data.outForDeliveryCount,
+          failedCount: mRes.data.failedCount,
+        });
+      }
 
       if (oRes.success && oRes.data) {
         // Find unassigned orders
@@ -290,7 +295,16 @@ export default function AdminDeliveryPartnersPage() {
         if (!active) return;
         if (pRes.success && pRes.data) setPartners(pRes.data);
         if (aRes.success && aRes.data) setAssignments(aRes.data);
-        if (mRes.success && mRes.data) setMetrics(mRes.data);
+        if (mRes.success && mRes.data) {
+          setMetrics({
+            totalPartners: mRes.data.totalPartners,
+            activePartners: mRes.data.activePartners,
+            totalAssignments: mRes.data.totalAssignments,
+            deliveredCount: mRes.data.deliveredCount,
+            outForDeliveryCount: mRes.data.outForDeliveryCount,
+            failedCount: mRes.data.failedCount,
+          });
+        }
 
         if (oRes.success && oRes.data) {
           const assignmentsList = aRes.success && aRes.data ? aRes.data : [];
@@ -413,7 +427,7 @@ export default function AdminDeliveryPartnersPage() {
     }
   };
 
-  const openEditPartnerModal = (partner: IDeliveryPartner) => {
+  const openEditPartnerModal = (partner: DeliveryPartnerOperationalDTO) => {
     setEditSelectedRiderPhoto(null);
     replaceEditPreviewUrl(null);
     setEditPhotoRemoved(false);
@@ -675,17 +689,6 @@ export default function AdminDeliveryPartnersPage() {
     }
   };
 
-  // COD Cash Settlement
-  const handleCollectCod = async (partnerId: string, partnerName: string) => {
-    const res = await markCodReceivedInOffice(partnerId);
-    if (res.success) {
-      showFeedback('success', `COD received from ${partnerName}! Balance settled in office.`);
-      loadData();
-    } else {
-      showFeedback('error', res.error || 'Failed to mark received.');
-    }
-  };
-
   // Open Assign Modal
   const handleOpenAssignModal = async (order: IOrder) => {
     setAssigningOrder(order);
@@ -756,22 +759,6 @@ export default function AdminDeliveryPartnersPage() {
     }
   };
 
-  // Wallet adjustment
-  const handleAdjustWallet = async () => {
-    if (!adjustingWalletPartner) return;
-    const res = await updateDeliveryPartner({
-      id: adjustingWalletPartner._id.toString(),
-      walletDelta: walletAmount,
-    });
-    if (res.success) {
-      showFeedback('success', `Wallet updated by PKR ${walletAmount}.`);
-      setAdjustingWalletPartner(null);
-      loadData();
-    } else {
-      showFeedback('error', res.error || 'Failed to adjust wallet.');
-    }
-  };
-
   const filteredPartners = partners.filter((p) => {
     const matchesSearch =
       p.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -797,7 +784,7 @@ export default function AdminDeliveryPartnersPage() {
             Private Fleet Command
           </span>
           <span className="hidden md:inline text-xs text-neutral-400">
-            {metrics.activePartners} Active Riders · {metrics.deliveredCount} Delivered Today · {formatPKR(metrics.totalCodInTransit)} COD in Hand
+            {metrics.activePartners} Active Riders · {metrics.deliveredCount} Delivered Today
           </span>
         </div>
 
@@ -838,7 +825,7 @@ export default function AdminDeliveryPartnersPage() {
               <span>Delivery Partner Fleet & Dispatch</span>
             </h1>
             <p className="text-xs sm:text-sm text-neutral-400 max-w-2xl">
-              Admin-controlled internal courier fleet. Create delivery riders, assign COD orders with Haversine distance calculations, monitor riders live on OpenStreetMap, and reconcile cash in hand.
+              Admin-controlled internal courier fleet. Create delivery riders, assign orders with Haversine distance calculations, and monitor riders live on OpenStreetMap.
             </p>
           </div>
 
@@ -895,11 +882,11 @@ export default function AdminDeliveryPartnersPage() {
 
           <div className="p-5 rounded-2xl bg-neutral-900 border border-neutral-800 space-y-1">
             <div className="flex items-center justify-between text-neutral-400 text-xs">
-              <span>COD in Transit</span>
-              <Wallet className="h-4 w-4 text-amber-400" />
+              <span>Out for Delivery</span>
+              <Navigation className="h-4 w-4 text-amber-400" />
             </div>
-            <div className="text-2xl font-black text-amber-400">{formatPKR(metrics.totalCodInTransit)}</div>
-            <div className="text-[11px] text-neutral-500">Collected by riders today</div>
+            <div className="text-2xl font-black text-amber-400">{metrics.outForDeliveryCount} Orders</div>
+            <div className="text-[11px] text-neutral-500">Failed: {metrics.failedCount}</div>
           </div>
 
           <div className="p-5 rounded-2xl bg-neutral-900 border border-neutral-800 space-y-1">
@@ -958,18 +945,6 @@ export default function AdminDeliveryPartnersPage() {
             >
               <Package className="h-3.5 w-3.5" />
               <span>Dispatch & Assignments ({assignments.length})</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('cod')}
-              className={`px-4 py-2 rounded-xl transition-all flex items-center gap-1.5 ${
-                activeTab === 'cod'
-                  ? 'bg-neutral-800 text-white shadow-sm'
-                  : 'text-neutral-400 hover:text-white'
-              }`}
-            >
-              <DollarSign className="h-3.5 w-3.5 text-amber-400" />
-              <span>COD Office Settlement</span>
             </button>
           </div>
 
@@ -1074,14 +1049,6 @@ export default function AdminDeliveryPartnersPage() {
                         <span className="text-neutral-500 font-bold">Total Deliveries:</span>
                         <span className="font-bold text-white">{partner.totalDeliveries}</span>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-neutral-500 font-bold">Wallet Balance:</span>
-                        <span className="font-bold text-emerald-400 font-mono">{formatPKR(partner.walletBalance || 0)}</span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-neutral-500 font-bold">COD Cash in Hand:</span>
-                        <span className="font-bold text-amber-400 font-mono">{formatPKR(partner.codCollectedBalance || 0)}</span>
-                      </div>
                     </div>
                   </div>
 
@@ -1095,22 +1062,6 @@ export default function AdminDeliveryPartnersPage() {
                       >
                         <Edit2 className="h-3.5 w-3.5" />
                       </button>
-                      <button
-                        onClick={() => setAdjustingWalletPartner(partner)}
-                        className="px-2.5 py-1.5 bg-neutral-800 hover:bg-neutral-700 rounded-xl text-emerald-400 text-xs font-bold transition-colors"
-                        title="Adjust Wallet"
-                      >
-                        Wallet ±
-                      </button>
-                      {partner.codCollectedBalance > 0 && (
-                        <button
-                          onClick={() => handleCollectCod(partner._id.toString(), partner.name)}
-                          className="px-2.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 text-amber-400 rounded-xl text-xs font-bold transition-colors"
-                          title="Mark COD Cash Received in Office"
-                        >
-                          Settle COD
-                        </button>
-                      )}
                     </div>
 
                     <button
@@ -1139,7 +1090,7 @@ export default function AdminDeliveryPartnersPage() {
                 <span className="text-neutral-500">• Centered on {selectedCity === 'all' ? 'Pakistan' : selectedCity}</span>
               </div>
               <span className="text-neutral-400 text-[11px]">
-                Showing active riders with live green status dots & COD tracking
+                Showing active riders with live green status dots
               </span>
             </div>
 
@@ -1325,58 +1276,6 @@ export default function AdminDeliveryPartnersPage() {
           </div>
         )}
 
-        {/* TAB 4: COD OFFICE SETTLEMENT */}
-        {activeTab === 'cod' && (
-          <div className="space-y-6">
-            <div className="p-6 rounded-3xl bg-neutral-900 border border-neutral-800 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-              <div>
-                <h3 className="text-lg font-black uppercase text-white">COD Cash Reconciliation & Handover</h3>
-                <p className="text-xs text-neutral-400 mt-0.5">
-                  When riders return to the office at end of shift, verify their physical cash and mark as received.
-                </p>
-              </div>
-              <div className="text-right">
-                <span className="text-xs text-neutral-500 uppercase font-bold block">Total Cash in Rider Pockets</span>
-                <span className="text-2xl font-black text-amber-400 font-mono">{formatPKR(metrics.totalCodInTransit)}</span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {partners
-                .filter((p) => (p.codCollectedBalance || 0) > 0)
-                .map((partner) => (
-                  <div
-                    key={partner._id.toString()}
-                    className="p-6 rounded-3xl bg-neutral-900 border border-amber-500/30 space-y-4 shadow-md flex flex-col justify-between"
-                  >
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold text-sm text-white">🛵 {partner.name}</span>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400">
-                          {partner.city}
-                        </span>
-                      </div>
-                      <div className="text-xs text-neutral-400 font-mono">{partner.phone} · Bike: {partner.bikeNumber}</div>
-                      <div className="p-4 rounded-2xl bg-neutral-950 border border-neutral-800 text-center space-y-1">
-                        <span className="text-[11px] text-neutral-500 uppercase font-bold">Unsettled COD Cash</span>
-                        <div className="text-2xl font-black text-amber-400 font-mono">
-                          {formatPKR(partner.codCollectedBalance || 0)}
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      onClick={() => handleCollectCod(partner._id.toString(), partner.name)}
-                      className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-black text-xs uppercase tracking-wider transition-colors shadow-md flex items-center justify-center gap-1.5"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>Mark Cash Received in Office</span>
-                    </button>
-                  </div>
-                ))}
-            </div>
-          </div>
-        )}
       </main>
 
       {/* MODAL 1: ADD DELIVERY PARTNER */}
@@ -1691,49 +1590,6 @@ export default function AdminDeliveryPartnersPage() {
                   </div>
                 ))}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL 4: ADJUST WALLET */}
-      {adjustingWalletPartner && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-neutral-900 border border-neutral-800 rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl animate-in zoom-in-95">
-            <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
-              <h3 className="text-sm font-black uppercase text-white">
-                Adjust Wallet: {adjustingWalletPartner.name}
-              </h3>
-              <button onClick={() => setAdjustingWalletPartner(null)} className="text-neutral-400 hover:text-white">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between text-neutral-400">
-                <span>Current Balance:</span>
-                <span className="font-mono font-bold text-emerald-400">
-                  {formatPKR(adjustingWalletPartner.walletBalance || 0)}
-                </span>
-              </div>
-
-              <div className="space-y-1 pt-2">
-                <label className="font-bold text-neutral-300">Adjustment Amount (PKR)</label>
-                <input
-                  type="number"
-                  value={walletAmount}
-                  onChange={(e) => setWalletAmount(Number(e.target.value))}
-                  className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3.5 py-2 text-white font-mono focus:outline-none focus:border-amber-400"
-                />
-                <span className="text-[10px] text-neutral-500">Positive adds funds, negative deducts.</span>
-              </div>
-            </div>
-
-            <button
-              onClick={handleAdjustWallet}
-              className="w-full py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-black font-black text-xs uppercase tracking-wider transition-colors"
-            >
-              Update Wallet
-            </button>
           </div>
         </div>
       )}

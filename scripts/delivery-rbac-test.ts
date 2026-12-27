@@ -42,7 +42,7 @@ try {
 import fs from 'fs';
 import path from 'path';
 import Module from 'module';
-import { UserRole, DeliveryAssignmentStatus, DeliveryPartnerStatus, PaymentStatus } from '../types';
+import { UserRole, DeliveryAssignmentStatus, DeliveryPartnerStatus, OrderStatus, PaymentStatus } from '../types';
 import { isElevatedAdminRole } from '../lib/auth-guard';
 import { signRiderPayload, verifyRiderToken, getRiderSessionSecret, RIDER_COOKIE_NAME } from '../lib/rider-auth';
 import { MockDb } from '../lib/db/mock-store';
@@ -57,6 +57,9 @@ moduleRuntime._load = function patchedModuleLoad(
   parent: unknown,
   isMain: boolean
 ): unknown {
+  if (request === 'server-only') {
+    return {};
+  }
   if (request === 'next/headers') {
     return {
       cookies: async () => ({
@@ -577,6 +580,7 @@ async function runDeliverySecurityTests() {
   const gpsOrder1 = MockDb.createOrder({
     orderNumber: 'OX-GPS-001',
     totalAmount: 1500,
+    status: OrderStatus.OUT_FOR_DELIVERY,
     paymentStatus: PaymentStatus.PENDING,
   });
 
@@ -694,6 +698,7 @@ async function runDeliverySecurityTests() {
   const gpsOrder2 = MockDb.createOrder({
     orderNumber: 'OX-GPS-002',
     totalAmount: 2000,
+    status: OrderStatus.OUT_FOR_DELIVERY,
     paymentStatus: PaymentStatus.PENDING,
   });
   const gpsAssignment2 = MockDb.createDeliveryAssignment({
@@ -719,6 +724,7 @@ async function runDeliverySecurityTests() {
   const gpsOrder3 = MockDb.createOrder({
     orderNumber: 'OX-GPS-003',
     totalAmount: 1800,
+    status: OrderStatus.OUT_FOR_DELIVERY,
     paymentStatus: PaymentStatus.PENDING,
   });
   const gpsAssignment3 = MockDb.createDeliveryAssignment({

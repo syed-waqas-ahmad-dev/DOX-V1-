@@ -68,7 +68,7 @@ import {
   type IProduct,
   type ICoupon,
   type IBanner,
-  type IDeliveryPartner,
+  type DeliveryPartnerOperationalDTO,
   type IDeliveryAssignment,
 } from '@/types';
 import {
@@ -219,7 +219,9 @@ export default function AdminDashboardClient({
   // Delivery Fleet & Rider Assignment States
   const [deliveryAssignments, setDeliveryAssignments] = useState<IDeliveryAssignment[]>([]);
   const [assigningOrder, setAssigningOrder] = useState<IOrder | null>(null);
-  const [candidateRiders, setCandidateRiders] = useState<Array<IDeliveryPartner & { distanceKm?: number }>>([]);
+  const [candidateRiders, setCandidateRiders] = useState<
+    Array<DeliveryPartnerOperationalDTO & { distanceKm?: number }>
+  >([]);
   const [uploading, setUploading] = useState(false);
   const [preview, setPreview] = useState('');
   const [candidateRidersLoading, setCandidateRidersLoading] = useState<boolean>(false);
@@ -1256,6 +1258,21 @@ export default function AdminDashboardClient({
                     Directory
                   </span>
                 </Link>
+
+                {isElevatedAdmin && (
+                  <Link
+                    href="/admin/rider-ledger"
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all text-neutral-300 hover:bg-neutral-800/60 hover:text-white"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <ShieldCheck className="h-4 w-4 text-sky-400" />
+                      <span>Rider Ledger</span>
+                    </div>
+                    <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                      Finance
+                    </span>
+                  </Link>
+                )}
 
                 <Link
                   href="/delivery"

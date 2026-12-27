@@ -8,13 +8,18 @@
  */
 
 import { Types } from 'mongoose';
-import { connectToDatabase } from '@/lib/db/connect';
+import { connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { Order } from '@/models/Order';
 import { DeliveryPartner } from '@/models/DeliveryPartner';
-import { DeliveryPartnerStatus } from '@/types';
+import { DeliveryPartnerStatus, UserRole } from '@/types';
 import { verifySuperAdminAuth, verifyDeliveryAdminAuth } from '@/lib/auth-guard';
 import { validateRiderPassword } from '@/lib/rider-auth';
 import { handleActionError } from '@/lib/error-handler';
+import {
+  createDeliveryPartnerWithLedger,
+  isPhoneDuplicateKeyError,
+  normalizeRiderPhone,
+} from '@/lib/services/rider-registration.service';
 
 /**
  * Assigns an order to a rider with delivery:dispatch permission and city matching verification.
@@ -98,7 +103,7 @@ export async function createRiderBySuperAdmin(data: {
 }): Promise<{ success: boolean; error?: string }> {
   try {
     const auth = await verifySuperAdminAuth();
-    if (!auth.authorized) {
+    if (!auth.authorized || !auth.userId || auth.role !== UserRole.SUPER_ADMIN) {
       return { success: false, error: auth.error || 'Unauthorized' };
     }
 
@@ -111,32 +116,53 @@ export async function createRiderBySuperAdmin(data: {
       return { success: false, error: passwordCheck.error };
     }
 
-    await connectToDatabase();
-
-    const cleanPhone = data.phone.trim();
-    const existing = await DeliveryPartner.findOne({ phone: cleanPhone });
-    if (existing) {
-      return { success: false, error: 'Phone number already registered' };
+    const cleanPhone = normalizeRiderPhone(data.phone);
+    if (!cleanPhone || cleanPhone.length < 10) {
+      return { success: false, error: 'Please provide a valid phone number.' };
     }
 
-    await DeliveryPartner.create({
-      name: data.name.trim(),
-      phone: cleanPhone,
-      password: passwordCheck.trimmed,
-      city: data.city.trim(),
-      cnic: '00000-0000000-0',
-      bikeNumber: 'N/A',
-      area: data.city.trim(),
-      status: DeliveryPartnerStatus.ACTIVE,
-      role: 'rider',
-      currentLoad: 0,
-      totalDeliveries: 0,
-      isDeleted: false,
-      createdByAdminId: auth.userId || 'super_admin',
+    await connectToDatabase();
+
+    if (!isDatabaseConnected()) {
+      return {
+        success: false,
+        error: 'Database connection unavailable. Cannot register delivery partner.',
+      };
+    }
+
+    // Soft-deleted phone numbers remain reserved under the global unique phone index.
+    const existing = await DeliveryPartner.findOne({ phone: cleanPhone });
+    if (existing) {
+      return { success: false, error: 'Phone number already registered (active or deactivated).' };
+    }
+
+    await createDeliveryPartnerWithLedger({
+      partnerData: {
+        name: data.name.trim(),
+        phone: cleanPhone,
+        password: passwordCheck.trimmed,
+        city: data.city.trim(),
+        cnic: '00000-0000000-0',
+        bikeNumber: 'N/A',
+        area: data.city.trim(),
+        role: 'rider',
+        currentLoad: 0,
+        totalDeliveries: 0,
+      },
+      actorContext: {
+        userId: auth.userId,
+        role: auth.role,
+      },
     });
 
     return { success: true };
   } catch (error: unknown) {
+    if (isPhoneDuplicateKeyError(error)) {
+      return {
+        success: false,
+        error: 'Phone number already registered (active or deactivated).',
+      };
+    }
     const handled = handleActionError(error);
     return {
       success: false,

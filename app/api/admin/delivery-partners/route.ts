@@ -2,13 +2,17 @@ import { NextRequest, NextResponse } from 'next/server';
 import { Types } from 'mongoose';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { verifyDeliveryAdminAuth } from '@/lib/auth-guard';
+import {
+  isElevatedAdminRole,
+  verifyDeliveryAdminAuth,
+  verifyDepartmentAuth,
+} from '@/lib/auth-guard';
 import { apiErrorResponse } from '@/lib/api-error';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { DeliveryPartner } from '@/models/DeliveryPartner';
 import { MockDb } from '@/lib/db/mock-store';
 import { resolveCityCoordinates } from '@/lib/cities';
-import { DeliveryPartnerStatus } from '@/types';
+import { DeliveryPartnerStatus, Department } from '@/types';
 import {
   DEFAULT_DELIVERY_PARTNER_PHOTO,
   DELIVERY_PARTNER_PHOTO_MAX_SIZE_BYTES,
@@ -22,6 +26,12 @@ import {
   uploadRiderPhotoBufferToCloudinary,
 } from '@/lib/delivery-partner-upload.server';
 import { validateRiderPassword } from '@/lib/rider-auth';
+import {
+  createDeliveryPartnerWithLedger,
+  isPhoneDuplicateKeyError,
+  isTransactionUnavailableError,
+  normalizeRiderPhone,
+} from '@/lib/services/rider-registration.service';
 
 /**
  * @file app/api/admin/delivery-partners/route.ts
@@ -46,6 +56,66 @@ function normalizePhone(phone: string): string {
 function getStringField(formData: FormData, key: string): string {
   const value = formData.get(key);
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function toPlainIsoValue(value: unknown): string | undefined {
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  return undefined;
+}
+
+function serializeDeliveryPartnerApiResponse(
+  rawInput: unknown,
+  includeFinancials: boolean
+): Record<string, unknown> {
+  const raw = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
+  const rawId = raw._id;
+  const serializedId =
+    rawId != null && typeof (rawId as { toString?: () => string }).toString === 'function'
+      ? (rawId as { toString: () => string }).toString()
+      : String(rawId ?? '');
+
+  const dto: Record<string, unknown> = {
+    _id: serializedId,
+    name: typeof raw.name === 'string' ? raw.name : '',
+    phone: typeof raw.phone === 'string' ? raw.phone : '',
+    cnic: typeof raw.cnic === 'string' ? raw.cnic : '',
+    bikeNumber: typeof raw.bikeNumber === 'string' ? raw.bikeNumber : '',
+    area: typeof raw.area === 'string' ? raw.area : '',
+    city: typeof raw.city === 'string' ? raw.city : '',
+    status: raw.status,
+    totalDeliveries: typeof raw.totalDeliveries === 'number' ? raw.totalDeliveries : 0,
+    rating: typeof raw.rating === 'number' ? raw.rating : 5.0,
+    photo: typeof raw.photo === 'string' ? raw.photo : '',
+    isDeleted: Boolean(raw.isDeleted),
+    createdAt: toPlainIsoValue(raw.createdAt) ?? '',
+    updatedAt: toPlainIsoValue(raw.updatedAt) ?? '',
+  };
+
+  if (typeof raw.role === 'string') dto.role = raw.role;
+  if (typeof raw.currentLoad === 'number') dto.currentLoad = raw.currentLoad;
+  if (typeof raw.currentLat === 'number') dto.currentLat = raw.currentLat;
+  if (typeof raw.currentLng === 'number') dto.currentLng = raw.currentLng;
+  const lastLocationUpdate = toPlainIsoValue(raw.lastLocationUpdate);
+  if (lastLocationUpdate !== undefined) dto.lastLocationUpdate = lastLocationUpdate;
+  if (typeof raw.createdByAdminId === 'string') dto.createdByAdminId = raw.createdByAdminId;
+
+  if (includeFinancials) {
+    dto.walletBalance =
+      typeof raw.walletBalance === 'number' && Number.isFinite(raw.walletBalance)
+        ? raw.walletBalance
+        : 0;
+    dto.codCollectedBalance =
+      typeof raw.codCollectedBalance === 'number' && Number.isFinite(raw.codCollectedBalance)
+        ? raw.codCollectedBalance
+        : 0;
+  }
+
+  return dto;
 }
 
 function isReadableFileEntry(
@@ -363,9 +433,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2. Enforce existing delivery partner management RBAC
-    const adminAuth = await verifyDeliveryAdminAuth('delivery:partners');
-    if (!adminAuth.authorized) {
+    // 2. Enforce existing delivery partner management RBAC with live DB role resolution
+    const adminAuth = await verifyDepartmentAuth({
+      requiredDepartment: Department.DELIVERY,
+      requiredPermission: 'delivery:partners',
+    });
+    if (!adminAuth.authorized || !adminAuth.userId || !adminAuth.role) {
       return NextResponse.json(
         {
           success: false,
@@ -428,7 +501,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const cleanPhone = normalizePhone(rawPhone);
+    const cleanPhone = normalizeRiderPhone(rawPhone);
     if (!cleanPhone || cleanPhone.length < 10) {
       return NextResponse.json(
         { success: false, error: 'Please provide a valid phone number.' },
@@ -467,10 +540,14 @@ export async function POST(req: NextRequest) {
 
     // Check duplicate phone BEFORE uploading to Cloudinary to avoid unnecessary uploads
     if (dbReady) {
-      const existing = await DeliveryPartner.findOne({ phone: cleanPhone, isDeleted: false }).lean();
+      // Soft-deleted phone numbers remain reserved under the global unique phone index.
+      const existing = await DeliveryPartner.findOne({ phone: cleanPhone }).lean();
       if (existing) {
         return NextResponse.json(
-          { success: false, error: `A delivery partner with phone ${cleanPhone} already exists.` },
+          {
+            success: false,
+            error: `A delivery partner with phone ${cleanPhone} already exists (active or deactivated).`,
+          },
           { status: 409 }
         );
       }
@@ -536,7 +613,7 @@ export async function POST(req: NextRequest) {
               currentLng: coords[1] + (Math.random() - 0.5) * 0.05,
             }
           : {}),
-        createdByAdminId: adminAuth.adminId || 'super-admin',
+        createdByAdminId: adminAuth.userId,
       });
 
       if (uploadedAsset) {
@@ -552,36 +629,47 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const safeMock = { ...newMock };
-      delete safeMock.password;
+      const includeFinancials = isElevatedAdminRole(adminAuth.role);
       return NextResponse.json(
         {
           success: true,
-          data: safeMock,
-          message: `Delivery Partner ${newMock.name} created successfully.`,
+          data: serializeDeliveryPartnerApiResponse(newMock, includeFinancials),
+          message: `Delivery Partner ${newMock.name} created in offline mock mode (no ledger entries created).`,
         },
         { status: 201 }
       );
     }
 
-    const partner = await DeliveryPartner.create({
-      name,
-      phone: cleanPhone,
-      cnic,
-      bikeNumber: bikeNumber.toUpperCase(),
-      password,
-      area,
-      city,
-      photo: photoUrlToSave,
-      ...(coords
-        ? {
-            currentLat: coords[0] + (Math.random() - 0.5) * 0.05,
-            currentLng: coords[1] + (Math.random() - 0.5) * 0.05,
-            lastLocationUpdate: new Date(),
-          }
-        : {}),
-      status: DeliveryPartnerStatus.ACTIVE,
-      createdByAdminId: adminAuth.adminId || 'super-admin',
+    const trustedDisplayName =
+      typeof session.user.name === 'string' && session.user.name.trim()
+        ? session.user.name
+        : typeof session.user.email === 'string'
+          ? session.user.email
+          : null;
+
+    const { partner } = await createDeliveryPartnerWithLedger({
+      partnerData: {
+        name,
+        phone: cleanPhone,
+        cnic,
+        bikeNumber: bikeNumber.toUpperCase(),
+        password: passwordCheck.trimmed,
+        area,
+        city,
+        photo: photoUrlToSave,
+        ...(coords
+          ? {
+              currentLat: coords[0] + (Math.random() - 0.5) * 0.05,
+              currentLng: coords[1] + (Math.random() - 0.5) * 0.05,
+              lastLocationUpdate: new Date(),
+            }
+          : {}),
+      },
+      actorContext: {
+        userId: adminAuth.userId,
+        role: adminAuth.role,
+        displayName: trustedDisplayName,
+      },
     });
 
     if (uploadedAsset) {
@@ -597,13 +685,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
     const partnerObj = partner.toObject();
-    delete partnerObj.password;
 
     return NextResponse.json(
       {
         success: true,
-        data: JSON.parse(JSON.stringify(partnerObj)),
+        data: serializeDeliveryPartnerApiResponse(partnerObj, includeFinancials),
         message: `Delivery partner ${partner.name} registered.`,
       },
       { status: 201 }
@@ -625,10 +713,24 @@ export async function POST(req: NextRequest) {
       })
     );
 
-    if (isDuplicateKeyError(error)) {
+    if (isPhoneDuplicateKeyError(error) || isDuplicateKeyError(error)) {
       return NextResponse.json(
-        { success: false, error: 'A delivery partner with this phone number already exists.' },
+        {
+          success: false,
+          error: 'A delivery partner with this phone number already exists (active or deactivated).',
+        },
         { status: 409 }
+      );
+    }
+
+    if (isTransactionUnavailableError(error)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'Transaction service unavailable. Delivery partner was not registered; please retry when the database replica set is available.',
+        },
+        { status: 503 }
       );
     }
 
@@ -669,6 +771,7 @@ export async function PATCH(req: NextRequest) {
         { status: 403 }
       );
     }
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
 
     // 3. Parse multipart/form-data
     const contentType = req.headers.get('content-type') || '';
@@ -830,11 +933,9 @@ export async function PATCH(req: NextRequest) {
         }
       }
 
-      const safeMock = { ...updatedMock };
-      delete safeMock.password;
       return NextResponse.json({
         success: true,
-        data: safeMock,
+        data: serializeDeliveryPartnerApiResponse(updatedMock, includeFinancials),
         message: 'Delivery partner updated successfully.',
       });
     }
@@ -940,11 +1041,10 @@ export async function PATCH(req: NextRequest) {
     }
 
     const partnerObj = partner.toObject();
-    delete partnerObj.password;
 
     return NextResponse.json({
       success: true,
-      data: JSON.parse(JSON.stringify(partnerObj)),
+      data: serializeDeliveryPartnerApiResponse(partnerObj, includeFinancials),
       message: 'Delivery partner updated.',
     });
   } catch (error: unknown) {

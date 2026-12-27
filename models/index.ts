@@ -27,6 +27,7 @@ export * from './DeliveryPartner';
 export * from './DeliveryAssignment';
 export * from './DeliveryLog';
 export * from './WalletTransaction';
+export * from './RiderLedgerEntry';
 export * from './AboutPage';
 export * from './GalleryItem';
 export * from './OtpVerification';

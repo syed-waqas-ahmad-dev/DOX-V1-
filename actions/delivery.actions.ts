@@ -18,7 +18,11 @@ import {
   DeliveryAssignmentStatus,
   OrderStatus,
   PaymentStatus,
-  type IDeliveryPartner,
+  RiderLedgerActorType,
+  UserRole,
+  type DeliveryPartnerOperationalDTO,
+  type DeliveryPartnerElevatedDTO,
+  type DeliveryPartnerClientRecord,
   type IDeliveryAssignment,
   type IDeliveryLog,
   type IDeliveryCoordinates,
@@ -26,6 +30,7 @@ import {
   type UpdateDeliveryPartnerInput,
   type AssignOrderInput,
   type UpdateAssignmentStatusInput,
+  type RiderLedgerActorInput,
 } from '@/types';
 import {
   resolveCityCoordinates,
@@ -35,14 +40,26 @@ import {
 } from '@/lib/cities';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
 import { AppError, handleActionError } from '@/lib/error-handler';
-import mongoose, { Types } from 'mongoose';
+import { Types } from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { cookies, headers } from 'next/headers';
-import { verifyDepartmentAuth, verifyDeliveryAdminAuth } from '@/lib/auth-guard';
+import {
+  isElevatedAdminRole,
+  verifyDepartmentAuth,
+  verifyDeliveryAdminAuth,
+  verifyElevatedAdminAuth,
+} from '@/lib/auth-guard';
 import { Department } from '@/types';
 import { escapeRegex, sanitizeSafeLinkUrl } from '@/lib/sanitize';
 import { completeReferralInternal } from '@/lib/services/referral.service';
 import { extractClientIp, rateLimit } from '@/lib/rate-limit';
+import {
+  createDeliveryPartnerWithLedger,
+  isPhoneDuplicateKeyError,
+  normalizeRiderPhone,
+} from '@/lib/services/rider-registration.service';
+import { recordDeliveryCompletionEntries } from '@/lib/services/rider-ledger.service';
+import { executeWithOptionalTransaction } from '@/lib/services/wallet.service';
 
 declare module '@/types' {
   interface IOrder {
@@ -232,16 +249,103 @@ function normalizePhone(p: string): string {
    PARTNER CRUD (ADMIN ONLY - ELEVATED ROLES REQUIRED)
    ========================================================================== */
 
+export type {
+  DeliveryPartnerOperationalDTO,
+  DeliveryPartnerElevatedDTO,
+  DeliveryPartnerClientRecord,
+} from '@/types';
+
+const MANAGER_PARTNER_SELECT_PROJECTION =
+  '-password -tokenVersion -walletBalance -codCollectedBalance';
+const ADMIN_PARTNER_SELECT_PROJECTION = '-password -tokenVersion';
+
+function toPlainIsoValue(value: unknown): string | undefined {
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  return undefined;
+}
+
+function serializeDeliveryPartnerDto(
+  rawInput: unknown,
+  includeFinancials: true
+): DeliveryPartnerElevatedDTO;
+function serializeDeliveryPartnerDto(
+  rawInput: unknown,
+  includeFinancials: false
+): DeliveryPartnerOperationalDTO;
+function serializeDeliveryPartnerDto(
+  rawInput: unknown,
+  includeFinancials: boolean
+): DeliveryPartnerClientRecord;
+function serializeDeliveryPartnerDto(
+  rawInput: unknown,
+  includeFinancials: boolean
+): DeliveryPartnerClientRecord {
+  const raw = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
+  const rawId = raw._id;
+  const serializedId =
+    rawId != null && typeof (rawId as { toString?: () => string }).toString === 'function'
+      ? (rawId as { toString: () => string }).toString()
+      : String(rawId ?? '');
+
+  const baseDto: DeliveryPartnerOperationalDTO = {
+    _id: serializedId,
+    name: typeof raw.name === 'string' ? raw.name : '',
+    phone: typeof raw.phone === 'string' ? raw.phone : '',
+    cnic: typeof raw.cnic === 'string' ? raw.cnic : '',
+    bikeNumber: typeof raw.bikeNumber === 'string' ? raw.bikeNumber : '',
+    area: typeof raw.area === 'string' ? raw.area : '',
+    city: typeof raw.city === 'string' ? raw.city : '',
+    status: raw.status as DeliveryPartnerStatus,
+    totalDeliveries: typeof raw.totalDeliveries === 'number' ? raw.totalDeliveries : 0,
+    rating: typeof raw.rating === 'number' ? raw.rating : 5.0,
+    photo: typeof raw.photo === 'string' ? raw.photo : '',
+    isDeleted: Boolean(raw.isDeleted),
+    createdAt: toPlainIsoValue(raw.createdAt) ?? '',
+    updatedAt: toPlainIsoValue(raw.updatedAt) ?? '',
+  };
+
+  if (typeof raw.role === 'string') baseDto.role = raw.role;
+  if (typeof raw.currentLoad === 'number') baseDto.currentLoad = raw.currentLoad;
+  if (typeof raw.currentLat === 'number') baseDto.currentLat = raw.currentLat;
+  if (typeof raw.currentLng === 'number') baseDto.currentLng = raw.currentLng;
+  const lastLocationUpdate = toPlainIsoValue(raw.lastLocationUpdate);
+  if (lastLocationUpdate !== undefined) baseDto.lastLocationUpdate = lastLocationUpdate;
+  if (typeof raw.createdByAdminId === 'string') baseDto.createdByAdminId = raw.createdByAdminId;
+
+  if (includeFinancials) {
+    const elevatedDto: DeliveryPartnerElevatedDTO = {
+      ...baseDto,
+      walletBalance:
+        typeof raw.walletBalance === 'number' && Number.isFinite(raw.walletBalance)
+          ? raw.walletBalance
+          : 0,
+      codCollectedBalance:
+        typeof raw.codCollectedBalance === 'number' && Number.isFinite(raw.codCollectedBalance)
+          ? raw.codCollectedBalance
+          : 0,
+    };
+    return elevatedDto;
+  }
+
+  return baseDto;
+}
+
 export async function getAllDeliveryPartners(filters?: {
   city?: string;
   status?: string;
   search?: string;
-}): Promise<ActionResult<IDeliveryPartner[]>> {
+}): Promise<ActionResult<DeliveryPartnerClientRecord[]>> {
   try {
     const adminAuth = await verifyDeliveryAdminAuth('delivery:view');
     if (!adminAuth.authorized) {
       return errorResponse('Unauthorized: Administrative clearance with view permission required.');
     }
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
 
     await connectToDatabase();
 
@@ -250,7 +354,10 @@ export async function getAllDeliveryPartners(filters?: {
         return errorResponse('Database connection unavailable.');
       }
       const mockPartners = MockDb.getDeliveryPartners(filters);
-      return successResponse(mockPartners, 'Delivery partners fetched from store.');
+      return successResponse(
+        mockPartners.map((partner) => serializeDeliveryPartnerDto(partner, includeFinancials)),
+        'Delivery partners fetched from store.'
+      );
     }
 
     const query: Record<string, unknown> = { isDeleted: false };
@@ -268,19 +375,26 @@ export async function getAllDeliveryPartners(filters?: {
       }
     }
 
-    const partners = await DeliveryPartner.find(query).sort({ createdAt: -1 }).lean();
-    return successResponse(JSON.parse(JSON.stringify(partners)), 'Delivery partners retrieved.');
+    const partners = await DeliveryPartner.find(query)
+      .select(includeFinancials ? ADMIN_PARTNER_SELECT_PROJECTION : MANAGER_PARTNER_SELECT_PROJECTION)
+      .sort({ createdAt: -1 })
+      .lean();
+    return successResponse(
+      partners.map((partner) => serializeDeliveryPartnerDto(partner, includeFinancials)),
+      'Delivery partners retrieved.'
+    );
   } catch (error) {
     return handleActionError(error);
   }
 }
 
-export async function getDeliveryPartnerById(id: string): Promise<ActionResult<IDeliveryPartner | null>> {
+export async function getDeliveryPartnerById(id: string): Promise<ActionResult<DeliveryPartnerClientRecord | null>> {
   try {
     const adminAuth = await verifyDeliveryAdminAuth('delivery:view');
     if (!adminAuth.authorized) {
       return errorResponse('Unauthorized: Administrative clearance with view permission required.');
     }
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
 
     await connectToDatabase();
 
@@ -289,15 +403,23 @@ export async function getDeliveryPartnerById(id: string): Promise<ActionResult<I
         return errorResponse('Database connection unavailable.');
       }
       const partner = MockDb.getDeliveryPartnerById(id);
-      return successResponse(partner, 'Delivery partner retrieved.');
+      return successResponse(
+        partner ? serializeDeliveryPartnerDto(partner, includeFinancials) : null,
+        'Delivery partner retrieved.'
+      );
     }
 
     if (!Types.ObjectId.isValid(id)) {
       return errorResponse('Invalid delivery partner ID.');
     }
 
-    const partner = await DeliveryPartner.findOne({ _id: id, isDeleted: false }).lean();
-    return successResponse(partner as unknown as IDeliveryPartner | null, 'Delivery partner retrieved.');
+    const partner = await DeliveryPartner.findOne({ _id: id, isDeleted: false })
+      .select(includeFinancials ? ADMIN_PARTNER_SELECT_PROJECTION : MANAGER_PARTNER_SELECT_PROJECTION)
+      .lean();
+    return successResponse(
+      partner ? serializeDeliveryPartnerDto(partner, includeFinancials) : null,
+      'Delivery partner retrieved.'
+    );
   } catch (error) {
     return handleActionError(error);
   }
@@ -305,10 +427,13 @@ export async function getDeliveryPartnerById(id: string): Promise<ActionResult<I
 
 export async function createDeliveryPartner(
   input: CreateDeliveryPartnerInput
-): Promise<ActionResult<IDeliveryPartner>> {
+): Promise<ActionResult<DeliveryPartnerClientRecord>> {
   try {
-    const adminAuth = await verifyDeliveryAdminAuth('delivery:partners');
-    if (!adminAuth.authorized) {
+    const adminAuth = await verifyDepartmentAuth({
+      requiredDepartment: Department.DELIVERY,
+      requiredPermission: 'delivery:partners',
+    });
+    if (!adminAuth.authorized || !adminAuth.userId || !adminAuth.role) {
       return errorResponse('Unauthorized: Administrative clearance with partner management permission required.');
     }
 
@@ -330,7 +455,7 @@ export async function createDeliveryPartner(
       safePhoto = photoCheck.sanitized;
     }
 
-    const cleanPhone = normalizePhone(input.phone);
+    const cleanPhone = normalizeRiderPhone(input.phone);
     const coords = resolveCityCoordinates(input.city);
 
     await connectToDatabase();
@@ -359,67 +484,93 @@ export async function createDeliveryPartner(
               currentLng: coords[1] + (Math.random() - 0.5) * 0.05,
             }
           : {}),
-        createdByAdminId: adminAuth.adminId || input.adminId || 'super-admin',
+        createdByAdminId: adminAuth.userId,
       });
 
-      return successResponse(newMock, `Delivery Partner ${newMock.name} created successfully.`);
+      const includeFinancials = isElevatedAdminRole(adminAuth.role);
+      return successResponse(
+        serializeDeliveryPartnerDto(newMock, includeFinancials),
+        `Delivery Partner ${newMock.name} created in offline mock mode (no ledger entries created).`
+      );
     }
 
-    const existing = await DeliveryPartner.findOne({ phone: cleanPhone, isDeleted: false });
+    // Soft-deleted phone numbers remain reserved under the global unique phone index.
+    const existing = await DeliveryPartner.findOne({ phone: cleanPhone });
     if (existing) {
-      return errorResponse(`A delivery partner with phone ${cleanPhone} already exists.`);
+      return errorResponse(
+        `A delivery partner with phone ${cleanPhone} already exists (active or deactivated).`
+      );
     }
 
-    const partner = await DeliveryPartner.create({
-      name: input.name.trim(),
-      phone: cleanPhone,
-      cnic: input.cnic?.trim() || '17301-0000000-1',
-      bikeNumber: input.bikeNumber?.trim().toUpperCase() || 'KPK-1234',
-      password: passwordCheck.trimmed,
-      area: input.area?.trim() || 'City Center',
-      city: input.city || 'Peshawar',
-      photo: safePhoto || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
-      ...(coords
-        ? {
-            currentLat: coords[0] + (Math.random() - 0.5) * 0.05,
-            currentLng: coords[1] + (Math.random() - 0.5) * 0.05,
-            lastLocationUpdate: new Date(),
-          }
-        : {}),
-      status: DeliveryPartnerStatus.ACTIVE,
-      createdByAdminId: adminAuth.adminId || input.adminId || 'super-admin',
+    const { partner } = await createDeliveryPartnerWithLedger({
+      partnerData: {
+        name: input.name.trim(),
+        phone: cleanPhone,
+        cnic: input.cnic?.trim() || '17301-0000000-1',
+        bikeNumber: input.bikeNumber?.trim().toUpperCase() || 'KPK-1234',
+        password: passwordCheck.trimmed,
+        area: input.area?.trim() || 'City Center',
+        city: input.city || 'Peshawar',
+        photo: safePhoto || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
+        ...(coords
+          ? {
+              currentLat: coords[0] + (Math.random() - 0.5) * 0.05,
+              currentLng: coords[1] + (Math.random() - 0.5) * 0.05,
+              lastLocationUpdate: new Date(),
+            }
+          : {}),
+      },
+      actorContext: {
+        userId: adminAuth.userId,
+        role: adminAuth.role,
+      },
     });
 
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
     const partnerObj = partner.toObject();
-    delete partnerObj.password;
-    return successResponse(partnerObj as unknown as IDeliveryPartner, `Delivery partner ${partner.name} registered.`);
+    return successResponse(
+      serializeDeliveryPartnerDto(partnerObj, includeFinancials),
+      `Delivery partner ${partner.name} registered.`
+    );
   } catch (error) {
+    if (isPhoneDuplicateKeyError(error)) {
+      return errorResponse(
+        'A delivery partner with this phone number already exists (active or deactivated).'
+      );
+    }
     return handleActionError(error);
   }
 }
 
 export async function updateDeliveryPartner(
   input: UpdateDeliveryPartnerInput
-): Promise<ActionResult<IDeliveryPartner>> {
+): Promise<ActionResult<DeliveryPartnerClientRecord>> {
   try {
     const hasWalletDelta = input.walletDelta !== undefined && input.walletDelta !== null;
     const hasResetCod = input.resetCod !== undefined && input.resetCod !== null;
+    const attemptsFinancialMutation = hasWalletDelta || (hasResetCod && input.resetCod !== false);
 
-    if (hasWalletDelta) {
-      if (typeof input.walletDelta !== 'number' || !Number.isFinite(input.walletDelta)) {
-        return errorResponse('Invalid wallet adjustment amount: Must be a finite number.');
+    if (attemptsFinancialMutation) {
+      // Elevated admin (SUPER_ADMIN / ADMIN) is mandatory even for deprecated financial inputs.
+      // Persisted manager permissions such as delivery:settle are intentionally ignored.
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse('Unauthorized: Elevated administrator clearance required for financial operations.');
       }
+      if (hasWalletDelta) {
+        return errorResponse(
+          'Direct wallet adjustments are deprecated and disabled. Use the ledger adjustment workflow.'
+        );
+      }
+      return errorResponse(
+        'Direct COD balance resets are deprecated and disabled. Use partial COD settlement with an explicit amountReceived.'
+      );
     }
 
-    if (hasResetCod && typeof input.resetCod !== 'boolean') {
-      return errorResponse('Invalid reset COD request: Must be a boolean value.');
-    }
-
-    // Financial & COD adjustments require explicit settlement permission for managers; general updates require delivery:partners
-    const requiresSettle = hasWalletDelta || (hasResetCod && input.resetCod === true);
-    const adminAuth = await verifyDeliveryAdminAuth(requiresSettle ? 'delivery:settle' : 'delivery:partners');
+    // Non-financial partner profile updates retain delivery:partners authorization
+    const adminAuth = await verifyDeliveryAdminAuth('delivery:partners');
     if (!adminAuth.authorized) {
-      return errorResponse('Unauthorized: Administrative clearance' + (requiresSettle ? ' with settlement permission' : ' with partner management permission') + ' required.');
+      return errorResponse('Unauthorized: Administrative clearance with partner management permission required.');
     }
 
     let trimmedNewPassword: string | undefined;
@@ -447,18 +598,34 @@ export async function updateDeliveryPartner(
 
     await connectToDatabase();
 
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
+
     if (!isDatabaseConnected()) {
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot update delivery partner.');
       }
-      const mockInput = {
-        ...input,
-        ...(trimmedNewPassword !== undefined ? { password: trimmedNewPassword } : {}),
-        ...(safeUpdatePhoto !== undefined ? { photo: safeUpdatePhoto } : {}),
-      };
+      // Explicit allowlist matching UpdateDeliveryPartnerInput and the MongoDB branch.
+      // Never forward arbitrary caller-supplied fields (including walletDelta, resetCod,
+      // walletBalance, codCollectedBalance, or internal-only flags) to MockDb.
+      const mockInput: Pick<
+        UpdateDeliveryPartnerInput,
+        'name' | 'phone' | 'cnic' | 'bikeNumber' | 'area' | 'city' | 'status' | 'photo' | 'password'
+      > = {};
+      if (input.name) mockInput.name = input.name.trim();
+      if (input.phone) mockInput.phone = normalizePhone(input.phone);
+      if (input.cnic) mockInput.cnic = input.cnic.trim();
+      if (input.bikeNumber) mockInput.bikeNumber = input.bikeNumber.trim().toUpperCase();
+      if (input.area) mockInput.area = input.area.trim();
+      if (input.city) mockInput.city = input.city.trim();
+      if (input.status) mockInput.status = input.status;
+      if (safeUpdatePhoto !== undefined) mockInput.photo = safeUpdatePhoto;
+      if (trimmedNewPassword !== undefined) mockInput.password = trimmedNewPassword;
       const updated = MockDb.updateDeliveryPartner(input.id, mockInput);
       if (!updated) return errorResponse('Delivery partner not found.');
-      return successResponse(updated, 'Delivery partner updated successfully.');
+      return successResponse(
+        serializeDeliveryPartnerDto(updated, includeFinancials),
+        'Delivery partner updated successfully.'
+      );
     }
 
     if (!Types.ObjectId.isValid(input.id)) {
@@ -483,30 +650,12 @@ export async function updateDeliveryPartner(
       partner.tokenVersion = (partner.tokenVersion ?? 0) + 1;
     }
 
-    // Financial & COD adjustments (strictly gated behind admin verification)
-    if (hasWalletDelta && typeof input.walletDelta === 'number' && Number.isFinite(input.walletDelta)) {
-      partner.walletBalance = Math.max(0, (partner.walletBalance || 0) + input.walletDelta);
-      await DeliveryLog.create({
-        partnerId: partner._id,
-        status: 'Wallet Adjusted',
-        note: `Wallet adjusted by PKR ${input.walletDelta} by admin ${adminAuth.adminId}`,
-      });
-    }
-
-    if (hasResetCod && input.resetCod === true) {
-      const cleared = partner.codCollectedBalance || 0;
-      partner.codCollectedBalance = 0;
-      await DeliveryLog.create({
-        partnerId: partner._id,
-        status: 'COD Reset',
-        note: `COD balance of PKR ${cleared.toLocaleString()} reset by admin ${adminAuth.adminId}`,
-      });
-    }
-
     await partner.save();
     const partnerObj = partner.toObject();
-    delete partnerObj.password;
-    return successResponse(partnerObj as unknown as IDeliveryPartner, 'Delivery partner updated.');
+    return successResponse(
+      serializeDeliveryPartnerDto(partnerObj, includeFinancials),
+      'Delivery partner updated.'
+    );
   } catch (error) {
     return handleActionError(error);
   }
@@ -545,43 +694,18 @@ export async function deleteDeliveryPartner(id: string): Promise<ActionResult<{ 
 }
 
 export async function markCodReceivedInOffice(partnerId: string): Promise<ActionResult<{ amountCleared: number }>> {
+  void partnerId;
   try {
-    // Financial settlement requires explicit permission for managers
-    const adminAuth = await verifyDeliveryAdminAuth('delivery:settle');
-    if (!adminAuth.authorized) {
-      return errorResponse('Unauthorized: Administrative clearance with settlement permission required.');
+    // Elevated admin (SUPER_ADMIN / ADMIN) is required before returning the deprecation response
+    // to prevent unauthorized probing and ignore legacy persisted manager delivery:settle permissions.
+    const elevatedAuth = await verifyElevatedAdminAuth();
+    if (!elevatedAuth.authorized) {
+      return errorResponse('Unauthorized: Elevated administrator clearance required.');
     }
 
-    await connectToDatabase();
-
-    if (!isDatabaseConnected()) {
-      if (!canUseMockDatabase()) {
-        return errorResponse('Database connection unavailable. Cannot settle COD balance.');
-      }
-      const partner = MockDb.getDeliveryPartnerById(partnerId);
-      if (!partner) return errorResponse('Partner not found.');
-      const amount = partner.codCollectedBalance || 0;
-      MockDb.updateDeliveryPartner(partnerId, { resetCod: true });
-      return successResponse({ amountCleared: amount }, `PKR ${amount.toLocaleString()} marked as received in office.`);
-    }
-
-    if (!Types.ObjectId.isValid(partnerId)) {
-      return errorResponse('Invalid delivery partner ID.');
-    }
-
-    const partner = await DeliveryPartner.findById(partnerId);
-    if (!partner) return errorResponse('Partner not found.');
-    const amount = partner.codCollectedBalance || 0;
-    partner.codCollectedBalance = 0;
-    await partner.save();
-
-    await DeliveryLog.create({
-      partnerId: partner._id,
-      status: 'COD Received in Office',
-      note: `PKR ${amount.toLocaleString()} received and settled in office by admin ${adminAuth.adminId}`,
-    });
-
-    return successResponse({ amountCleared: amount }, `PKR ${amount.toLocaleString()} marked as received in office.`);
+    return errorResponse(
+      'Direct full COD settlement is deprecated and disabled. Use partial COD settlement with an explicit amountReceived.'
+    );
   } catch (error) {
     return handleActionError(error);
   }
@@ -594,12 +718,13 @@ export async function markCodReceivedInOffice(partnerId: string): Promise<Action
 export async function getActiveRidersForCity(
   city: string,
   orderCoordinates?: IDeliveryCoordinates | null
-): Promise<ActionResult<Array<IDeliveryPartner & { distanceKm?: number }>>> {
+): Promise<ActionResult<Array<DeliveryPartnerClientRecord & { distanceKm?: number }>>> {
   try {
     const adminAuth = await verifyDeliveryAdminAuth('delivery:dispatch');
     if (!adminAuth.authorized) {
       return errorResponse('Unauthorized: Administrative clearance with dispatch permission required.');
     }
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
 
     await connectToDatabase();
     const hasOrderCoords = Boolean(
@@ -634,7 +759,11 @@ export async function getActiveRidersForCity(
                   effectiveRiderCoords[1]
                 )
               : undefined;
-          return { ...r, distanceKm };
+          const dto: DeliveryPartnerClientRecord & { distanceKm?: number } = {
+            ...serializeDeliveryPartnerDto(r, includeFinancials),
+            ...(distanceKm !== undefined ? { distanceKm } : {}),
+          };
+          return dto;
         })
       );
       enriched.sort((a, b) => (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER));
@@ -645,7 +774,9 @@ export async function getActiveRidersForCity(
       city,
       status: DeliveryPartnerStatus.ACTIVE,
       isDeleted: false,
-    }).lean();
+    })
+      .select(includeFinancials ? ADMIN_PARTNER_SELECT_PROJECTION : MANAGER_PARTNER_SELECT_PROJECTION)
+      .lean();
 
     const enriched = await Promise.all(
       riders.map(async (r) => {
@@ -666,7 +797,11 @@ export async function getActiveRidersForCity(
                 effectiveRiderCoords[1]
               )
             : undefined;
-        return { ...(r as unknown as IDeliveryPartner), distanceKm };
+        const dto: DeliveryPartnerClientRecord & { distanceKm?: number } = {
+          ...serializeDeliveryPartnerDto(r, includeFinancials),
+          ...(distanceKm !== undefined ? { distanceKm } : {}),
+        };
+        return dto;
       })
     );
     enriched.sort((a, b) => (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER));
@@ -998,7 +1133,7 @@ export async function getDeliveryDashboardMetrics(): Promise<
     deliveredCount: number;
     outForDeliveryCount: number;
     failedCount: number;
-    totalCodInTransit: number;
+    totalCodInTransit?: number;
   }>
 > {
   try {
@@ -1006,6 +1141,7 @@ export async function getDeliveryDashboardMetrics(): Promise<
     if (!adminAuth.authorized) {
       return errorResponse('Unauthorized: Administrative clearance with view permission required.');
     }
+    const includeFinancials = isElevatedAdminRole(adminAuth.role);
 
     await connectToDatabase();
 
@@ -1019,17 +1155,49 @@ export async function getDeliveryDashboardMetrics(): Promise<
       const deliveredCount = assignments.filter((a) => a.status === DeliveryAssignmentStatus.DELIVERED).length;
       const outForDeliveryCount = assignments.filter((a) => a.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY).length;
       const failedCount = assignments.filter((a) => a.status === DeliveryAssignmentStatus.FAILED).length;
-      const totalCodInTransit = partners.reduce((sum, p) => sum + (p.codCollectedBalance || 0), 0);
+
+      const baseMetrics = {
+        totalPartners: partners.length,
+        activePartners,
+        totalAssignments: assignments.length,
+        deliveredCount,
+        outForDeliveryCount,
+        failedCount,
+      };
+
+      if (includeFinancials) {
+        const totalCodInTransit = partners.reduce((sum, p) => sum + (p.codCollectedBalance || 0), 0);
+        return successResponse(
+          {
+            ...baseMetrics,
+            totalCodInTransit,
+          },
+          'Delivery metrics retrieved.'
+        );
+      }
+
+      return successResponse(baseMetrics, 'Delivery metrics retrieved.');
+    }
+
+    if (!includeFinancials) {
+      const [totalPartners, activePartners, assignments] = await Promise.all([
+        DeliveryPartner.countDocuments({ isDeleted: false }),
+        DeliveryPartner.countDocuments({ status: DeliveryPartnerStatus.ACTIVE, isDeleted: false }),
+        DeliveryAssignment.find({}).lean(),
+      ]);
+
+      const deliveredCount = assignments.filter((a) => a.status === DeliveryAssignmentStatus.DELIVERED).length;
+      const outForDeliveryCount = assignments.filter((a) => a.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY).length;
+      const failedCount = assignments.filter((a) => a.status === DeliveryAssignmentStatus.FAILED).length;
 
       return successResponse(
         {
-          totalPartners: partners.length,
+          totalPartners,
           activePartners,
           totalAssignments: assignments.length,
           deliveredCount,
           outForDeliveryCount,
           failedCount,
-          totalCodInTransit,
         },
         'Delivery metrics retrieved.'
       );
@@ -1072,7 +1240,7 @@ export async function getDeliveryDashboardMetrics(): Promise<
 /**
  * Rider Login: verifies phone & password, creates cryptographically signed HTTP-only cookie session.
  */
-export async function riderLogin(phone: string, password: string): Promise<ActionResult<IDeliveryPartner>> {
+export async function riderLogin(phone: string, password: string): Promise<ActionResult<DeliveryPartnerElevatedDTO>> {
   try {
     if (!phone?.trim() || !password?.trim()) {
       return errorResponse('Mobile phone and password are required.');
@@ -1163,9 +1331,7 @@ export async function riderLogin(phone: string, password: string): Promise<Actio
         // Non-HTTP/testing contexts
       }
 
-      const safeMock = { ...mockPartner };
-      delete safeMock.password;
-      return successResponse(safeMock, `Welcome, ${mockPartner.name}!`);
+      return successResponse(serializeDeliveryPartnerDto(mockPartner, true), `Welcome, ${mockPartner.name}!`);
     }
 
     const partner = await DeliveryPartner.findOne({ phone: cleanPhone, isDeleted: false }).select('+password');
@@ -1201,9 +1367,8 @@ export async function riderLogin(phone: string, password: string): Promise<Actio
       // Non-HTTP/testing contexts
     }
 
-    const safePartner = partner.toObject();
-    delete safePartner.password;
-    return successResponse(safePartner as unknown as IDeliveryPartner, `Welcome, ${partner.name}!`);
+    const partnerObj = partner.toObject();
+    return successResponse(serializeDeliveryPartnerDto(partnerObj, true), `Welcome, ${partner.name}!`);
   } catch (error) {
     return handleActionError(error);
   }
@@ -1229,7 +1394,7 @@ export async function riderLogout(): Promise<ActionResult<{ success: boolean }>>
 /**
  * Validates and retrieves the currently authenticated rider's profile from server-side session.
  */
-export async function getCurrentRiderProfile(): Promise<ActionResult<IDeliveryPartner>> {
+export async function getCurrentRiderProfile(): Promise<ActionResult<DeliveryPartnerElevatedDTO>> {
   try {
     const auth = await verifyRiderOrAdminAuth(undefined, 'delivery:view');
     if (!auth.authorized || !auth.partnerId) {
@@ -1249,7 +1414,7 @@ export async function getCurrentRiderProfile(): Promise<ActionResult<IDeliveryPa
       if (!auth.isAdmin && (partner.tokenVersion ?? 0) !== (auth.tokenVersion ?? 0)) {
         return errorResponse('Unauthorized: Active rider session required.');
       }
-      return successResponse(partner);
+      return successResponse(serializeDeliveryPartnerDto(partner, true));
     }
 
     const partner = await DeliveryPartner.findOne({ _id: auth.partnerId, isDeleted: false }).lean();
@@ -1260,9 +1425,7 @@ export async function getCurrentRiderProfile(): Promise<ActionResult<IDeliveryPa
       return errorResponse('Unauthorized: Active rider session required.');
     }
 
-    const safePartner = { ...partner } as Record<string, unknown>;
-    delete safePartner.password;
-    return successResponse(safePartner as unknown as IDeliveryPartner);
+    return successResponse(serializeDeliveryPartnerDto(partner, true));
   } catch (error) {
     return handleActionError(error);
   }
@@ -1308,9 +1471,123 @@ export async function updateRiderAssignmentStatus(
   input: UpdateAssignmentStatusInput
 ): Promise<ActionResult<IDeliveryAssignment>> {
   try {
-    const auth = await verifyRiderOrAdminAuth(input.partnerId, 'delivery:dispatch');
-    if (!auth.authorized) {
-      return errorResponse('Unauthorized: Rider session required.');
+    const isDeliveryCompletion = input.status === DeliveryAssignmentStatus.DELIVERED;
+    const DELIVERY_COMMISSION_PKR = 150;
+    const DELIVERABLE_ORDER_STATUSES: OrderStatus[] = [
+      OrderStatus.PENDING,
+      OrderStatus.CONFIRMED,
+      OrderStatus.PROCESSING,
+      OrderStatus.SHIPPED,
+      OrderStatus.OUT_FOR_DELIVERY,
+    ];
+    const DELIVERABLE_PAYMENT_STATUSES: PaymentStatus[] = [
+      PaymentStatus.PENDING,
+      PaymentStatus.PAID,
+    ];
+
+    let isAdminCaller = false;
+    let authorizedPartnerId: string | null = null;
+    let completionActor: RiderLedgerActorInput | null = null;
+
+    if (isDeliveryCompletion) {
+      // Strict role-aware authorization for DELIVERED financial completion:
+      // - SUPER_ADMIN / ADMIN (live DB verified): allowed.
+      // - MANAGER: explicitly denied (never collapsed into elevated admin).
+      // - RIDER (signed ox_rider_session cookie + active non-deleted DB record + matching tokenVersion): own assignments only.
+      // - CUSTOMER / GUEST / NextAuth role='rider' without cookie: denied.
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (elevatedAuth.authorized && elevatedAuth.userId && isElevatedAdminRole(elevatedAuth.role)) {
+        const cleanAdminId = elevatedAuth.userId.trim();
+        if (!cleanAdminId) {
+          return errorResponse('Unauthorized: Valid administrator identifier required.');
+        }
+        isAdminCaller = true;
+        completionActor = {
+          actorType: RiderLedgerActorType.ADMIN,
+          actorId: cleanAdminId,
+          actorName: elevatedAuth.role === UserRole.SUPER_ADMIN ? 'Super Admin' : 'Admin',
+        };
+      } else if (elevatedAuth.role === UserRole.MANAGER) {
+        return errorResponse('Unauthorized: Managers are not permitted to mark assignments as delivered.');
+      } else {
+        let resolvedRiderId: string | null = null;
+        let resolvedTokenVersion = 0;
+        let token: string | undefined;
+        try {
+          const cookieStore = await cookies();
+          token = cookieStore.get(RIDER_COOKIE_NAME)?.value;
+        } catch {
+          token = undefined;
+        }
+
+        if (token) {
+          const payload = verifyRiderToken(token);
+          if (payload && payload.partnerId && payload.role === 'rider') {
+            resolvedRiderId = payload.partnerId;
+            resolvedTokenVersion = typeof payload.tokenVersion === 'number' ? payload.tokenVersion : 0;
+          }
+        }
+
+        if (!resolvedRiderId) {
+          return errorResponse('Unauthorized: Active rider session or elevated administrator clearance required.');
+        }
+
+        if (input.partnerId && input.partnerId.trim() !== resolvedRiderId) {
+          return errorResponse('Unauthorized: Rider session does not match target partner.');
+        }
+
+        await connectToDatabase();
+        let verifiedRiderName: string | undefined;
+        if (isDatabaseConnected()) {
+          if (!Types.ObjectId.isValid(resolvedRiderId)) {
+            return errorResponse('Unauthorized: Invalid rider identifier.');
+          }
+          const partnerDoc = await DeliveryPartner.findOne({
+            _id: resolvedRiderId,
+            isDeleted: false,
+          })
+            .select('name status tokenVersion')
+            .lean();
+          if (
+            !partnerDoc ||
+            partnerDoc.status !== DeliveryPartnerStatus.ACTIVE ||
+            (partnerDoc.tokenVersion ?? 0) !== resolvedTokenVersion
+          ) {
+            return errorResponse('Unauthorized: Active rider session required.');
+          }
+          const trimmedName = typeof partnerDoc.name === 'string' ? partnerDoc.name.trim() : '';
+          verifiedRiderName = trimmedName && trimmedName.length <= 120 ? trimmedName : undefined;
+        } else {
+          if (!canUseMockDatabase()) {
+            return errorResponse('Database connection unavailable.');
+          }
+          const mockPartner = MockDb.getDeliveryPartnerById(resolvedRiderId);
+          if (
+            !mockPartner ||
+            mockPartner.isDeleted ||
+            mockPartner.status !== DeliveryPartnerStatus.ACTIVE ||
+            (mockPartner.tokenVersion ?? 0) !== resolvedTokenVersion
+          ) {
+            return errorResponse('Unauthorized: Active rider session required.');
+          }
+          const trimmedName = typeof mockPartner.name === 'string' ? mockPartner.name.trim() : '';
+          verifiedRiderName = trimmedName && trimmedName.length <= 120 ? trimmedName : undefined;
+        }
+
+        authorizedPartnerId = resolvedRiderId;
+        completionActor = {
+          actorType: RiderLedgerActorType.RIDER,
+          actorId: resolvedRiderId,
+          ...(verifiedRiderName ? { actorName: verifiedRiderName } : {}),
+        };
+      }
+    } else {
+      const auth = await verifyRiderOrAdminAuth(input.partnerId, 'delivery:dispatch');
+      if (!auth.authorized) {
+        return errorResponse('Unauthorized: Rider session required.');
+      }
+      isAdminCaller = auth.isAdmin;
+      authorizedPartnerId = auth.partnerId;
     }
 
     // Fail-closed validation for optional GPS telemetry before database writes or transaction mutations
@@ -1328,7 +1605,7 @@ export async function updateRiderAssignmentStatus(
 
     // Validate optional proofPhotoUrl
     let safePhotoUrl: string | undefined = undefined;
-    if (input.photoUrl) {
+    if (input.photoUrl !== undefined && input.photoUrl !== null && input.photoUrl !== '') {
       const linkCheck = sanitizeSafeLinkUrl(input.photoUrl, { allowExternalHttps: true });
       if (!linkCheck.valid) {
         return errorResponse(linkCheck.error || 'Invalid proof photo URL.');
@@ -1370,12 +1647,12 @@ export async function updateRiderAssignmentStatus(
       if (!assignment) return errorResponse('Assignment not found.');
 
       // Strict assignment ownership check
-      if (!auth.isAdmin && assignment.partnerId.toString() !== auth.partnerId) {
+      if (!isAdminCaller && assignment.partnerId.toString() !== authorizedPartnerId) {
         return errorResponse('Unauthorized: You can only update your own assignments.');
       }
 
       // Prevent duplicate delivery processing / commission credit
-      if (input.status === DeliveryAssignmentStatus.DELIVERED) {
+      if (isDeliveryCompletion) {
         if (assignment.status === DeliveryAssignmentStatus.DELIVERED || assignment.codCollected) {
           return errorResponse('Assignment is already marked as delivered.');
         }
@@ -1389,21 +1666,46 @@ export async function updateRiderAssignmentStatus(
         );
       }
 
+      if (isDeliveryCompletion) {
+        const mockOrder = MockDb.getOrderById(assignment.orderId.toString());
+        if (!mockOrder) {
+          return errorResponse('Order record not found.');
+        }
+        if (mockOrder.status === OrderStatus.CANCELLED) {
+          return errorResponse('Cancelled orders cannot be marked as delivered.');
+        }
+        if (mockOrder.status === OrderStatus.RETURNED) {
+          return errorResponse('Returned orders cannot be marked as delivered.');
+        }
+        if (mockOrder.status === OrderStatus.DELIVERED) {
+          return errorResponse('Order is already marked as delivered.');
+        }
+        if (!DELIVERABLE_ORDER_STATUSES.includes(mockOrder.status)) {
+          return errorResponse('Order cannot be marked as delivered due to an invalid order status.');
+        }
+        if (mockOrder.paymentStatus === PaymentStatus.REFUNDED) {
+          return errorResponse('Refunded orders cannot be marked as delivered.');
+        }
+        if (!DELIVERABLE_PAYMENT_STATUSES.includes(mockOrder.paymentStatus)) {
+          return errorResponse('Order cannot be marked as delivered due to an invalid payment status.');
+        }
+      }
+
       const updated = MockDb.updateDeliveryAssignmentStatus(input.assignmentId, {
         ...input,
         photoUrl: safePhotoUrl,
       });
       if (!updated) return errorResponse('Assignment not found.');
 
-      if (input.status === DeliveryAssignmentStatus.DELIVERED) {
+      if (isDeliveryCompletion) {
+        // Preserve existing paymentStatus (never auto-convert PENDING to PAID).
         const updatedMockOrder = MockDb.updateOrderStatus(assignment.orderId.toString(), {
           status: OrderStatus.DELIVERED,
-          paymentStatus: PaymentStatus.PAID,
         });
         const partner = MockDb.getDeliveryPartnerById(assignment.partnerId.toString());
         if (partner) {
           MockDb.updateDeliveryPartner(assignment.partnerId.toString(), {
-            walletDelta: 150,
+            walletDelta: DELIVERY_COMMISSION_PKR,
           });
           partner.codCollectedBalance = (partner.codCollectedBalance || 0) + (assignment.codAmount || 0);
           partner.totalDeliveries = (partner.totalDeliveries || 0) + 1;
@@ -1431,7 +1733,7 @@ export async function updateRiderAssignmentStatus(
     if (!assignment) return errorResponse('Assignment not found.');
 
     // Strict assignment ownership check
-    if (!auth.isAdmin && assignment.partnerId.toString() !== auth.partnerId) {
+    if (!isAdminCaller && assignment.partnerId.toString() !== authorizedPartnerId) {
       return errorResponse('Unauthorized: You can only update your own assignments.');
     }
 
@@ -1444,139 +1746,187 @@ export async function updateRiderAssignmentStatus(
       );
     }
 
-    // Concurrency-Safe Delivery Completion & Commission Credit via Mandatory ACID Transaction
-    if (input.status === DeliveryAssignmentStatus.DELIVERED) {
+    // Concurrency-Safe Delivery Completion & Atomic Ledger Posting via Mandatory ACID Transaction
+    if (isDeliveryCompletion) {
+      if (!completionActor) {
+        return errorResponse('Unauthorized: Verified actor identity is required.');
+      }
+
       // Early check: if already delivered, reject immediately
       if (assignment.status === DeliveryAssignmentStatus.DELIVERED || assignment.codCollected) {
         return errorResponse('Assignment is already marked as delivered.');
       }
 
-      let session: mongoose.ClientSession | null = null;
+      const actorForLedger = completionActor;
+      const deliveredAt = new Date();
+      let postCommitOrderUserId: string | null = null;
+      let postCommitOrderId: string | null = null;
 
-      try {
-        const mongooseConn = await connectToDatabase();
-        if (!mongooseConn || mongooseConn.connection.readyState !== 1) {
-          return errorResponse('Database connection unavailable. Cannot process delivery completion.');
-        }
+      const txResult = await executeWithOptionalTransaction<ActionResult<IDeliveryAssignment>>(
+        async (session) => {
+          if (!session) {
+            throw new AppError('Active MongoDB transaction session is required.');
+          }
 
+          // ATOMIC CONDITIONAL UPDATE: Lock delivery transition at MongoDB layer.
+          // Include partnerId and active deliverable statuses in filter to prevent concurrent double-credit.
+          const updatedAssignment = await DeliveryAssignment.findOneAndUpdate(
+            {
+              _id: input.assignmentId,
+              partnerId: isAdminCaller ? assignment.partnerId : authorizedPartnerId,
+              status: {
+                $in: [
+                  DeliveryAssignmentStatus.ASSIGNED,
+                  DeliveryAssignmentStatus.PICKED,
+                  DeliveryAssignmentStatus.OUT_FOR_DELIVERY,
+                ],
+              },
+              codCollected: { $ne: true },
+            },
+            {
+              $set: {
+                status: DeliveryAssignmentStatus.DELIVERED,
+                deliveredAt,
+                codCollected: true,
+                ...(safePhotoUrl ? { proofPhotoUrl: safePhotoUrl } : {}),
+                ...(input.note ? { deliveryNotes: input.note } : {}),
+              },
+            },
+            { new: true, session }
+          );
+
+          // Returning a failed ActionResult triggers session.abortTransaction() in executeWithOptionalTransaction
+          if (!updatedAssignment) {
+            return errorResponse('Assignment is already marked as delivered.');
+          }
+
+          // Validate & transition Order atomically without ever overwriting paymentStatus
+          const updatedOrder = await Order.findOneAndUpdate(
+            {
+              _id: updatedAssignment.orderId,
+              status: { $in: DELIVERABLE_ORDER_STATUSES },
+              paymentStatus: { $in: DELIVERABLE_PAYMENT_STATUSES },
+            },
+            {
+              $set: {
+                status: OrderStatus.DELIVERED,
+                deliveredAt,
+              },
+            },
+            { session, new: true }
+          );
+
+          if (!updatedOrder) {
+            const existingOrder = await Order.findById(updatedAssignment.orderId)
+              .select('status paymentStatus')
+              .session(session)
+              .lean();
+            if (!existingOrder) {
+              throw new AppError('Order record not found.');
+            }
+            if (existingOrder.status === OrderStatus.CANCELLED) {
+              throw new AppError('Cancelled orders cannot be marked as delivered.');
+            }
+            if (existingOrder.status === OrderStatus.RETURNED) {
+              throw new AppError('Returned orders cannot be marked as delivered.');
+            }
+            if (existingOrder.status === OrderStatus.DELIVERED) {
+              throw new AppError('Order is already marked as delivered.');
+            }
+            if (existingOrder.paymentStatus === PaymentStatus.REFUNDED) {
+              throw new AppError('Refunded orders cannot be marked as delivered.');
+            }
+            throw new AppError('Order cannot be marked as delivered due to an invalid order or payment status.');
+          }
+
+          const rawCodAmount = updatedAssignment.codAmount ?? 0;
+          if (typeof rawCodAmount !== 'number' || !Number.isFinite(rawCodAmount) || rawCodAmount < 0) {
+            throw new AppError('Invalid COD amount on delivery assignment.');
+          }
+          const validatedCodAmount = rawCodAmount === 0 ? 0 : rawCodAmount;
+
+          const authoritativeOrderNumber = (
+            updatedOrder.orderNumber ||
+            updatedAssignment.orderNumber ||
+            ''
+          ).trim();
+          if (!authoritativeOrderNumber) {
+            throw new AppError('Order number is missing for delivery ledger entry.');
+          }
+
+          // Delegate walletBalance (+150), codCollectedBalance (+codAmount), totalDeliveries (+1),
+          // opening-balance write gates, and ledger entries atomically to the Phase 2B service.
+          const ledgerRes = await recordDeliveryCompletionEntries(
+            {
+              partnerId: updatedAssignment.partnerId.toString(),
+              assignmentId: updatedAssignment._id.toString(),
+              orderId: updatedOrder._id.toString(),
+              orderNumber: authoritativeOrderNumber,
+              commissionAmount: DELIVERY_COMMISSION_PKR,
+              codAmount: validatedCodAmount,
+              actor: actorForLedger,
+            },
+            { session }
+          );
+
+          if (
+            !ledgerRes ||
+            !ledgerRes.success ||
+            !ledgerRes.data ||
+            !ledgerRes.data.commissionEntry ||
+            !ledgerRes.data.commissionEntry._id ||
+            (validatedCodAmount > 0 && (!ledgerRes.data.codEntry || !ledgerRes.data.codEntry._id)) ||
+            (validatedCodAmount === 0 && ledgerRes.data.codEntry !== null) ||
+            !Number.isFinite(ledgerRes.data.walletAfter) ||
+            !Number.isFinite(ledgerRes.data.codAfter)
+          ) {
+            const failureMessage =
+              ledgerRes && !ledgerRes.success && ledgerRes.error
+                ? ledgerRes.error
+                : 'Delivery ledger recording failed; transaction aborted.';
+            throw new AppError(failureMessage);
+          }
+
+          const logPayload = {
+            assignmentId: updatedAssignment._id,
+            partnerId: updatedAssignment.partnerId,
+            status: input.status,
+            lat: input.lat,
+            lng: input.lng,
+            note: input.note || input.failureReason,
+            ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
+          };
+
+          // Pass payload as array to .create() when using sessions
+          const logs = await DeliveryLog.create([logPayload], { session });
+          if (!logs || logs.length === 0) {
+            throw new AppError('Audit log creation failed during transaction.');
+          }
+
+          postCommitOrderUserId = updatedOrder.userId ? updatedOrder.userId.toString() : null;
+          postCommitOrderId = updatedOrder._id ? updatedOrder._id.toString() : null;
+
+          return successResponse(
+            updatedAssignment.toObject() as unknown as IDeliveryAssignment,
+            `Order status updated to ${input.status}.`
+          );
+        },
+        { allowStandaloneFallback: false }
+      );
+
+      if (!txResult.success) {
+        return txResult;
+      }
+
+      if (postCommitOrderUserId && postCommitOrderId) {
         try {
-          session = await mongooseConn.startSession();
-          session.startTransaction();
-        } catch (sessionErr) {
-          console.error('[OX Shoes] Transaction session startup failed:', sessionErr);
-          return errorResponse('Transaction service unavailable. Please retry in a few moments.');
-        }
-
-        // ATOMIC CONDITIONAL UPDATE: Lock delivery transition at MongoDB layer.
-        // Include partnerId in filter to enforce assignment ownership directly in DB query.
-        const updatedAssignment = await DeliveryAssignment.findOneAndUpdate(
-          {
-            _id: input.assignmentId,
-            partnerId: auth.isAdmin ? assignment.partnerId : auth.partnerId,
-            status: { $ne: DeliveryAssignmentStatus.DELIVERED },
-            codCollected: { $ne: true },
-          },
-          {
-            $set: {
-              status: DeliveryAssignmentStatus.DELIVERED,
-              deliveredAt: new Date(),
-              codCollected: true,
-              ...(input.photoUrl ? { proofPhotoUrl: input.photoUrl } : {}),
-              ...(input.note ? { deliveryNotes: input.note } : {}),
-            },
-          },
-          { new: true, session }
-        );
-
-        // If atomic update returned null, a competing concurrent request claimed the delivery transition
-        if (!updatedAssignment) {
-          if (session.inTransaction()) {
-            await session.abortTransaction();
-          }
-          return errorResponse('Assignment is already marked as delivered.');
-        }
-
-        // Downstream updates within the transaction session - STRICT VALIDATION REQUIRED
-        const updatedOrder = await Order.findByIdAndUpdate(
-          updatedAssignment.orderId,
-          {
-            status: OrderStatus.DELIVERED,
-            paymentStatus: PaymentStatus.PAID,
-          },
-          { session, new: true }
-        );
-
-        if (!updatedOrder) {
-          throw new AppError('Order record not found.');
-        }
-
-        const updatedPartner = await DeliveryPartner.findByIdAndUpdate(
-          updatedAssignment.partnerId,
-          {
-            $inc: {
-              totalDeliveries: 1,
-              walletBalance: 150, // PKR 150 delivery commission
-              codCollectedBalance: updatedAssignment.codAmount || 0,
-            },
-          },
-          { session, new: true }
-        );
-
-        if (!updatedPartner) {
-          throw new AppError('Delivery partner record not found.');
-        }
-
-        const logPayload = {
-          assignmentId: updatedAssignment._id,
-          partnerId: updatedAssignment.partnerId,
-          status: input.status,
-          lat: input.lat,
-          lng: input.lng,
-          note: input.note || input.failureReason,
-          photoUrl: input.photoUrl,
-        };
-
-        // Pass payload as array to .create() when using sessions
-        const logs = await DeliveryLog.create([logPayload], { session });
-        if (!logs || logs.length === 0) {
-          throw new Error('Audit log creation failed during transaction.');
-        }
-
-        await session.commitTransaction();
-
-        if (updatedOrder.userId) {
-          try {
-            await completeReferralInternal(
-              updatedOrder.userId.toString(),
-              updatedOrder._id.toString()
-            );
-          } catch (refErr) {
-            console.warn('[Delivery Referral] Auto-complete error on delivery:', refErr);
-          }
-        }
-
-        return successResponse(
-          updatedAssignment.toObject() as unknown as IDeliveryAssignment,
-          `Order status updated to ${input.status}.`
-        );
-      } catch (downstreamErr) {
-        if (session && session.inTransaction()) {
-          try {
-            await session.abortTransaction();
-          } catch (abortErr) {
-            console.error('[OX Shoes] Transaction abort failed:', abortErr);
-          }
-        }
-        throw downstreamErr;
-      } finally {
-        if (session) {
-          try {
-            await session.endSession();
-          } catch (endErr) {
-            console.error('[OX Shoes] Session termination failed:', endErr);
-          }
+          await completeReferralInternal(postCommitOrderUserId, postCommitOrderId);
+        } catch (refErr) {
+          console.warn('[Delivery Referral] Auto-complete error on delivery:', refErr);
         }
       }
+
+      return txResult;
     }
 
     // Non-delivered state transitions (PICKED, OUT_FOR_DELIVERY, FAILED)
@@ -1603,7 +1953,7 @@ export async function updateRiderAssignmentStatus(
       lat: input.lat,
       lng: input.lng,
       note: input.note || input.failureReason,
-      photoUrl: input.photoUrl,
+      ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
     });
 
     return successResponse(

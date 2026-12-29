@@ -495,6 +495,29 @@ export const migrationRegistry: MigrationStep[] = [
       await executeStep009(true);
     },
   },
+  /* ==========================================================================
+     Step 010 — CouponUsage usageSlot Partial Unique Indexes
+     ==========================================================================
+     Additive only: creates ONLY the three partial unique usageSlot indexes on
+     couponusages matching models/CouponUsage.ts. Never calls createIndexes(),
+     never drops/renames/rebuilds existing indexes, and never prints PII.
+     Run only via explicit step selection:
+       1. Dry-run:
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=010_create_coupon_usage_slot_indexes --dry-run
+       2. Apply:
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=010_create_coupon_usage_slot_indexes --confirm-production --expected-db=<dbName>
+     ========================================================================== */
+  {
+    name: '010_create_coupon_usage_slot_indexes',
+    description:
+      'Additively verify and create the three partial unique usageSlot indexes on couponusages (userId, guestEmail, guestPhone) with read-only duplicate and null/empty identity preflight',
+    up: async () => {
+      await executeStep010(false);
+    },
+    dryRun: async () => {
+      await executeStep010(true);
+    },
+  },
 ];
 
 function checkIndexSpecConflicts(
@@ -839,6 +862,212 @@ async function executeStep009(dryRun: boolean): Promise<void> {
         );
       }
       throw new Error(`[009][${collectionName}] createIndex("${indexName}") failed: ${details.message}`);
+    }
+  }
+}
+
+function redactMongoDuplicateKeyValue(rawMessage: string): string {
+  return rawMessage.replace(/dup key:\s*\{[^}]*\}/gi, 'dup key: [redacted]');
+}
+
+async function executeStep010(dryRun: boolean): Promise<void> {
+  const { CouponUsage } = await import('@/models/CouponUsage');
+  const collectionName = CouponUsage.collection.collectionName || 'couponusages';
+
+  const targetSpecs: Array<{
+    identityField: 'userId' | 'guestEmail' | 'guestPhone';
+    name: string;
+    key: Record<string, 1>;
+    partialFilterExpression: Record<string, unknown>;
+  }> = [
+    {
+      identityField: 'userId',
+      name: 'couponId_1_userId_1_usageSlot_1',
+      key: { couponId: 1, userId: 1, usageSlot: 1 },
+      partialFilterExpression: {
+        userId: { $exists: true },
+        usageSlot: { $type: 'number' },
+      },
+    },
+    {
+      identityField: 'guestEmail',
+      name: 'couponId_1_guestEmail_1_usageSlot_1',
+      key: { couponId: 1, guestEmail: 1, usageSlot: 1 },
+      partialFilterExpression: {
+        guestEmail: { $exists: true },
+        usageSlot: { $type: 'number' },
+      },
+    },
+    {
+      identityField: 'guestPhone',
+      name: 'couponId_1_guestPhone_1_usageSlot_1',
+      key: { couponId: 1, guestPhone: 1, usageSlot: 1 },
+      partialFilterExpression: {
+        guestPhone: { $exists: true },
+        usageSlot: { $type: 'number' },
+      },
+    },
+  ];
+
+  // Omit explicit name in conflict spec so a semantically identical index under a custom
+  // name is treated as already satisfied, while name collisions on different keys fail closed.
+  const conflictCheckSpecs: Array<[Record<string, unknown>, Record<string, unknown>]> =
+    targetSpecs.map((spec) => [
+      spec.key,
+      {
+        unique: true,
+        partialFilterExpression: spec.partialFilterExpression,
+      },
+    ]);
+
+  // 1. Inspect existing indexes and fail closed on any conflicting definition (never drop/rename)
+  const existingIndexes = await listExistingIndexesSafe(collectionName, CouponUsage.collection);
+  checkIndexSpecConflicts(collectionName, existingIndexes, conflictCheckSpecs);
+
+  // 2. Read-only legacy & integrity counts (never prints emails, phones, or raw identity values)
+  type CouponUsageCountFilter = Parameters<typeof CouponUsage.countDocuments>[0];
+  const numericUsageSlotCondition = { $type: 'number' };
+  const [
+    totalCount,
+    legacyWithoutSlotCount,
+    nullUserIdWithSlotCount,
+    nullOrEmptyEmailWithSlotCount,
+    nullOrEmptyPhoneWithSlotCount,
+  ] = await Promise.all([
+    CouponUsage.countDocuments({}),
+    CouponUsage.countDocuments({
+      $or: [
+        { usageSlot: { $exists: false } },
+        { usageSlot: null },
+        { usageSlot: { $not: numericUsageSlotCondition } },
+      ],
+    } as unknown as CouponUsageCountFilter),
+    CouponUsage.countDocuments({
+      usageSlot: numericUsageSlotCondition,
+      userId: { $exists: true, $not: { $type: 'objectId' } },
+    } as unknown as CouponUsageCountFilter),
+    CouponUsage.countDocuments({
+      usageSlot: numericUsageSlotCondition,
+      $or: [
+        { guestEmail: { $exists: true, $not: { $type: 'string' } } },
+        { guestEmail: { $type: 'string', $regex: /^\s*$/ } },
+      ],
+    } as unknown as CouponUsageCountFilter),
+    CouponUsage.countDocuments({
+      usageSlot: numericUsageSlotCondition,
+      $or: [
+        { guestPhone: { $exists: true, $not: { $type: 'string' } } },
+        { guestPhone: { $type: 'string', $regex: /^\s*$/ } },
+      ],
+    } as unknown as CouponUsageCountFilter),
+  ]);
+
+  if (nullUserIdWithSlotCount > 0) {
+    throw new Error(
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullUserIdWithSlotCount} record(s) with null/non-ObjectId userId and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (nullOrEmptyEmailWithSlotCount > 0) {
+    throw new Error(
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullOrEmptyEmailWithSlotCount} record(s) with null/empty/non-string guestEmail and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (nullOrEmptyPhoneWithSlotCount > 0) {
+    throw new Error(
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullOrEmptyPhoneWithSlotCount} record(s) with null/empty/non-string guestPhone and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+    );
+  }
+
+  // 3. Read-only duplicate preflight matching exact partialFilterExpression per index
+  for (const spec of targetSpecs) {
+    const duplicates = await CouponUsage.aggregate<{
+      _id: { couponId?: unknown; usageSlot?: unknown };
+      count: number;
+    }>([
+      { $match: spec.partialFilterExpression },
+      {
+        $group: {
+          _id: {
+            couponId: '$couponId',
+            identity: `$${spec.identityField}`,
+            usageSlot: '$usageSlot',
+          },
+          count: { $sum: 1 },
+        },
+      },
+      { $match: { count: { $gt: 1 } } },
+      {
+        $project: {
+          _id: {
+            couponId: '$_id.couponId',
+            usageSlot: '$_id.usageSlot',
+          },
+          count: 1,
+        },
+      },
+      { $limit: 5 },
+    ]);
+
+    if (duplicates.length > 0) {
+      const sample = duplicates[0];
+      throw new Error(
+        `[010] Cannot create "${spec.name}" on ${collectionName}: found ${duplicates.length}+ duplicate (${spec.identityField}) group(s) matching the partial filter (sample couponId=${String(sample?._id?.couponId ?? 'unknown')}, usageSlot=${String(sample?._id?.usageSlot ?? 'unknown')}, count=${sample?.count ?? 0}). Resolve duplicates manually before retrying; no documents or indexes were modified.`
+      );
+    }
+  }
+
+  const existingTargetNames: string[] = [];
+  const missingSpecs: typeof targetSpecs = [];
+  for (const spec of targetSpecs) {
+    const matchingExisting = existingIndexes.find((ex) => indexKeysEqual(ex.key, spec.key));
+    if (matchingExisting) {
+      existingTargetNames.push(matchingExisting.name || spec.name);
+    } else {
+      missingSpecs.push(spec);
+    }
+  }
+
+  if (dryRun) {
+    const pendingNames = missingSpecs.map((s) => s.name);
+    console.log(
+      `[dry-run][010] ${collectionName}: total=${totalCount}, legacyWithoutNumericSlot=${legacyWithoutSlotCount}, duplicates=0, nullOrEmptyIdentityAnomalies=0, existingTargetIndexes=${existingTargetNames.length > 0 ? existingTargetNames.join(', ') : 'none'}, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
+    );
+    return;
+  }
+
+  if (missingSpecs.length === 0) {
+    return;
+  }
+
+  // 4. Create ONLY the missing usageSlot indexes sequentially (never call CouponUsage.createIndexes())
+  for (const spec of missingSpecs) {
+    try {
+      await CouponUsage.collection.createIndex(spec.key, {
+        unique: true,
+        partialFilterExpression: spec.partialFilterExpression,
+        name: spec.name,
+      });
+    } catch (err: unknown) {
+      const details = extractMongoErrorDetails(err);
+      const safeMessage = redactMongoDuplicateKeyValue(details.message);
+      if (details.code === 11000 || details.message.includes('E11000')) {
+        throw new Error(
+          `[010] Duplicate key error (E11000) creating "${spec.name}" on ${collectionName}: ${safeMessage}. Resolve duplicate documents manually before retrying; no documents were deleted.`
+        );
+      }
+      if (
+        details.code === 85 ||
+        details.code === 86 ||
+        details.codeName === 'IndexOptionsConflict' ||
+        details.codeName === 'IndexKeySpecsConflict' ||
+        details.message.includes('IndexOptionsConflict') ||
+        details.message.includes('IndexKeySpecsConflict')
+      ) {
+        throw new Error(
+          `[010] Index conflict (${details.codeName || details.code || 'IndexOptionsConflict'}) creating "${spec.name}" on ${collectionName}: ${safeMessage}. Inspect db.${collectionName}.getIndexes() before retrying.`
+        );
+      }
+      throw new Error(`[010][${collectionName}] createIndex("${spec.name}") failed: ${safeMessage}`);
     }
   }
 }

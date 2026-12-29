@@ -50,7 +50,12 @@ In enterprise e-commerce with thousands of concurrent product lookups and season
 | Index Definition | Type | Rationale & Business Query Covered |
 | :--- | :--- | :--- |
 | `{ code: 1, isActive: 1, expiresAt: 1 }` | Compound | **Checkout Voucher Validation:** Rapidly checks if code (`EIDVIBES`, `WELCOME10`) is active and has not expired. |
-| `{ couponId: 1, userId: 1, orderId: 1 }` | Compound (Unique) | **Fraud Prevention:** Strictly prevents double-redemption of single-use vouchers during high-concurrency checkouts. |
+| `{ couponId: 1, userId: 1, orderId: 1 }` (`partialFilterExpression: { userId: { $exists: true } }`) | Compound (Unique, Partial) | **Per-Order Uniqueness (Registered):** Prevents duplicate coupon application on the same order for authenticated customers. |
+| `{ couponId: 1, guestEmail: 1, orderId: 1 }` (`partialFilterExpression: { guestEmail: { $exists: true } }`) | Compound (Unique, Partial) | **Per-Order Uniqueness (Guest Email):** Prevents duplicate coupon application on the same order keyed by guest email. |
+| `{ couponId: 1, guestPhone: 1, orderId: 1 }` (`partialFilterExpression: { guestPhone: { $exists: true } }`) | Compound (Unique, Partial) | **Per-Order Uniqueness (Guest Phone):** Prevents duplicate coupon application on the same order keyed by guest phone. |
+| `{ couponId: 1, userId: 1, usageSlot: 1 }` (`partialFilterExpression: { userId: { $exists: true }, usageSlot: { $type: "number" } }`) | Compound (Unique, Partial) | **Per-User Concurrency Slot (Registered):** Enforces `perUserLimit` slot uniqueness under concurrent checkouts without touching legacy `CouponUsage` records lacking numeric `usageSlot`. |
+| `{ couponId: 1, guestEmail: 1, usageSlot: 1 }` (`partialFilterExpression: { guestEmail: { $exists: true }, usageSlot: { $type: "number" } }`) | Compound (Unique, Partial) | **Per-User Concurrency Slot (Guest Email):** Enforces `perUserLimit` slot uniqueness across concurrent guest checkouts sharing an email while excluding legacy records without numeric `usageSlot`. |
+| `{ couponId: 1, guestPhone: 1, usageSlot: 1 }` (`partialFilterExpression: { guestPhone: { $exists: true }, usageSlot: { $type: "number" } }`) | Compound (Unique, Partial) | **Per-User Concurrency Slot (Guest Phone):** Enforces `perUserLimit` slot uniqueness across concurrent guest checkouts sharing a phone while excluding legacy records without numeric `usageSlot`. |
 
 ### 2.6. Audit Log Collection (`auditlogs`)
 | Index Definition | Type | Rationale & Business Query Covered |

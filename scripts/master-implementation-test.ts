@@ -11,7 +11,9 @@ import { Order } from '../models/Order';
 import { DeliveryAssignment } from '../models/DeliveryAssignment';
 import { RiderLedgerEntry } from '../models/RiderLedgerEntry';
 import {
+  MigrationRecord,
   migrationRegistry,
+  runMigrations,
   validateMigrationOptions,
   type RunMigrationsOptions,
 } from '../lib/db/migrate';
@@ -252,6 +254,308 @@ async function run(): Promise<void> {
       DeliveryAssignment.collection.indexes = origIndexes;
       DeliveryAssignment.countDocuments = origCount;
       DeliveryAssignment.aggregate = origAgg;
+    }
+  });
+
+  await test('A9: Step 010 exists in migrationRegistry with up/dryRun (no down) and production guard', () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes');
+    assert.ok(step010, 'Missing migration step 010_create_coupon_usage_slot_indexes');
+    assert.equal(typeof step010.up, 'function');
+    assert.equal(typeof step010.dryRun, 'function');
+    assert.equal(step010.down, undefined, 'Additive Step 010 must not define destructive down()');
+
+    const prevEnv = process.env.NODE_ENV;
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    try {
+      mutableEnv.NODE_ENV = 'production';
+      assert.throws(
+        () =>
+          validateMigrationOptions({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: false,
+          }),
+        /Production migration blocked/i
+      );
+      assert.doesNotThrow(() =>
+        validateMigrationOptions({
+          onlyStep: '010_create_coupon_usage_slot_indexes',
+          dryRun: true,
+        })
+      );
+      assert.doesNotThrow(() =>
+        validateMigrationOptions({
+          onlyStep: '010_create_coupon_usage_slot_indexes',
+          dryRun: false,
+          confirmProduction: true,
+          expectedDb: 'oxshoes_prod',
+        })
+      );
+    } finally {
+      mutableEnv.NODE_ENV = prevEnv;
+    }
+  });
+
+  await test('A10: Step 010 creates only the 3 usageSlot indexes (never createIndexes/dropIndex) and dryRun makes zero writes', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origCreateIndexes = CouponUsage.createIndexes;
+    const origDropIndex = CouponUsage.collection.dropIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origRecordFind = MigrationRecord.find;
+    const origRecordCreate = MigrationRecord.create;
+    const MigrationLockModel = mongoose.models.MigrationLock;
+    const origLockFindOneAndUpdate = MigrationLockModel?.findOneAndUpdate;
+
+    const createdCalls: Array<{ key: Record<string, unknown>; opts: Record<string, unknown> }> = [];
+    let bulkCreateIndexesCalled = false;
+    let dropIndexCalled = false;
+    let lockWrites = 0;
+    let ledgerWrites = 0;
+
+    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    MigrationRecord.find = (() => ({
+      sort: () => ({ lean: async () => [] }),
+    })) as unknown as typeof MigrationRecord.find;
+    MigrationRecord.create = (async () => {
+      ledgerWrites++;
+      return [];
+    }) as unknown as typeof MigrationRecord.create;
+    if (MigrationLockModel) {
+      MigrationLockModel.findOneAndUpdate = (async () => {
+        lockWrites++;
+        return null;
+      }) as unknown as typeof MigrationLockModel.findOneAndUpdate;
+    }
+
+    CouponUsage.collection.indexes = (async () => [
+      { name: '_id_', key: { _id: 1 } },
+      { name: 'couponId_1_userId_1_orderId_1', key: { couponId: 1, userId: 1, orderId: 1 }, unique: true, partialFilterExpression: { userId: { $exists: true } } },
+    ]) as unknown as typeof CouponUsage.collection.indexes;
+    CouponUsage.collection.createIndex = (async (
+      key: Record<string, unknown>,
+      opts: Record<string, unknown>
+    ) => {
+      createdCalls.push({ key, opts });
+      return String(opts.name ?? 'created');
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.createIndexes = (async () => {
+      bulkCreateIndexesCalled = true;
+      return [];
+    }) as unknown as typeof CouponUsage.createIndexes;
+    CouponUsage.collection.dropIndex = (async () => {
+      dropIndexCalled = true;
+      return {};
+    }) as unknown as typeof CouponUsage.collection.dropIndex;
+    CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+
+    try {
+      const dryReport = await runMigrations({
+        onlyStep: '010_create_coupon_usage_slot_indexes',
+        dryRun: true,
+      });
+      assert.equal(dryReport.success, true);
+      assert.deepEqual(dryReport.pendingSteps, ['010_create_coupon_usage_slot_indexes']);
+      assert.equal(createdCalls.length, 0, 'Dry-run must not call createIndex');
+      assert.equal(lockWrites, 0, 'Dry-run must not acquire migration lock');
+      assert.equal(ledgerWrites, 0, 'Dry-run must not write migration ledger');
+
+      await step010.up();
+      assert.equal(bulkCreateIndexesCalled, false, 'Must NEVER call CouponUsage.createIndexes()');
+      assert.equal(dropIndexCalled, false, 'Must NEVER drop existing indexes');
+      assert.equal(createdCalls.length, 3);
+
+      assert.deepEqual(createdCalls[0].key, { couponId: 1, userId: 1, usageSlot: 1 });
+      assert.equal(createdCalls[0].opts.unique, true);
+      assert.deepEqual(createdCalls[0].opts.partialFilterExpression, {
+        userId: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+
+      assert.deepEqual(createdCalls[1].key, { couponId: 1, guestEmail: 1, usageSlot: 1 });
+      assert.equal(createdCalls[1].opts.unique, true);
+      assert.deepEqual(createdCalls[1].opts.partialFilterExpression, {
+        guestEmail: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+
+      assert.deepEqual(createdCalls[2].key, { couponId: 1, guestPhone: 1, usageSlot: 1 });
+      assert.equal(createdCalls[2].opts.unique, true);
+      assert.deepEqual(createdCalls[2].opts.partialFilterExpression, {
+        guestPhone: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+    } finally {
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.createIndexes = origCreateIndexes;
+      CouponUsage.collection.dropIndex = origDropIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+      MigrationRecord.find = origRecordFind;
+      MigrationRecord.create = origRecordCreate;
+      if (MigrationLockModel && origLockFindOneAndUpdate) {
+        MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
+      }
+      if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+    }
+  });
+
+  await test('A11: Step 010 fails closed on conflicting indexes, duplicate slots, and null/empty identity anomalies without leaking PII', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origDropIndex = CouponUsage.collection.dropIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+
+    let createCalled = false;
+    let dropCalled = false;
+    CouponUsage.collection.createIndex = (async () => {
+      createCalled = true;
+      return '';
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.collection.dropIndex = (async () => {
+      dropCalled = true;
+      return {};
+    }) as unknown as typeof CouponUsage.collection.dropIndex;
+    CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+
+    try {
+      // 1. Conflicting index (wrong unique/partialFilterExpression)
+      CouponUsage.collection.indexes = (async () => [
+        { name: '_id_', key: { _id: 1 } },
+        {
+          name: 'couponId_1_guestEmail_1_usageSlot_1',
+          key: { couponId: 1, guestEmail: 1, usageSlot: 1 },
+          unique: false,
+          partialFilterExpression: { guestEmail: { $exists: true } },
+        },
+      ]) as unknown as typeof CouponUsage.collection.indexes;
+
+      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict/i);
+      assert.equal(createCalled, false);
+      assert.equal(dropCalled, false);
+
+      // 2. Null/empty identity anomaly
+      CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+      let countCall = 0;
+      CouponUsage.countDocuments = (async () => {
+        countCall++;
+        return countCall === 4 ? 2 : 0; // null/empty guestEmail with numeric usageSlot
+      }) as unknown as typeof CouponUsage.countDocuments;
+      await assert.rejects(() => step010.up(), /null\/empty\/non-string guestEmail/i);
+      assert.equal(createCalled, false);
+
+      // 3. Duplicate group preflight rejection (verify zero email/phone leaked)
+      CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+      let aggCall = 0;
+      CouponUsage.aggregate = (async () => {
+        aggCall++;
+        if (aggCall === 2) {
+          return [
+            {
+              _id: {
+                couponId: '65f000000000000000000001',
+                identity: 'secret-customer@example.com',
+                usageSlot: 1,
+              },
+              count: 2,
+            },
+          ];
+        }
+        return [];
+      }) as unknown as typeof CouponUsage.aggregate;
+
+      await assert.rejects(
+        () => step010.up(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /duplicate \(guestEmail\) group/i);
+          assert.equal(err.message.includes('secret-customer@example.com'), false, 'Must never leak PII');
+          return true;
+        }
+      );
+      assert.equal(createCalled, false);
+    } finally {
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.collection.dropIndex = origDropIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+    }
+  });
+
+  await test('A12: Step 010 partial creation recovery creates only missing indexes and scrubs PII from E11000', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+
+    const existingInDb: Array<Record<string, unknown>> = [{ name: '_id_', key: { _id: 1 } }];
+    const rerunCreatedNames: string[] = [];
+    let attempt = 0;
+
+    CouponUsage.collection.indexes = (async () => [...existingInDb]) as unknown as typeof CouponUsage.collection.indexes;
+    CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+    CouponUsage.collection.createIndex = (async (
+      key: Record<string, unknown>,
+      opts: Record<string, unknown>
+    ) => {
+      const idxName = String(opts.name ?? '');
+      if (attempt === 0 && idxName === 'couponId_1_guestEmail_1_usageSlot_1') {
+        throw Object.assign(
+          new Error('E11000 duplicate key error dup key: { guestEmail: "pii@ox.test", usageSlot: 1 }'),
+          { code: 11000 }
+        );
+      }
+      existingInDb.push({
+        name: idxName,
+        key,
+        unique: opts.unique,
+        partialFilterExpression: opts.partialFilterExpression,
+      });
+      if (attempt > 0) {
+        rerunCreatedNames.push(idxName);
+      }
+      return idxName;
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+
+    try {
+      await assert.rejects(
+        () => step010.up(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /Duplicate key error/i);
+          assert.equal(err.message.includes('pii@ox.test'), false, 'E11000 dup key PII must be redacted');
+          return true;
+        }
+      );
+      assert.equal(existingInDb.length, 2, 'First index remains created after partial failure');
+
+      attempt = 1;
+      await step010.up();
+      assert.deepEqual(rerunCreatedNames, [
+        'couponId_1_guestEmail_1_usageSlot_1',
+        'couponId_1_guestPhone_1_usageSlot_1',
+      ]);
+
+      // Third run: already satisfied -> zero calls
+      rerunCreatedNames.length = 0;
+      await step010.up();
+      assert.deepEqual(rerunCreatedNames, []);
+    } finally {
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
     }
   });
 

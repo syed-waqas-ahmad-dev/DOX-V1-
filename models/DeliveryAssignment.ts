@@ -6,7 +6,13 @@
  */
 
 import { Schema, model, models, type Model, type HydratedDocument } from 'mongoose';
-import { DeliveryAssignmentStatus, type IDeliveryAssignment } from '@/types';
+import {
+  CodCollectionStatus,
+  DeliveryAssignmentEndReason,
+  DeliveryAssignmentStatus,
+  OrderStatus,
+  type IDeliveryAssignment,
+} from '@/types';
 
 export interface IDeliveryAssignmentDocument extends Omit<IDeliveryAssignment, '_id'> {}
 
@@ -55,6 +61,34 @@ const deliveryAssignmentSchema = new Schema<IDeliveryAssignmentDocument, Deliver
       type: Boolean,
       default: false,
       index: true,
+    },
+    codCollectionStatus: {
+      type: String,
+      enum: Object.values(CodCollectionStatus),
+      default: CodCollectionStatus.PENDING,
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
+    previousOrderStatus: {
+      type: String,
+      enum: Object.values(OrderStatus),
+    },
+    previousCourier: {
+      type: String,
+      trim: true,
+    },
+    endedAt: {
+      type: Date,
+    },
+    endedBy: {
+      type: String,
+      trim: true,
+    },
+    endReason: {
+      type: String,
+      enum: Object.values(DeliveryAssignmentEndReason),
     },
     deliveryAddress: {
       type: String,
@@ -127,6 +161,16 @@ const deliveryAssignmentSchema = new Schema<IDeliveryAssignmentDocument, Deliver
     versionKey: false,
   }
 );
+
+deliveryAssignmentSchema.index(
+  { orderId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { isActive: true },
+    name: 'orderId_active_unique',
+  }
+);
+deliveryAssignmentSchema.index({ orderId: 1, isActive: 1 }, { name: 'orderId_1_isActive_1' });
 
 export const DeliveryAssignment: DeliveryAssignmentModelType =
   (models.DeliveryAssignment as DeliveryAssignmentModelType) ||

@@ -194,13 +194,17 @@ export function canUseMockDatabase(): boolean {
   return true;
 }
 
+export interface ConnectDatabaseOptions {
+  autoIndex?: boolean;
+}
+
 /**
  * Establishes or retrieves the cached singleton MongoDB connection.
  * Configured with enterprise connection pooling, fail-fast buffering, and graceful offline fallback.
  *
  * @returns Promise resolving to active Mongoose instance or null if offline/mock mode
  */
-export async function connectToDatabase(): Promise<Mongoose | null> {
+export async function connectToDatabase(options?: ConnectDatabaseOptions): Promise<Mongoose | null> {
   // Fail fast, don't hang requests if disconnected
   mongoose.set('bufferCommands', false);
   mongoose.set('strictQuery', true);
@@ -225,14 +229,19 @@ export async function connectToDatabase(): Promise<Mongoose | null> {
 
   // If a connection attempt is in-flight, await the same promise
   if (!cached.promise) {
-    const options: mongoose.ConnectOptions = {
+    const resolvedAutoIndex =
+      typeof options?.autoIndex === 'boolean'
+        ? options.autoIndex
+        : process.env.NODE_ENV !== 'production';
+
+    const connectOptions: mongoose.ConnectOptions = {
       ...(dbName ? { dbName } : {}),
       maxPoolSize: 10,
       minPoolSize: 0,
       socketTimeoutMS: 45000,
       serverSelectionTimeoutMS: 5000,
       family: 4,
-      autoIndex: process.env.NODE_ENV !== 'production',
+      autoIndex: resolvedAutoIndex,
     };
 
     let isAttemptingConnect = true;
@@ -261,7 +270,7 @@ export async function connectToDatabase(): Promise<Mongoose | null> {
 
     const attemptConnect = async (): Promise<Mongoose | null> => {
       try {
-        const instance = await mongoose.connect(uri, options);
+        const instance = await mongoose.connect(uri, connectOptions);
         cached.conn = instance;
         return instance;
       } catch (firstErr: unknown) {
@@ -269,7 +278,7 @@ export async function connectToDatabase(): Promise<Mongoose | null> {
         console.warn('[OX Shoes DB] Initial connect failed, retrying once:', sanitizeMongoLogMessage(firstMsg));
         await new Promise((resolve) => setTimeout(resolve, 150));
         try {
-          const retryInstance = await mongoose.connect(uri, options);
+          const retryInstance = await mongoose.connect(uri, connectOptions);
           cached.conn = retryInstance;
           return retryInstance;
         } catch (retryErr: unknown) {

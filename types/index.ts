@@ -851,6 +851,20 @@ export enum DeliveryAssignmentStatus {
   RETURNED = 'returned',
 }
 
+export enum DeliveryAssignmentEndReason {
+  UNASSIGNED = 'unassigned',
+  REASSIGNED = 'reassigned',
+  FAILED = 'failed',
+  ORDER_CANCELLED = 'order_cancelled',
+  ORDER_RETURNED = 'order_returned',
+}
+
+export enum CodCollectionStatus {
+  PENDING = 'pending',
+  COLLECTED = 'collected',
+  NOT_APPLICABLE = 'not_applicable',
+}
+
 export interface IDeliveryPartner {
   _id: Types.ObjectId | string;
   name: string;
@@ -932,6 +946,13 @@ export interface IDeliveryAssignment {
   status: DeliveryAssignmentStatus;
   codAmount: number;
   codCollected: boolean;
+  codCollectionStatus?: CodCollectionStatus;
+  isActive?: boolean;
+  previousOrderStatus?: OrderStatus;
+  previousCourier?: string;
+  endedAt?: Date | string;
+  endedBy?: string;
+  endReason?: DeliveryAssignmentEndReason;
   deliveryAddress: string;
   villageAddress?: string;
   postalCode?: string;

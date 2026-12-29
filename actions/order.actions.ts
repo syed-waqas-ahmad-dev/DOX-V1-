@@ -16,6 +16,7 @@ import {
   isDatabaseConnected,
 } from '@/lib/db/connect';
 import { Order } from '@/models/Order';
+import { DeliveryAssignment } from '@/models/DeliveryAssignment';
 import { Product } from '@/models/Product';
 import { Coupon } from '@/models/Coupon';
 import { CouponUsage } from '@/models/CouponUsage';
@@ -25,10 +26,9 @@ import { successResponse, errorResponse, type ActionResult } from '@/lib/respons
 import { z } from 'zod';
 import { AppError, handleActionError } from '@/lib/error-handler';
 import { checkoutOrderSchema, type CheckoutOrderInput } from '@/lib/validators';
-import { COD_MAX_LIMIT_WITHOUT_OTP } from '@/lib/constants';
 import { MockDb } from '@/lib/db/mock-store';
 import { Notification } from '@/models/Notification';
-import { OrderStatus, PaymentMethod, PaymentStatus, Courier, type IOrder, type IOrderItem, NotificationType, type CreateOrderPayload, UserRole, Department } from '@/types';
+import { OrderStatus, PaymentMethod, PaymentStatus, Courier, DeliveryAssignmentEndReason, type IOrder, type IOrderItem, NotificationType, type CreateOrderPayload, UserRole, Department } from '@/types';
 import { isValidCoordinatePair } from '@/lib/cities';
 import mongoose, { Types } from 'mongoose';
 import { getServerSession } from 'next-auth';
@@ -50,9 +50,8 @@ import { escapeRegex } from '@/lib/sanitize';
 import {
   signGuestOrderToken,
   verifyGuestOrderToken,
-  consumeCodOtpTokenPersistent,
-  releaseCodOtpTokenPersistent,
 } from '@/lib/guest-order-token';
+import { matchesIdempotencyRequestIntent, type IdempotencyRequestIntent } from '@/lib/order-idempotency';
 
 const ORDER_RATE_LIMIT_IP_MAX = 10;
 const ORDER_RATE_LIMIT_IP_WINDOW_MS = 900000;
@@ -386,7 +385,7 @@ export async function createOrder(
   let validatedGuestEmail: string | undefined;
   let validatedGuestPhone: string | undefined;
   let validatedShippingPhone: string | undefined;
-  let consumedOtpJti: string | undefined;
+  let incomingRequestIntent: IdempotencyRequestIntent | null = null;
 
   try {
     await connectToDatabase();
@@ -470,6 +469,20 @@ export async function createOrder(
       }
     }
 
+    incomingRequestIntent = {
+      paymentMethod: validatedData.paymentMethod,
+      shippingPhone: validatedShippingPhone,
+      shippingCity: validatedData.shippingAddress.city,
+      couponCode: validatedData.couponCode || null,
+      items: payload.items.map((item) => ({
+        productId: item.productId,
+        sku: item.variantSku || null,
+        size: item.size || null,
+        color: item.color || null,
+        quantity: item.quantity,
+      })),
+    };
+
     // Derive Authoritative User Identity from Session early (for both MockDb and live DB)
     let session = null;
     try {
@@ -507,15 +520,21 @@ export async function createOrder(
           if (!isOwner) {
             return errorResponse('Unauthorized: Duplicate idempotency key belongs to another customer.');
           }
+          if (
+            incomingRequestIntent &&
+            !matchesIdempotencyRequestIntent(existingMockOrder, incomingRequestIntent)
+          ) {
+            return errorResponse(
+              'Idempotency key conflict: this key was already used for a different checkout request.'
+            );
+          }
           const isGuestOrder = !existingMockOrder.userId || existingMockOrder.userId.toString() === 'guest';
           const guestAccessToken = isGuestOrder
             ? signGuestOrderToken(existingMockOrder._id.toString(), existingMockOrder.orderNumber)
             : undefined;
           return successResponse({
             order: existingMockOrder,
-            requiresOtp:
-              existingMockOrder.paymentMethod === PaymentMethod.COD &&
-              existingMockOrder.totalAmount > COD_MAX_LIMIT_WITHOUT_OTP,
+            requiresOtp: false,
             ...(guestAccessToken ? { guestAccessToken } : {}),
           });
         }
@@ -620,20 +639,10 @@ export async function createOrder(
         appliedCouponDoc
       );
 
-      const requiresOtp = pricing.totalAmount > COD_MAX_LIMIT_WITHOUT_OTP;
-      if (requiresOtp) {
-        const phoneToVerify = validatedData.shippingAddress.phone || validatedData.guestPhone || '';
-        const otpConsume = await consumeCodOtpTokenPersistent(
-          validatedData.codOtpToken,
-          phoneToVerify
-        );
-        if (!otpConsume.valid) {
-          return errorResponse('Phone verification required for Cash on Delivery orders over PKR 10,000.');
-        }
-        consumedOtpJti = otpConsume.jti;
-      }
+      // Q10: OTP requirement removed for COD orders over PKR 10,000 (Q8 provider deferred).
+      const requiresOtp = false;
 
-      // Deduct MockDb stock after OTP and coupon validation succeed
+      // Deduct MockDb stock after coupon validation succeeds
       for (const ded of mockDeductions) {
         const current = MockDb.getProductById(ded.productId);
         if (!current) continue;
@@ -726,15 +735,21 @@ export async function createOrder(
         if (!isOwner) {
           return errorResponse('Unauthorized: Duplicate idempotency key belongs to another customer.');
         }
+        if (
+          incomingRequestIntent &&
+          !matchesIdempotencyRequestIntent(existingOrder, incomingRequestIntent)
+        ) {
+          return errorResponse(
+            'Idempotency key conflict: this key was already used for a different checkout request.'
+          );
+        }
         const isExistingGuest = !existingOrder.userId || existingOrder.userId.toString() === 'guest';
         const guestAccessToken = isExistingGuest
           ? signGuestOrderToken(existingOrder._id.toString(), existingOrder.orderNumber)
           : undefined;
         return successResponse({
           order: JSON.parse(JSON.stringify(existingOrder)),
-          requiresOtp:
-            existingOrder.paymentMethod === PaymentMethod.COD &&
-            existingOrder.totalAmount > COD_MAX_LIMIT_WITHOUT_OTP,
+          requiresOtp: false,
           ...(guestAccessToken ? { guestAccessToken } : {}),
         });
       }
@@ -917,20 +932,8 @@ export async function createOrder(
       appliedCouponDoc
     );
 
-    // 5. Check if COD requires OTP (orders > PKR 10,000)
-    const requiresOtp = pricing.totalAmount > COD_MAX_LIMIT_WITHOUT_OTP;
-
-    if (requiresOtp) {
-      const phoneToVerify = validatedData.shippingAddress.phone || validatedData.guestPhone || '';
-      const otpConsume = await consumeCodOtpTokenPersistent(
-        validatedData.codOtpToken,
-        phoneToVerify
-      );
-      if (!otpConsume.valid) {
-        return errorResponse('Phone verification required for Cash on Delivery orders over PKR 10,000.');
-      }
-      consumedOtpJti = otpConsume.jti;
-    }
+    // 5. Q10: OTP requirement removed for COD orders over PKR 10,000 (Q8 provider deferred).
+    const requiresOtp = false;
 
     // 6. Generate Order Number: OX-YYYY-XXXX & Courier Tracking
     const currentYear = new Date().getFullYear();
@@ -1089,15 +1092,21 @@ export async function createOrder(
           if (!isOwner) {
             return errorResponse('Unauthorized: Duplicate idempotency key belongs to another customer.');
           }
+          if (
+            incomingRequestIntent &&
+            !matchesIdempotencyRequestIntent(existingOrder, incomingRequestIntent)
+          ) {
+            return errorResponse(
+              'Idempotency key conflict: this key was already used for a different checkout request.'
+            );
+          }
           const isExistingGuest = !existingOrder.userId || existingOrder.userId.toString() === 'guest';
           const guestAccessToken = isExistingGuest
             ? signGuestOrderToken(existingOrder._id.toString(), existingOrder.orderNumber)
             : undefined;
           return successResponse({
             order: JSON.parse(JSON.stringify(existingOrder)),
-            requiresOtp:
-              existingOrder.paymentMethod === PaymentMethod.COD &&
-              existingOrder.totalAmount > COD_MAX_LIMIT_WITHOUT_OTP,
+            requiresOtp: false,
             ...(guestAccessToken ? { guestAccessToken } : {}),
           });
         }
@@ -1105,7 +1114,6 @@ export async function createOrder(
         // Fall through to handleActionError if lookup also fails
       }
     }
-    await releaseCodOtpTokenPersistent(consumedOtpJti);
     return handleActionError(error);
   }
 }
@@ -1596,8 +1604,27 @@ export async function updateOrderStatus(
       if (!canUseMockDatabase()) {
         return errorResponse('Database connection unavailable. Cannot update order status.');
       }
+      const isCancelOrReturn =
+        cleanUpdates.status === OrderStatus.CANCELLED || cleanUpdates.status === OrderStatus.RETURNED;
+      const existingMock = MockDb.getOrderById(orderId);
+      if (!existingMock) return errorResponse('Order not found.');
+      if (isCancelOrReturn && existingMock.status === OrderStatus.DELIVERED) {
+        return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
+      }
+
       const updated = MockDb.updateOrderStatus(orderId, cleanUpdates);
       if (!updated) return errorResponse('Order not found.');
+      if (isCancelOrReturn) {
+        const endReason =
+          cleanUpdates.status === OrderStatus.RETURNED
+            ? DeliveryAssignmentEndReason.ORDER_RETURNED
+            : DeliveryAssignmentEndReason.ORDER_CANCELLED;
+        for (const a of MockDb.getDeliveryAssignments()) {
+          if (a.orderId.toString() === orderId && a.isActive !== false) {
+            MockDb.closeDeliveryAssignment(a._id.toString(), endReason, auth.userId || 'system');
+          }
+        }
+      }
       return successResponse(updated);
     }
 
@@ -1616,6 +1643,9 @@ export async function updateOrderStatus(
         const orderDoc = await Order.findById(orderId).session(dbSession).lean();
         if (!orderDoc) {
           return errorResponse('Order not found.');
+        }
+        if (orderDoc.status === OrderStatus.DELIVERED) {
+          return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
         }
 
         if (!orderDoc.isRestocked && Array.isArray(orderDoc.orderItems)) {
@@ -1664,7 +1694,7 @@ export async function updateOrderStatus(
 
           // Phase 2: Atomically claim isRestocked flag BEFORE incrementing stock to prevent double-restocking
           restockedOrderDoc = await Order.findOneAndUpdate(
-            { _id: orderId, isRestocked: { $ne: true } },
+            { _id: orderId, isRestocked: { $ne: true }, status: { $ne: OrderStatus.DELIVERED } },
             { $set: { ...cleanUpdates, isRestocked: true, restockedAt: new Date() } },
             { session: dbSession, returnDocument: 'after' }
           ).lean();
@@ -1697,17 +1727,43 @@ export async function updateOrderStatus(
           }
         }
 
-        // If already restocked previously, still update status/metadata if needed
+        // If already restocked previously, still update status/metadata if needed (unless concurrently delivered)
         if (!restockedOrderDoc) {
-          restockedOrderDoc = await Order.findByIdAndUpdate(
-            orderId,
+          restockedOrderDoc = await Order.findOneAndUpdate(
+            { _id: orderId, status: { $ne: OrderStatus.DELIVERED } },
             { $set: { ...cleanUpdates, isRestocked: true, restockedAt: orderDoc.restockedAt || new Date() } },
             { session: dbSession, returnDocument: 'after' }
           ).lean();
         }
 
+        if (!restockedOrderDoc) {
+          return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
+        }
+
         // Phase 4: Cancel referral with session propagation & actor attribution
         await cancelReferralInternal(orderId, dbSession, auth.userId || undefined);
+
+        // Phase 5 (B-01 / Q16d): Soft-close any active DeliveryAssignment inside the same transaction
+        // while preserving its operational status.
+        const assignmentEndReason =
+          cleanUpdates.status === OrderStatus.RETURNED
+            ? DeliveryAssignmentEndReason.ORDER_RETURNED
+            : DeliveryAssignmentEndReason.ORDER_CANCELLED;
+        await DeliveryAssignment.updateMany(
+          {
+            orderId: new Types.ObjectId(orderId),
+            isActive: { $ne: false },
+          },
+          {
+            $set: {
+              isActive: false,
+              endedAt: new Date(),
+              endedBy: auth.userId || 'system',
+              endReason: assignmentEndReason,
+            },
+          },
+          { session: dbSession }
+        );
       }
 
       const updated =

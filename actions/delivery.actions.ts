@@ -14,6 +14,8 @@ import { DeliveryLog } from '@/models/DeliveryLog';
 import { Order } from '@/models/Order';
 import { MockDb } from '@/lib/db/mock-store';
 import {
+  CodCollectionStatus,
+  DeliveryAssignmentEndReason,
   DeliveryPartnerStatus,
   DeliveryAssignmentStatus,
   OrderStatus,
@@ -60,6 +62,22 @@ import {
 } from '@/lib/services/rider-registration.service';
 import { recordDeliveryCompletionEntries } from '@/lib/services/rider-ledger.service';
 import { executeWithOptionalTransaction } from '@/lib/services/wallet.service';
+import {
+  buildOrderSnapshotRestoreUpdate,
+  canAssignOrderStatus,
+  canReassignAssignment,
+  canUnassignAssignment,
+  evaluateDeliveryCompletionCod,
+  isAssignmentActive,
+  isCityCompatible,
+} from '@/lib/delivery-lifecycle';
+
+function isMongoDuplicateKeyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { code?: unknown; message?: unknown };
+  if (candidate.code === 11000) return true;
+  return typeof candidate.message === 'string' && candidate.message.includes('E11000');
+}
 
 declare module '@/types' {
   interface IOrder {
@@ -830,8 +848,33 @@ export async function assignOrderToPartner(
       const partner = MockDb.getDeliveryPartnerById(input.partnerId);
 
       if (!order) return errorResponse('Order not found.');
-      if (!partner) return errorResponse('Delivery partner not found.');
-      if ((order.version ?? 0) !== input.expectedVersion) return errorResponse('This was updated by someone else, please refresh');
+      if (!partner || partner.isDeleted || partner.status !== DeliveryPartnerStatus.ACTIVE) {
+        return errorResponse('Active delivery partner not found.');
+      }
+      if (!canAssignOrderStatus(order.status)) {
+        return errorResponse('Cannot assign a delivered, cancelled, or returned order.');
+      }
+      if (!isCityCompatible(order.shippingAddress?.city, partner.city)) {
+        return errorResponse('City mismatch');
+      }
+      if ((order.version ?? 0) !== input.expectedVersion) {
+        return errorResponse('This was updated by someone else, please refresh');
+      }
+
+      const existingActive = MockDb.getDeliveryAssignments().find(
+        (a) => a.orderId.toString() === order._id.toString() && isAssignmentActive(a)
+      );
+      if (existingActive) {
+        return errorResponse(
+          'Order already has an active delivery assignment. Use reassign instead.'
+        );
+      }
+
+      const rawTotal = order.totalAmount ?? 0;
+      const isPrepaidOrZero = order.paymentStatus === PaymentStatus.PAID || rawTotal <= 0;
+      const codAmount = isPrepaidOrZero ? 0 : rawTotal;
+      const codCollectionStatus =
+        codAmount > 0 ? CodCollectionStatus.PENDING : CodCollectionStatus.NOT_APPLICABLE;
 
       const shipAddr = order.shippingAddress as unknown as Record<string, unknown> | undefined;
       const formattedAddr = formatAssignmentDeliveryAddress(shipAddr, partner.city);
@@ -842,8 +885,12 @@ export async function assignOrderToPartner(
         partnerName: partner.name,
         partnerPhone: partner.phone,
         status: DeliveryAssignmentStatus.ASSIGNED,
-        codAmount: order.paymentStatus === PaymentStatus.PAID ? 0 : order.totalAmount || 0,
+        isActive: true,
+        previousOrderStatus: order.status,
+        ...(order.courier ? { previousCourier: order.courier } : {}),
+        codAmount,
         codCollected: false,
+        codCollectionStatus,
         deliveryAddress: formattedAddr.deliveryAddress,
         villageAddress: formattedAddr.villageAddress,
         postalCode: formattedAddr.postalCode,
@@ -860,7 +907,10 @@ export async function assignOrderToPartner(
       // Update order status in mock store
       MockDb.updateOrderStatus(order._id.toString(), {
         status: OrderStatus.SHIPPED,
+        courier: `OX Express Rider (${partner.name})`,
         trackingNumber: `OX-RIDER-${partner.phone.slice(-4)}-${order.orderNumber.replace(/\D/g, '').slice(-4)}`,
+        riderId: partner._id.toString(),
+        riderStatus: 'assigned',
         version: (order.version ?? 0) + 1,
       });
 
@@ -871,79 +921,146 @@ export async function assignOrderToPartner(
       return errorResponse('Invalid Order ID or Delivery Partner ID.');
     }
 
-    const [order, partner] = await Promise.all([
-      Order.findById(input.orderId),
-      DeliveryPartner.findById(input.partnerId),
-    ]);
+    try {
+      return await executeWithOptionalTransaction<ActionResult<IDeliveryAssignment>>(
+        async (session) => {
+          if (!session) {
+            throw new AppError('Active MongoDB transaction session is required.');
+          }
 
-    if (!order) return errorResponse('Order not found.');
-    if (!partner || partner.isDeleted || partner.status !== DeliveryPartnerStatus.ACTIVE) {
-      return errorResponse('Active delivery partner not found.');
+          const [order, partner] = await Promise.all([
+            Order.findById(input.orderId).session(session),
+            DeliveryPartner.findById(input.partnerId).session(session),
+          ]);
+
+          if (!order) return errorResponse('Order not found.');
+          if (!partner || partner.isDeleted || partner.status !== DeliveryPartnerStatus.ACTIVE) {
+            return errorResponse('Active delivery partner not found.');
+          }
+          if (!canAssignOrderStatus(order.status)) {
+            return errorResponse('Cannot assign a delivered, cancelled, or returned order.');
+          }
+          if (!isCityCompatible(order.shippingAddress?.city, partner.city)) {
+            return errorResponse('City mismatch');
+          }
+          if ((order.version ?? 0) !== input.expectedVersion) {
+            return errorResponse('This was updated by someone else, please refresh');
+          }
+
+          const existingActive = await DeliveryAssignment.findOne({
+            orderId: order._id,
+            isActive: { $ne: false },
+          })
+            .select('_id')
+            .session(session)
+            .lean();
+          if (existingActive) {
+            return errorResponse(
+              'Order already has an active delivery assignment. Use reassign instead.'
+            );
+          }
+
+          const rawTotal = order.totalAmount ?? 0;
+          const isPrepaidOrZero = order.paymentStatus === PaymentStatus.PAID || rawTotal <= 0;
+          const codAmount = isPrepaidOrZero ? 0 : rawTotal;
+          const codCollectionStatus =
+            codAmount > 0 ? CodCollectionStatus.PENDING : CodCollectionStatus.NOT_APPLICABLE;
+
+          const shipAddr = order.shippingAddress as unknown as Record<string, unknown> | undefined;
+          const formattedAddr = formatAssignmentDeliveryAddress(shipAddr, partner.city);
+          const now = new Date();
+          const trackingNumber = `OX-RIDER-${partner.phone.slice(-4)}-${order.orderNumber.replace(/\D/g, '').slice(-4)}`;
+
+          // Atomic version and status CAS on Order before creating assignment
+          const updatedOrder = await Order.findOneAndUpdate(
+            {
+              _id: order._id,
+              version: input.expectedVersion,
+              status: {
+                $nin: [
+                  OrderStatus.DELIVERED,
+                  OrderStatus.CANCELLED,
+                  OrderStatus.RETURNED,
+                ],
+              },
+            },
+            {
+              $set: {
+                status: OrderStatus.SHIPPED,
+                courier: `OX Express Rider (${partner.name})`,
+                trackingNumber,
+                riderId: partner._id,
+                riderStatus: 'assigned',
+                lastUpdatedBy: adminAuth.adminId,
+              },
+              $inc: { version: 1 },
+            },
+            { new: true, session }
+          );
+
+          if (!updatedOrder) {
+            return errorResponse('This was updated by someone else, please refresh');
+          }
+
+          const createdDocs = await DeliveryAssignment.create(
+            [
+              {
+                orderId: order._id,
+                orderNumber: order.orderNumber,
+                partnerId: partner._id,
+                partnerName: partner.name,
+                partnerPhone: partner.phone,
+                status: DeliveryAssignmentStatus.ASSIGNED,
+                isActive: true,
+                previousOrderStatus: order.status,
+                ...(order.courier ? { previousCourier: order.courier } : {}),
+                codAmount,
+                codCollected: false,
+                codCollectionStatus,
+                deliveryAddress: formattedAddr.deliveryAddress,
+                villageAddress: formattedAddr.villageAddress,
+                postalCode: formattedAddr.postalCode,
+                ...(formattedAddr.deliveryCoordinates
+                  ? { deliveryCoordinates: formattedAddr.deliveryCoordinates }
+                  : {}),
+                city: formattedAddr.city,
+                customerName: (typeof shipAddr?.fullName === 'string' ? shipAddr.fullName : '') || 'Customer',
+                customerPhone: (typeof shipAddr?.phone === 'string' ? shipAddr.phone : '') || '',
+                assignedAt: now,
+                assignedByAdmin: adminAuth.adminName || 'Super Admin',
+              },
+            ],
+            { session }
+          );
+          const assignment = createdDocs[0];
+
+          await DeliveryLog.create(
+            [
+              {
+                assignmentId: assignment._id,
+                partnerId: partner._id,
+                status: 'Assigned to Rider',
+                note: `Assigned to ${partner.name} by ${adminAuth.adminName || 'Admin'}`,
+              },
+            ],
+            { session }
+          );
+
+          return successResponse(
+            assignment.toObject() as unknown as IDeliveryAssignment,
+            `Order ${order.orderNumber} assigned to ${partner.name}.`
+          );
+        },
+        { allowStandaloneFallback: false }
+      );
+    } catch (txErr: unknown) {
+      if (isMongoDuplicateKeyError(txErr)) {
+        return errorResponse(
+          'Order already has an active delivery assignment. Please refresh and use reassign.'
+        );
+      }
+      throw txErr;
     }
-    if ((order.version ?? 0) !== input.expectedVersion) return errorResponse('This was updated by someone else, please refresh');
-
-    const shipAddr = order.shippingAddress as unknown as Record<string, unknown> | undefined;
-    const formattedAddr = formatAssignmentDeliveryAddress(shipAddr, partner.city);
-
-    // Check if assignment already exists
-    let assignment = await DeliveryAssignment.findOne({ orderId: order._id });
-    if (assignment) {
-      assignment.partnerId = partner._id;
-      assignment.partnerName = partner.name;
-      assignment.partnerPhone = partner.phone;
-      assignment.status = DeliveryAssignmentStatus.ASSIGNED;
-      assignment.deliveryAddress = formattedAddr.deliveryAddress;
-      assignment.villageAddress = formattedAddr.villageAddress;
-      assignment.postalCode = formattedAddr.postalCode;
-      assignment.deliveryCoordinates = formattedAddr.deliveryCoordinates;
-      assignment.city = formattedAddr.city;
-      assignment.assignedAt = new Date();
-      assignment.assignedByAdmin = adminAuth.adminName || 'Super Admin';
-      await assignment.save();
-    } else {
-      assignment = await DeliveryAssignment.create({
-        orderId: order._id,
-        orderNumber: order.orderNumber,
-        partnerId: partner._id,
-        partnerName: partner.name,
-        partnerPhone: partner.phone,
-        status: DeliveryAssignmentStatus.ASSIGNED,
-        codAmount: order.paymentStatus === PaymentStatus.PAID ? 0 : order.totalAmount || 0,
-        codCollected: false,
-        deliveryAddress: formattedAddr.deliveryAddress,
-        villageAddress: formattedAddr.villageAddress,
-        postalCode: formattedAddr.postalCode,
-        ...(formattedAddr.deliveryCoordinates
-          ? { deliveryCoordinates: formattedAddr.deliveryCoordinates }
-          : {}),
-        city: formattedAddr.city,
-        customerName: (typeof shipAddr?.fullName === 'string' ? shipAddr.fullName : '') || 'Customer',
-        customerPhone: (typeof shipAddr?.phone === 'string' ? shipAddr.phone : '') || '',
-        assignedAt: new Date(),
-        assignedByAdmin: adminAuth.adminName || 'Super Admin',
-      });
-    }
-
-    // Update order status & courier info with authenticated admin attribution
-    order.status = OrderStatus.SHIPPED;
-    order.courier = `OX Express Rider (${partner.name})`;
-    order.trackingNumber = `OX-RIDER-${partner.phone.slice(-4)}-${order.orderNumber.replace(/\D/g, '').slice(-4)}`;
-    order.version = (order.version ?? 0) + 1;
-    order.lastUpdatedBy = adminAuth.adminId;
-    await order.save();
-
-    // Create log entry
-    await DeliveryLog.create({
-      assignmentId: assignment._id,
-      partnerId: partner._id,
-      status: 'Assigned to Rider',
-      note: `Assigned to ${partner.name} by ${adminAuth.adminName || 'Admin'}`,
-    });
-
-    return successResponse(
-      assignment.toObject() as unknown as IDeliveryAssignment,
-      `Order ${order.orderNumber} assigned to ${partner.name}.`
-    );
   } catch (error) {
     return handleActionError(error);
   }
@@ -968,62 +1085,226 @@ export async function reassignOrder(
         return errorResponse('Database connection unavailable. Cannot reassign order.');
       }
       const assignment = MockDb.getDeliveryAssignmentById(assignmentId);
-      const order = assignment ? MockDb.getOrderById(assignment.orderId.toString()) : null;
+      if (!assignment) return errorResponse('Assignment record not found.');
+      if (!isAssignmentActive(assignment)) {
+        return errorResponse('Cannot reassign a closed delivery assignment.');
+      }
+      if (!canReassignAssignment(assignment)) {
+        return errorResponse(
+          'Cannot reassign after pickup. Confirm physical handover or return before reassigning.'
+        );
+      }
+      const order = MockDb.getOrderById(assignment.orderId.toString());
       if (!order) return errorResponse('Order not found');
-      if ((order.version ?? 0) !== expectedVersion) return errorResponse('This was updated by someone else, please refresh');
+      if ((order.version ?? 0) !== expectedVersion) {
+        return errorResponse('This was updated by someone else, please refresh');
+      }
+      const newPartner = MockDb.getDeliveryPartnerById(newPartnerId);
+      if (!newPartner || newPartner.isDeleted || newPartner.status !== DeliveryPartnerStatus.ACTIVE) {
+        return errorResponse('Active new partner not found.');
+      }
+      if (!canAssignOrderStatus(order.status)) {
+        return errorResponse('Cannot reassign a delivered, cancelled, or returned order.');
+      }
+      if (!isCityCompatible(order.shippingAddress?.city, newPartner.city)) {
+        return errorResponse('City mismatch');
+      }
 
-      const updated = MockDb.reassignDeliveryAssignment(assignmentId, newPartnerId);
+      const updated = MockDb.reassignDeliveryAssignment(
+        assignmentId,
+        newPartnerId,
+        adminAuth.adminId
+      );
       if (!updated) return errorResponse('Assignment not found.');
-      return successResponse(updated, 'Order reassigned to new partner.');
+
+      MockDb.updateOrderStatus(order._id.toString(), {
+        courier: `OX Express Rider (${newPartner.name})`,
+        trackingNumber: `OX-RIDER-${newPartner.phone.slice(-4)}-${order.orderNumber.replace(/\D/g, '').slice(-4)}`,
+        riderId: newPartner._id.toString(),
+        riderStatus: 'assigned',
+        version: (order.version ?? 0) + 1,
+      });
+
+      return successResponse(updated, `Order reassigned to ${newPartner.name}.`);
     }
 
     if (!Types.ObjectId.isValid(assignmentId) || !Types.ObjectId.isValid(newPartnerId)) {
       return errorResponse('Invalid Assignment ID or Partner ID.');
     }
 
-    const [assignment, newPartner] = await Promise.all([
-      DeliveryAssignment.findById(assignmentId),
-      DeliveryPartner.findById(newPartnerId),
-    ]);
+    try {
+      return await executeWithOptionalTransaction<ActionResult<IDeliveryAssignment>>(
+        async (session) => {
+          if (!session) {
+            throw new AppError('Active MongoDB transaction session is required.');
+          }
 
-    if (!assignment) return errorResponse('Assignment record not found.');
-    if (!newPartner || newPartner.isDeleted || newPartner.status !== DeliveryPartnerStatus.ACTIVE) {
-      return errorResponse('Active new partner not found.');
+          const [assignment, newPartner] = await Promise.all([
+            DeliveryAssignment.findById(assignmentId).session(session),
+            DeliveryPartner.findById(newPartnerId).session(session),
+          ]);
+
+          if (!assignment) return errorResponse('Assignment record not found.');
+          if (!isAssignmentActive(assignment)) {
+            return errorResponse('Cannot reassign a closed delivery assignment.');
+          }
+          if (!canReassignAssignment(assignment)) {
+            return errorResponse(
+              'Cannot reassign after pickup. Confirm physical handover or return before reassigning.'
+            );
+          }
+          if (!newPartner || newPartner.isDeleted || newPartner.status !== DeliveryPartnerStatus.ACTIVE) {
+            return errorResponse('Active new partner not found.');
+          }
+
+          const order = await Order.findById(assignment.orderId).session(session);
+          if (!order) return errorResponse('Order not found.');
+          if (!canAssignOrderStatus(order.status)) {
+            return errorResponse('Cannot reassign a delivered, cancelled, or returned order.');
+          }
+          if (!isCityCompatible(order.shippingAddress?.city, newPartner.city)) {
+            return errorResponse('City mismatch');
+          }
+          if ((order.version ?? 0) !== expectedVersion) {
+            return errorResponse('This was updated by someone else, please refresh');
+          }
+
+          const now = new Date();
+          const oldPartnerName = assignment.partnerName;
+
+          // Q3/Q4: Soft-close old assignment while preserving operational status (`assigned`)
+          const closedOld = await DeliveryAssignment.findOneAndUpdate(
+            {
+              _id: assignment._id,
+              isActive: { $ne: false },
+              status: DeliveryAssignmentStatus.ASSIGNED,
+            },
+            {
+              $set: {
+                isActive: false,
+                endedAt: now,
+                endedBy: adminAuth.adminId,
+                endReason: DeliveryAssignmentEndReason.REASSIGNED,
+              },
+            },
+            { new: true, session }
+          );
+
+          if (!closedOld) {
+            return errorResponse(
+              'Assignment is no longer in reassignable assigned state. Please refresh.'
+            );
+          }
+
+          const trackingNumber = `OX-RIDER-${newPartner.phone.slice(-4)}-${order.orderNumber.replace(/\D/g, '').slice(-4)}`;
+
+          // Atomic version and status CAS on Order
+          const updatedOrder = await Order.findOneAndUpdate(
+            {
+              _id: order._id,
+              version: expectedVersion,
+              status: {
+                $nin: [
+                  OrderStatus.DELIVERED,
+                  OrderStatus.CANCELLED,
+                  OrderStatus.RETURNED,
+                ],
+              },
+            },
+            {
+              $set: {
+                courier: `OX Express Rider (${newPartner.name})`,
+                trackingNumber,
+                riderId: newPartner._id,
+                riderStatus: 'assigned',
+                lastUpdatedBy: adminAuth.adminId,
+              },
+              $inc: { version: 1 },
+            },
+            { new: true, session }
+          );
+
+          if (!updatedOrder) {
+            return errorResponse('This was updated by someone else, please refresh');
+          }
+
+          // Create NEW assignment record (never overwrite history)
+          const codAmount = assignment.codAmount ?? 0;
+          const codCollectionStatus =
+            codAmount > 0 ? CodCollectionStatus.PENDING : CodCollectionStatus.NOT_APPLICABLE;
+
+          const newDocs = await DeliveryAssignment.create(
+            [
+              {
+                orderId: assignment.orderId,
+                orderNumber: assignment.orderNumber,
+                partnerId: newPartner._id,
+                partnerName: newPartner.name,
+                partnerPhone: newPartner.phone,
+                status: DeliveryAssignmentStatus.ASSIGNED,
+                isActive: true,
+                ...(assignment.previousOrderStatus
+                  ? { previousOrderStatus: assignment.previousOrderStatus }
+                  : {}),
+                ...(assignment.previousCourier
+                  ? { previousCourier: assignment.previousCourier }
+                  : {}),
+                codAmount,
+                codCollected: false,
+                codCollectionStatus,
+                deliveryAddress: assignment.deliveryAddress,
+                villageAddress: assignment.villageAddress,
+                postalCode: assignment.postalCode,
+                ...(assignment.deliveryCoordinates
+                  ? { deliveryCoordinates: assignment.deliveryCoordinates }
+                  : {}),
+                city: assignment.city,
+                customerName: assignment.customerName,
+                customerPhone: assignment.customerPhone,
+                assignedAt: now,
+                assignedByAdmin: adminAuth.adminName || adminId || 'Super Admin',
+              },
+            ],
+            { session }
+          );
+          const newAssignment = newDocs[0];
+
+          await DeliveryLog.create(
+            [
+              {
+                assignmentId: newAssignment._id,
+                partnerId: newPartner._id,
+                status: 'Reassigned',
+                note: `Reassigned from ${oldPartnerName} to ${newPartner.name} by admin ${adminAuth.adminId}`,
+              },
+            ],
+            { session }
+          );
+
+          return successResponse(
+            newAssignment.toObject() as unknown as IDeliveryAssignment,
+            `Order reassigned to ${newPartner.name}.`
+          );
+        },
+        { allowStandaloneFallback: false }
+      );
+    } catch (txErr: unknown) {
+      if (isMongoDuplicateKeyError(txErr)) {
+        return errorResponse(
+          'A concurrent assignment change occurred. Please refresh and try again.'
+        );
+      }
+      throw txErr;
     }
-
-    const order = await Order.findById(assignment.orderId);
-    if (!order) return errorResponse('Order not found.');
-    if ((order.version ?? 0) !== expectedVersion) return errorResponse('This was updated by someone else, please refresh');
-
-    const oldPartnerName = assignment.partnerName;
-    assignment.partnerId = newPartner._id;
-    assignment.partnerName = newPartner.name;
-    assignment.partnerPhone = newPartner.phone;
-    assignment.status = DeliveryAssignmentStatus.ASSIGNED;
-    assignment.assignedAt = new Date();
-    assignment.assignedByAdmin = adminAuth.adminName || adminId || 'Super Admin';
-    order.version = (order.version ?? 0) + 1;
-    order.lastUpdatedBy = adminAuth.adminId;
-    await order.save();
-    await assignment.save();
-
-    await DeliveryLog.create({
-      assignmentId: assignment._id,
-      partnerId: newPartner._id,
-      status: 'Reassigned',
-      note: `Reassigned from ${oldPartnerName} to ${newPartner.name} by admin ${adminAuth.adminId}`,
-    });
-
-    return successResponse(
-      assignment.toObject() as unknown as IDeliveryAssignment,
-      `Order reassigned to ${newPartner.name}.`
-    );
   } catch (error) {
     return handleActionError(error);
   }
 }
 
-export async function unassignOrder(assignmentId: string, expectedVersion: number): Promise<ActionResult<{ success: boolean }>> {
+export async function unassignOrder(
+  assignmentId: string,
+  expectedVersion: number
+): Promise<ActionResult<{ success: boolean }>> {
   try {
     const adminAuth = await verifyDeliveryAdminAuth('delivery:dispatch');
     if (!adminAuth.authorized || !adminAuth.adminId) {
@@ -1037,11 +1318,35 @@ export async function unassignOrder(assignmentId: string, expectedVersion: numbe
         return errorResponse('Database connection unavailable. Cannot unassign order.');
       }
       const assignment = MockDb.getDeliveryAssignmentById(assignmentId);
-      const order = assignment ? MockDb.getOrderById(assignment.orderId.toString()) : null;
+      if (!assignment) return errorResponse('Assignment not found.');
+      if (!canUnassignAssignment(assignment)) {
+        return errorResponse('Cannot unassign a closed or delivered assignment.');
+      }
+      const order = MockDb.getOrderById(assignment.orderId.toString());
       if (!order) return errorResponse('Order not found');
-      if ((order.version ?? 0) !== expectedVersion) return errorResponse('This was updated by someone else, please refresh');
+      if ((order.version ?? 0) !== expectedVersion) {
+        return errorResponse('This was updated by someone else, please refresh');
+      }
 
-      MockDb.deleteDeliveryAssignment(assignmentId);
+      const restoreSpec = buildOrderSnapshotRestoreUpdate(order, assignment, {
+        actorId: adminAuth.adminId,
+        riderStatus: 'pending',
+      });
+
+      MockDb.closeDeliveryAssignment(
+        assignmentId,
+        DeliveryAssignmentEndReason.UNASSIGNED,
+        adminAuth.adminId
+      );
+      MockDb.updateOrderStatus(order._id.toString(), {
+        status: restoreSpec.$set.status,
+        courier: restoreSpec.$set.courier,
+        riderId: null,
+        riderStatus: 'pending',
+        ...(restoreSpec.$unset ? { trackingNumber: undefined } : {}),
+        version: (order.version ?? 0) + 1,
+      });
+
       return successResponse({ success: true }, 'Order unassigned successfully.');
     }
 
@@ -1049,24 +1354,82 @@ export async function unassignOrder(assignmentId: string, expectedVersion: numbe
       return errorResponse('Invalid Assignment ID.');
     }
 
-    const assignment = await DeliveryAssignment.findById(assignmentId);
-    if (!assignment) return errorResponse('Assignment not found.');
+    const actorAdminId = adminAuth.adminId;
 
-    const order = await Order.findById(assignment.orderId);
-    if (!order) return errorResponse('Order not found.');
-    if ((order.version ?? 0) !== expectedVersion) return errorResponse('This was updated by someone else, please refresh');
+    return await executeWithOptionalTransaction<ActionResult<{ success: boolean }>>(
+      async (session) => {
+        if (!session) {
+          throw new AppError('Active MongoDB transaction session is required.');
+        }
 
-    // Revert order status if found with verified actor attribution
-    order.version = (order.version ?? 0) + 1;
-    order.lastUpdatedBy = adminAuth.adminId;
-    await order.save();
-    await Order.findByIdAndUpdate(assignment.orderId, {
-      status: OrderStatus.PROCESSING,
-      courier: 'TCS',
-    });
+        const assignment = await DeliveryAssignment.findById(assignmentId).session(session);
+        if (!assignment) return errorResponse('Assignment not found.');
+        if (!canUnassignAssignment(assignment)) {
+          return errorResponse('Cannot unassign a closed or delivered assignment.');
+        }
 
-    await DeliveryAssignment.findByIdAndDelete(assignmentId);
-    return successResponse({ success: true }, 'Order unassigned.');
+        const order = await Order.findById(assignment.orderId).session(session);
+        if (!order) return errorResponse('Order not found.');
+        if ((order.version ?? 0) !== expectedVersion) {
+          return errorResponse('This was updated by someone else, please refresh');
+        }
+
+        const now = new Date();
+
+        // Soft-close assignment (NEVER delete historical records)
+        const closed = await DeliveryAssignment.findOneAndUpdate(
+          {
+            _id: assignment._id,
+            isActive: { $ne: false },
+            status: { $ne: DeliveryAssignmentStatus.DELIVERED },
+          },
+          {
+            $set: {
+              isActive: false,
+              endedAt: now,
+              endedBy: actorAdminId,
+              endReason: DeliveryAssignmentEndReason.UNASSIGNED,
+            },
+          },
+          { new: true, session }
+        );
+
+        if (!closed) {
+          return errorResponse('Assignment is already closed or delivered.');
+        }
+
+        const restoreUpdate = buildOrderSnapshotRestoreUpdate(order, assignment, {
+          actorId: actorAdminId,
+          riderStatus: 'pending',
+        });
+
+        // Atomic version CAS restore on Order
+        const restoredOrder = await Order.findOneAndUpdate(
+          { _id: order._id, version: expectedVersion },
+          restoreUpdate,
+          { new: true, session }
+        );
+
+        if (!restoredOrder) {
+          return errorResponse('This was updated by someone else, please refresh');
+        }
+
+        await DeliveryLog.create(
+          [
+            {
+              assignmentId: assignment._id,
+              partnerId: assignment.partnerId,
+              status: 'Unassigned',
+              note: `Unassigned by admin ${adminAuth.adminId}; order restored to ${restoreUpdate.$set.status}`,
+            },
+          ],
+          { session }
+        );
+
+        return successResponse({ success: true }, 'Order unassigned.');
+      },
+      { allowStandaloneFallback: false }
+    );
   } catch (error) {
     return handleActionError(error);
   }
@@ -1651,6 +2014,10 @@ export async function updateRiderAssignmentStatus(
         return errorResponse('Unauthorized: You can only update your own assignments.');
       }
 
+      if (!isAssignmentActive(assignment)) {
+        return errorResponse('Cannot update a closed delivery assignment.');
+      }
+
       // Prevent duplicate delivery processing / commission credit
       if (isDeliveryCompletion) {
         if (assignment.status === DeliveryAssignmentStatus.DELIVERED || assignment.codCollected) {
@@ -1666,6 +2033,7 @@ export async function updateRiderAssignmentStatus(
         );
       }
 
+      let mockCodEval: ReturnType<typeof evaluateDeliveryCompletionCod> | null = null;
       if (isDeliveryCompletion) {
         const mockOrder = MockDb.getOrderById(assignment.orderId.toString());
         if (!mockOrder) {
@@ -1689,25 +2057,70 @@ export async function updateRiderAssignmentStatus(
         if (!DELIVERABLE_PAYMENT_STATUSES.includes(mockOrder.paymentStatus)) {
           return errorResponse('Order cannot be marked as delivered due to an invalid payment status.');
         }
+        try {
+          mockCodEval = evaluateDeliveryCompletionCod({
+            assignmentCodAmount: assignment.codAmount,
+            orderPaymentStatus: mockOrder.paymentStatus,
+            orderTotalAmount: mockOrder.totalAmount,
+          });
+        } catch (evalErr) {
+          return errorResponse(
+            evalErr instanceof Error
+              ? evalErr.message
+              : 'Invalid COD amount on delivery assignment.'
+          );
+        }
+      } else if (
+        input.status === DeliveryAssignmentStatus.PICKED ||
+        input.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY
+      ) {
+        const mockOrder = MockDb.getOrderById(assignment.orderId.toString());
+        if (!mockOrder) {
+          return errorResponse('Order record not found.');
+        }
+        if (!DELIVERABLE_ORDER_STATUSES.includes(mockOrder.status)) {
+          return errorResponse(
+            `Order cannot be marked as ${input.status} due to an invalid order status.`
+          );
+        }
       }
 
+      const failureActor = authorizedPartnerId || 'admin';
       const updated = MockDb.updateDeliveryAssignmentStatus(input.assignmentId, {
         ...input,
         photoUrl: safePhotoUrl,
+        ...(isDeliveryCompletion && mockCodEval
+          ? {
+              isActive: false,
+              codCollected: mockCodEval.didCollectCod,
+              codCollectionStatus: mockCodEval.codCollectionStatus,
+            }
+          : {}),
+        ...(input.status === DeliveryAssignmentStatus.FAILED
+          ? {
+              isActive: false,
+              endedBy: failureActor,
+              endReason: DeliveryAssignmentEndReason.FAILED,
+            }
+          : {}),
       });
       if (!updated) return errorResponse('Assignment not found.');
 
-      if (isDeliveryCompletion) {
-        // Preserve existing paymentStatus (never auto-convert PENDING to PAID).
+      if (isDeliveryCompletion && mockCodEval) {
         const updatedMockOrder = MockDb.updateOrderStatus(assignment.orderId.toString(), {
           status: OrderStatus.DELIVERED,
+          riderStatus: 'delivered',
+          ...(mockCodEval.shouldMarkOrderPaid ? { paymentStatus: PaymentStatus.PAID } : {}),
         });
         const partner = MockDb.getDeliveryPartnerById(assignment.partnerId.toString());
         if (partner) {
           MockDb.updateDeliveryPartner(assignment.partnerId.toString(), {
             walletDelta: DELIVERY_COMMISSION_PKR,
           });
-          partner.codCollectedBalance = (partner.codCollectedBalance || 0) + (assignment.codAmount || 0);
+          if (mockCodEval.effectiveCodAmount > 0) {
+            partner.codCollectedBalance =
+              (partner.codCollectedBalance || 0) + mockCodEval.effectiveCodAmount;
+          }
           partner.totalDeliveries = (partner.totalDeliveries || 0) + 1;
         }
         if (updatedMockOrder?.userId) {
@@ -1717,9 +2130,37 @@ export async function updateRiderAssignmentStatus(
           ).catch(() => null);
         }
       } else if (input.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY) {
+        const mockOrder = MockDb.getOrderById(assignment.orderId.toString());
         MockDb.updateOrderStatus(assignment.orderId.toString(), {
           status: OrderStatus.OUT_FOR_DELIVERY,
+          riderStatus: 'out_for_delivery',
+          ...(mockOrder ? { version: (mockOrder.version ?? 0) + 1 } : {}),
         });
+      } else if (input.status === DeliveryAssignmentStatus.FAILED) {
+        // Q2/Q16b: Restore order snapshot ONLY if no replacement active assignment exists
+        const hasReplacement = MockDb.getDeliveryAssignments().some(
+          (a) =>
+            a.orderId.toString() === assignment.orderId.toString() &&
+            a._id.toString() !== assignment._id.toString() &&
+            isAssignmentActive(a)
+        );
+        if (!hasReplacement) {
+          const mockOrder = MockDb.getOrderById(assignment.orderId.toString());
+          if (mockOrder) {
+            const restoreSpec = buildOrderSnapshotRestoreUpdate(mockOrder, assignment, {
+              actorId: failureActor,
+              riderStatus: 'failed',
+            });
+            MockDb.updateOrderStatus(mockOrder._id.toString(), {
+              status: restoreSpec.$set.status,
+              courier: restoreSpec.$set.courier,
+              riderId: null,
+              riderStatus: 'failed',
+              ...(restoreSpec.$unset ? { trackingNumber: undefined } : {}),
+              version: (mockOrder.version ?? 0) + 1,
+            });
+          }
+        }
       }
 
       return successResponse(updated, `Assignment status updated to ${input.status}.`);
@@ -1735,6 +2176,10 @@ export async function updateRiderAssignmentStatus(
     // Strict assignment ownership check
     if (!isAdminCaller && assignment.partnerId.toString() !== authorizedPartnerId) {
       return errorResponse('Unauthorized: You can only update your own assignments.');
+    }
+
+    if (!isAssignmentActive(assignment)) {
+      return errorResponse('Cannot update a closed delivery assignment.');
     }
 
     // Enforce state transition map
@@ -1768,12 +2213,52 @@ export async function updateRiderAssignmentStatus(
             throw new AppError('Active MongoDB transaction session is required.');
           }
 
+          // Read authoritative Order inside transaction first to evaluate Q5/Q12/Q13 COD rules
+          const existingOrder = await Order.findById(assignment.orderId)
+            .select('status paymentStatus totalAmount orderNumber userId')
+            .session(session)
+            .lean();
+          if (!existingOrder) {
+            throw new AppError('Order record not found.');
+          }
+          if (existingOrder.status === OrderStatus.CANCELLED) {
+            throw new AppError('Cancelled orders cannot be marked as delivered.');
+          }
+          if (existingOrder.status === OrderStatus.RETURNED) {
+            throw new AppError('Returned orders cannot be marked as delivered.');
+          }
+          if (existingOrder.status === OrderStatus.DELIVERED) {
+            throw new AppError('Order is already marked as delivered.');
+          }
+          if (!DELIVERABLE_ORDER_STATUSES.includes(existingOrder.status)) {
+            throw new AppError('Order cannot be marked as delivered due to an invalid order status.');
+          }
+          if (existingOrder.paymentStatus === PaymentStatus.REFUNDED) {
+            throw new AppError('Refunded orders cannot be marked as delivered.');
+          }
+          if (!DELIVERABLE_PAYMENT_STATUSES.includes(existingOrder.paymentStatus)) {
+            throw new AppError('Order cannot be marked as delivered due to an invalid payment status.');
+          }
+
+          let codEval: ReturnType<typeof evaluateDeliveryCompletionCod>;
+          try {
+            codEval = evaluateDeliveryCompletionCod({
+              assignmentCodAmount: assignment.codAmount,
+              orderPaymentStatus: existingOrder.paymentStatus,
+              orderTotalAmount: existingOrder.totalAmount,
+            });
+          } catch (evalErr) {
+            throw new AppError(
+              evalErr instanceof Error ? evalErr.message : 'Invalid COD amount on delivery assignment.'
+            );
+          }
+
           // ATOMIC CONDITIONAL UPDATE: Lock delivery transition at MongoDB layer.
-          // Include partnerId and active deliverable statuses in filter to prevent concurrent double-credit.
           const updatedAssignment = await DeliveryAssignment.findOneAndUpdate(
             {
               _id: input.assignmentId,
               partnerId: isAdminCaller ? assignment.partnerId : authorizedPartnerId,
+              isActive: { $ne: false },
               status: {
                 $in: [
                   DeliveryAssignmentStatus.ASSIGNED,
@@ -1787,7 +2272,9 @@ export async function updateRiderAssignmentStatus(
               $set: {
                 status: DeliveryAssignmentStatus.DELIVERED,
                 deliveredAt,
-                codCollected: true,
+                isActive: false,
+                codCollected: codEval.didCollectCod,
+                codCollectionStatus: codEval.codCollectionStatus,
                 ...(safePhotoUrl ? { proofPhotoUrl: safePhotoUrl } : {}),
                 ...(input.note ? { deliveryNotes: input.note } : {}),
               },
@@ -1795,55 +2282,33 @@ export async function updateRiderAssignmentStatus(
             { new: true, session }
           );
 
-          // Returning a failed ActionResult triggers session.abortTransaction() in executeWithOptionalTransaction
           if (!updatedAssignment) {
             return errorResponse('Assignment is already marked as delivered.');
           }
 
-          // Validate & transition Order atomically without ever overwriting paymentStatus
+          // Q12/Q13: Mark Order DELIVERED, riderStatus='delivered', and PAID when COD collected or zero-total
+          const orderSetPayload: Record<string, unknown> = {
+            status: OrderStatus.DELIVERED,
+            deliveredAt,
+            riderStatus: 'delivered',
+            ...(codEval.shouldMarkOrderPaid ? { paymentStatus: PaymentStatus.PAID } : {}),
+          };
+
           const updatedOrder = await Order.findOneAndUpdate(
             {
               _id: updatedAssignment.orderId,
               status: { $in: DELIVERABLE_ORDER_STATUSES },
               paymentStatus: { $in: DELIVERABLE_PAYMENT_STATUSES },
             },
-            {
-              $set: {
-                status: OrderStatus.DELIVERED,
-                deliveredAt,
-              },
-            },
+            { $set: orderSetPayload },
             { session, new: true }
           );
 
           if (!updatedOrder) {
-            const existingOrder = await Order.findById(updatedAssignment.orderId)
-              .select('status paymentStatus')
-              .session(session)
-              .lean();
-            if (!existingOrder) {
-              throw new AppError('Order record not found.');
-            }
-            if (existingOrder.status === OrderStatus.CANCELLED) {
-              throw new AppError('Cancelled orders cannot be marked as delivered.');
-            }
-            if (existingOrder.status === OrderStatus.RETURNED) {
-              throw new AppError('Returned orders cannot be marked as delivered.');
-            }
-            if (existingOrder.status === OrderStatus.DELIVERED) {
-              throw new AppError('Order is already marked as delivered.');
-            }
-            if (existingOrder.paymentStatus === PaymentStatus.REFUNDED) {
-              throw new AppError('Refunded orders cannot be marked as delivered.');
-            }
-            throw new AppError('Order cannot be marked as delivered due to an invalid order or payment status.');
+            throw new AppError('Order could not be transitioned to delivered due to a concurrent update.');
           }
 
-          const rawCodAmount = updatedAssignment.codAmount ?? 0;
-          if (typeof rawCodAmount !== 'number' || !Number.isFinite(rawCodAmount) || rawCodAmount < 0) {
-            throw new AppError('Invalid COD amount on delivery assignment.');
-          }
-          const validatedCodAmount = rawCodAmount === 0 ? 0 : rawCodAmount;
+          const validatedCodAmount = codEval.effectiveCodAmount;
 
           const authoritativeOrderNumber = (
             updatedOrder.orderNumber ||
@@ -1854,8 +2319,7 @@ export async function updateRiderAssignmentStatus(
             throw new AppError('Order number is missing for delivery ledger entry.');
           }
 
-          // Delegate walletBalance (+150), codCollectedBalance (+codAmount), totalDeliveries (+1),
-          // opening-balance write gates, and ledger entries atomically to the Phase 2B service.
+          // Q5/Q14: Always credit PKR 150 commission; record COD_COLLECTED & balance only when codAmount > 0
           const ledgerRes = await recordDeliveryCompletionEntries(
             {
               partnerId: updatedAssignment.partnerId.toString(),
@@ -1897,7 +2361,6 @@ export async function updateRiderAssignmentStatus(
             ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
           };
 
-          // Pass payload as array to .create() when using sessions
           const logs = await DeliveryLog.create([logPayload], { session });
           if (!logs || logs.length === 0) {
             throw new AppError('Audit log creation failed during transaction.');
@@ -1929,36 +2392,193 @@ export async function updateRiderAssignmentStatus(
       return txResult;
     }
 
-    // Non-delivered state transitions (PICKED, OUT_FOR_DELIVERY, FAILED)
-    assignment.status = input.status;
+    // FAILED transition: atomic transaction with soft-close & Q2/Q16b/Q16c conditional Order restore
+    if (input.status === DeliveryAssignmentStatus.FAILED) {
+      const failureActorId = authorizedPartnerId || 'admin';
+      const now = new Date();
+      const failureReason = input.failureReason || 'Customer unavailable';
 
-    if (input.status === DeliveryAssignmentStatus.PICKED) {
-      assignment.pickedAt = new Date();
-    } else if (input.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY) {
-      assignment.outForDeliveryAt = new Date();
-      await Order.findByIdAndUpdate(assignment.orderId, { status: OrderStatus.OUT_FOR_DELIVERY });
-    } else if (input.status === DeliveryAssignmentStatus.FAILED) {
-      assignment.failedAt = new Date();
-      assignment.failureReason = input.failureReason || 'Customer unavailable';
-      if (input.note) assignment.deliveryNotes = input.note;
+      return await executeWithOptionalTransaction<ActionResult<IDeliveryAssignment>>(
+        async (session) => {
+          if (!session) {
+            throw new AppError('Active MongoDB transaction session is required.');
+          }
+
+          const updatedAssignment = await DeliveryAssignment.findOneAndUpdate(
+            {
+              _id: assignment._id,
+              partnerId: isAdminCaller ? assignment.partnerId : authorizedPartnerId,
+              isActive: { $ne: false },
+              status: {
+                $in: [
+                  DeliveryAssignmentStatus.ASSIGNED,
+                  DeliveryAssignmentStatus.PICKED,
+                  DeliveryAssignmentStatus.OUT_FOR_DELIVERY,
+                ],
+              },
+            },
+            {
+              $set: {
+                status: DeliveryAssignmentStatus.FAILED,
+                isActive: false,
+                failedAt: now,
+                failureReason,
+                endedAt: now,
+                endedBy: failureActorId,
+                endReason: DeliveryAssignmentEndReason.FAILED,
+                ...(input.note ? { deliveryNotes: input.note } : {}),
+              },
+            },
+            { new: true, session }
+          );
+
+          if (!updatedAssignment) {
+            return errorResponse('Assignment is already closed or updated. Please refresh.');
+          }
+
+          // Q2/Q16b: Restore previous Order status/courier ONLY if no replacement active assignment exists
+          const replacementActive = await DeliveryAssignment.findOne({
+            orderId: updatedAssignment.orderId,
+            _id: { $ne: updatedAssignment._id },
+            isActive: { $ne: false },
+          })
+            .select('_id')
+            .session(session)
+            .lean();
+
+          if (!replacementActive) {
+            const order = await Order.findById(updatedAssignment.orderId).session(session);
+            if (order) {
+              const restoreUpdate = buildOrderSnapshotRestoreUpdate(order, updatedAssignment, {
+                riderStatus: 'failed',
+              });
+              await Order.findByIdAndUpdate(order._id, restoreUpdate, { session });
+            }
+          }
+
+          await DeliveryLog.create(
+            [
+              {
+                assignmentId: updatedAssignment._id,
+                partnerId: updatedAssignment.partnerId,
+                status: input.status,
+                lat: input.lat,
+                lng: input.lng,
+                note: input.note || failureReason,
+                ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
+              },
+            ],
+            { session }
+          );
+
+          return successResponse(
+            updatedAssignment.toObject() as unknown as IDeliveryAssignment,
+            `Order status updated to ${input.status}.`
+          );
+        },
+        { allowStandaloneFallback: false }
+      );
     }
 
-    await assignment.save();
+    // Intermediate state transitions (PICKED, OUT_FOR_DELIVERY):
+    // Atomic CAS + mandatory transaction with Order status/version guard and transactional DeliveryLog.
+    const now = new Date();
+    const allowedSourceStatuses =
+      input.status === DeliveryAssignmentStatus.PICKED
+        ? [DeliveryAssignmentStatus.ASSIGNED]
+        : [DeliveryAssignmentStatus.ASSIGNED, DeliveryAssignmentStatus.PICKED];
 
-    // Log the event with verified actor attribution
-    await DeliveryLog.create({
-      assignmentId: assignment._id,
-      partnerId: assignment.partnerId,
-      status: input.status,
-      lat: input.lat,
-      lng: input.lng,
-      note: input.note || input.failureReason,
-      ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
-    });
+    return await executeWithOptionalTransaction<ActionResult<IDeliveryAssignment>>(
+      async (session) => {
+        if (!session) {
+          throw new AppError('Active MongoDB transaction session is required.');
+        }
 
-    return successResponse(
-      assignment.toObject() as unknown as IDeliveryAssignment,
-      `Order status updated to ${input.status}.`
+        const assignmentSetPayload: Record<string, unknown> = {
+          status: input.status,
+          ...(input.status === DeliveryAssignmentStatus.PICKED
+            ? { pickedAt: now }
+            : { outForDeliveryAt: now }),
+          ...(safePhotoUrl ? { proofPhotoUrl: safePhotoUrl } : {}),
+          ...(input.note ? { deliveryNotes: input.note } : {}),
+        };
+
+        const updatedAssignment = await DeliveryAssignment.findOneAndUpdate(
+          {
+            _id: assignment._id,
+            partnerId: isAdminCaller ? assignment.partnerId : authorizedPartnerId,
+            isActive: { $ne: false },
+            status: { $in: allowedSourceStatuses },
+          },
+          { $set: assignmentSetPayload },
+          { new: true, session }
+        );
+
+        if (!updatedAssignment) {
+          return errorResponse('Assignment is already closed or updated. Please refresh.');
+        }
+
+        if (input.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY) {
+          const updatedOrder = await Order.findOneAndUpdate(
+            {
+              _id: updatedAssignment.orderId,
+              status: { $in: DELIVERABLE_ORDER_STATUSES },
+            },
+            {
+              $set: {
+                status: OrderStatus.OUT_FOR_DELIVERY,
+                riderStatus: 'out_for_delivery',
+              },
+              $inc: { version: 1 },
+            },
+            { new: true, session }
+          );
+
+          if (!updatedOrder) {
+            throw new AppError(
+              'Order cannot be marked out for delivery due to a concurrent or invalid status update.'
+            );
+          }
+        } else {
+          const orderExists = await Order.findOne({
+            _id: updatedAssignment.orderId,
+            status: { $in: DELIVERABLE_ORDER_STATUSES },
+          })
+            .select('_id')
+            .session(session)
+            .lean();
+
+          if (!orderExists) {
+            throw new AppError(
+              'Order cannot be marked picked due to a concurrent or invalid status update.'
+            );
+          }
+        }
+
+        const logs = await DeliveryLog.create(
+          [
+            {
+              assignmentId: updatedAssignment._id,
+              partnerId: updatedAssignment.partnerId,
+              status: input.status,
+              lat: input.lat,
+              lng: input.lng,
+              note: input.note || input.failureReason,
+              ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
+            },
+          ],
+          { session }
+        );
+        if (!logs || logs.length === 0) {
+          throw new AppError('Audit log creation failed during transaction.');
+        }
+
+        return successResponse(
+          updatedAssignment.toObject() as unknown as IDeliveryAssignment,
+          `Order status updated to ${input.status}.`
+        );
+      },
+      { allowStandaloneFallback: false }
     );
   } catch (error) {
     return handleActionError(error);

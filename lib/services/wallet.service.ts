@@ -10,7 +10,7 @@ import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/li
 import { User } from '@/models/User';
 import { WalletTransaction } from '@/models/WalletTransaction';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
-import { handleActionError } from '@/lib/error-handler';
+import { handleActionError, AppError } from '@/lib/error-handler';
 import { MockDb } from '@/lib/db/mock-store';
 import { TransactionStatus, type IWalletTransaction } from '@/types';
 import mongoose, { Types } from 'mongoose';
@@ -44,10 +44,13 @@ export interface ExecuteTransactionOptions {
   /**
    * Multi-document operations (e.g., checkout order creation, multi-item restocking)
    * MUST fail closed when MongoDB does not support ACID transactions.
-   * Only callers with proven compensating rollback and idempotency keys may opt in.
+   * Only callers with proven compensating rollback and idempotency keys may opt in,
+   * and standalone fallback is ALWAYS blocked when NODE_ENV === 'production'.
    */
   allowStandaloneFallback?: boolean;
   maxRetries?: number;
+  readConcern?: { level: 'local' | 'majority' | 'linearizable' | 'snapshot' | 'available' };
+  writeConcern?: { w?: number | 'majority'; j?: boolean; wtimeout?: number };
 }
 
 interface MongoTopologyDescriptionLike {
@@ -264,7 +267,12 @@ export async function executeWithOptionalTransaction<T>(
   const topology = await detectMongoTransactionSupport();
 
   if (!topology.supported) {
-    if (topology.reason === 'STANDALONE' && options.allowStandaloneFallback) {
+    const canFallbackToStandalone =
+      topology.reason === 'STANDALONE' &&
+      Boolean(options.allowStandaloneFallback) &&
+      process.env.NODE_ENV !== 'production';
+
+    if (canFallbackToStandalone) {
       return await action(undefined);
     }
 
@@ -277,12 +285,19 @@ export async function executeWithOptionalTransaction<T>(
 
   const maxAttempts = Math.max(1, options.maxRetries ?? 3);
   const maxCommitRetries = 3;
+  const startTxOptions: Parameters<mongoose.ClientSession['startTransaction']>[0] =
+    options.readConcern || options.writeConcern
+      ? {
+          ...(options.readConcern ? { readConcern: options.readConcern } : {}),
+          ...(options.writeConcern ? { writeConcern: options.writeConcern } : {}),
+        }
+      : undefined;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let session: mongoose.ClientSession | null = null;
     try {
       session = await mongoose.startSession();
-      session.startTransaction();
+      session.startTransaction(startTxOptions);
     } catch (startupErr) {
       cachedSingleTopologyResult = null;
       if (session) {
@@ -306,18 +321,26 @@ export async function executeWithOptionalTransaction<T>(
           await session.commitTransaction();
           return result;
         } catch (commitErr) {
+          // Commit retries MUST stay inside this loop — never retry transaction body after uncertain commit.
           if (isUnknownCommitResultError(commitErr) && commitAttempt < maxCommitRetries) {
             continue;
           }
           throw commitErr;
         }
       }
+      throw new Error('Transaction commit exceeded maximum retry attempts.');
     } catch (txErr) {
-      if (session.inTransaction()) {
+      const unknownCommit = isUnknownCommitResultError(txErr);
+
+      if (!unknownCommit && session.inTransaction()) {
         await session.abortTransaction().catch(() => null);
       }
 
-      if (isTransientTransactionError(txErr) && attempt < maxAttempts) {
+      // Per MongoDB transactions spec:
+      // - Never retry the transaction body when the error carries UnknownTransactionCommitResult.
+      // - Retry the transaction body in a fresh session when the error carries TransientTransactionError
+      //   (and NOT UnknownTransactionCommitResult), even if raised during commitTransaction().
+      if (!unknownCommit && isTransientTransactionError(txErr) && attempt < maxAttempts) {
         continue;
       }
 
@@ -328,6 +351,18 @@ export async function executeWithOptionalTransaction<T>(
   }
 
   throw new Error('Transaction exceeded maximum retry attempts.');
+}
+
+function assertValidLegacyWalletBalance(rawBalance: unknown, userId: string): number {
+  if (rawBalance === undefined || rawBalance === null) {
+    return 0;
+  }
+  if (typeof rawBalance !== 'number' || !Number.isFinite(rawBalance) || rawBalance < 0) {
+    throw new AppError(
+      `Invalid persisted wallet balance for user ${userId}. Refusing to clamp or mutate balance; manual reconciliation required.`
+    );
+  }
+  return rawBalance;
 }
 
 /**
@@ -432,8 +467,13 @@ export async function addCreditInternal(
           return errorResponse('User account not found.');
         }
 
-        const balanceBefore = Math.max(0, preUser.walletBalance || 0);
-        const newBalance = Math.max(0, (preUser.walletBalance || 0) + amount);
+        const balanceBefore = assertValidLegacyWalletBalance(preUser.walletBalance, cleanUserId);
+        const newBalance = balanceBefore + amount;
+        if (!Number.isFinite(newBalance) || newBalance < 0) {
+          throw new AppError(
+            `Computed wallet balance (${String(newBalance)}) is invalid for user ${cleanUserId}. Transaction aborted.`
+          );
+        }
 
         let transaction;
         try {
@@ -453,7 +493,7 @@ export async function addCreditInternal(
           );
           transaction = createdDocs[0];
         } catch (txErr) {
-          // Compensating rollback if ledger transaction creation fails in explicit standalone mode
+          // Compensating rollback if ledger transaction creation fails in explicit non-production standalone mode
           if (!currentSession) {
             await User.findByIdAndUpdate(cleanUserId, { $inc: { walletBalance: -amount } });
           }
@@ -473,9 +513,15 @@ export async function addCreditInternal(
           transaction: JSON.parse(JSON.stringify(transaction)),
         });
       },
-      { existingSession: session, allowStandaloneFallback: true }
+      {
+        existingSession: session,
+        allowStandaloneFallback: process.env.NODE_ENV !== 'production',
+      }
     );
   } catch (error: unknown) {
+    if (session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }
@@ -572,8 +618,13 @@ export async function deductCreditInternal(
           return errorResponse(`Insufficient wallet balance. Available: PKR ${currentBal}`);
         }
 
-        const balanceBefore = Math.max(0, preUser.walletBalance || 0);
-        const newBalance = Math.max(0, (preUser.walletBalance || 0) - amount);
+        const balanceBefore = assertValidLegacyWalletBalance(preUser.walletBalance, cleanUserId);
+        const newBalance = balanceBefore - amount;
+        if (!Number.isFinite(newBalance) || newBalance < 0) {
+          throw new AppError(
+            `Computed wallet balance (${String(newBalance)}) is invalid for user ${cleanUserId}. Transaction aborted.`
+          );
+        }
 
         let transaction;
         try {
@@ -592,7 +643,7 @@ export async function deductCreditInternal(
           );
           transaction = createdDocs[0];
         } catch (txErr) {
-          // Compensating rollback if ledger transaction creation fails in explicit standalone mode
+          // Compensating rollback if ledger transaction creation fails in explicit non-production standalone mode
           if (!currentSession) {
             await User.findByIdAndUpdate(cleanUserId, { $inc: { walletBalance: amount } });
           }
@@ -612,9 +663,15 @@ export async function deductCreditInternal(
           transaction: JSON.parse(JSON.stringify(transaction)),
         });
       },
-      { existingSession: session, allowStandaloneFallback: true }
+      {
+        existingSession: session,
+        allowStandaloneFallback: process.env.NODE_ENV !== 'production',
+      }
     );
   } catch (error: unknown) {
+    if (session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }

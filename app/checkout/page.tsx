@@ -278,7 +278,8 @@ export default function CheckoutPage() {
       : null
   );
 
-  const requiresCodOtp = pricing.totalAmount > COD_MAX_LIMIT_WITHOUT_OTP;
+  // Q10: OTP requirement removed for COD orders over PKR 10,000 (Q8 provider deferred).
+  const requiresCodOtp = false;
 
   const handleApplyCoupon = async (e: React.FormEvent) => {
     e.preventDefault();

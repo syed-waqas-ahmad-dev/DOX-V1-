@@ -5,29 +5,63 @@
 import { runMigrations, type RunMigrationsOptions } from '../lib/db/migrate';
 import { disconnectFromDatabase } from '../lib/db/connect';
 
-function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
+const USAGE_TEXT =
+  'Usage: npx tsx scripts/run-migrations.ts (--step=<name> | --all) [--dry-run] [--confirm-production --expected-db=<dbName>]';
+
+export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
   const options: RunMigrationsOptions = {};
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--dry-run') {
       options.dryRun = true;
+    } else if (arg === '--all') {
+      options.runAll = true;
+    } else if (arg === '--confirm-production') {
+      options.confirmProduction = true;
+    } else if (arg.startsWith('--expected-db=')) {
+      const value = arg.slice('--expected-db='.length).trim();
+      if (!value) {
+        throw new Error(`Missing value for --expected-db=<name>. ${USAGE_TEXT}`);
+      }
+      options.expectedDb = value;
+    } else if (arg === '--expected-db') {
+      const next = argv[i + 1]?.trim();
+      if (!next || next.startsWith('--')) {
+        throw new Error(`Missing database name after --expected-db. ${USAGE_TEXT}`);
+      }
+      options.expectedDb = next;
+      i++;
     } else if (arg.startsWith('--step=')) {
       const value = arg.slice('--step='.length).trim();
       if (!value) {
-        throw new Error('Missing value for --step=<name>.');
+        throw new Error(`Missing value for --step=<name>. ${USAGE_TEXT}`);
       }
       options.onlyStep = value;
     } else if (arg === '--step') {
       const next = argv[i + 1]?.trim();
       if (!next || next.startsWith('--')) {
-        throw new Error('Missing step name after --step.');
+        throw new Error(`Missing step name after --step. ${USAGE_TEXT}`);
       }
       options.onlyStep = next;
       i++;
     } else {
+      throw new Error(`Unknown CLI argument "${arg}". ${USAGE_TEXT}`);
+    }
+  }
+
+  if (!options.onlyStep && !options.runAll) {
+    throw new Error(
+      `Refusing to run without explicit migration target (bare invocation disabled). ${USAGE_TEXT}`
+    );
+  }
+  if (options.onlyStep && options.runAll) {
+    throw new Error(`Cannot combine --step=<name> and --all. ${USAGE_TEXT}`);
+  }
+  if (process.env.NODE_ENV === 'production' && !options.dryRun) {
+    if (!options.confirmProduction || !options.expectedDb) {
       throw new Error(
-        `Unknown CLI argument "${arg}". Supported flags: --step=<name>, --dry-run`
+        `Refusing to apply migrations in production without --confirm-production and --expected-db=<dbName>. ${USAGE_TEXT}`
       );
     }
   }
@@ -40,15 +74,16 @@ async function main() {
 
   try {
     const cliOptions = parseMigrationCliArgs(process.argv.slice(2));
-    const hasCustomOptions = Boolean(cliOptions.onlyStep || cliOptions.dryRun);
     if (cliOptions.onlyStep) {
       console.log(`Target Step: ${cliOptions.onlyStep}`);
+    } else if (cliOptions.runAll) {
+      console.log('Target: ALL pending registered migrations');
     }
     if (cliOptions.dryRun) {
-      console.log('Mode: DRY RUN (read-only; no lock or ledger writes)');
+      console.log('Mode: DRY RUN (read-only; autoIndex: false; no lock or ledger writes)');
     }
 
-    const report = hasCustomOptions ? await runMigrations(cliOptions) : await runMigrations();
+    const report = await runMigrations(cliOptions);
 
     console.log('\n--- Migration Report ---');
     console.log(`Total Registered: ${report.totalRegistered}`);
@@ -87,7 +122,14 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('Unhandled process error:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1]?.includes('run-migrations');
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error('Unhandled process error:', err);
+    process.exit(1);
+  });
+}

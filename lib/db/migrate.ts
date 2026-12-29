@@ -6,7 +6,7 @@
  * Strict TypeScript: ZERO `any`.
  */
 
-import { Schema, model, models, type Model, type PipelineStage } from 'mongoose';
+import mongoose, { Schema, model, models, type Model, type PipelineStage } from 'mongoose';
 import { connectToDatabase } from './connect';
 import { randomUUID } from 'node:crypto';
 
@@ -381,43 +381,13 @@ export const migrationRegistry: MigrationStep[] = [
   },
   {
     name: '005_create_order_idempotency_index',
-    description: 'Ensure unique sparse index on Order.idempotencyKey with duplicate pre-check',
+    description:
+      'Verify and create Q7 unique partial index on Order.idempotencyKey ({ $type: "string" }) with read-only duplicate/empty/non-string preflight (never drops existing conflicting index)',
     up: async () => {
-      const { Order } = await import('@/models/Order');
-      // 1. Inspect existing indexes (only match single-field idempotencyKey index or exact name)
-      const indexes = await Order.collection.indexes();
-      const existingIdx = indexes.find(
-        (idx) =>
-          idx.name === 'idempotencyKey_1' ||
-          (idx.key && 'idempotencyKey' in idx.key && Object.keys(idx.key).length === 1)
-      );
-      if (existingIdx && existingIdx.unique && existingIdx.sparse) {
-        return;
-      }
-
-      // 2. Pre-check for duplicate non-null idempotencyKey entries
-      const duplicates = await Order.aggregate([
-        { $match: { idempotencyKey: { $exists: true, $ne: null } } },
-        { $group: { _id: '$idempotencyKey', count: { $sum: 1 }, ids: { $push: '$_id' } } },
-        { $match: { count: { $gt: 1 } } },
-      ]);
-
-      if (duplicates.length > 0) {
-        throw new Error(
-          `Cannot create unique idempotencyKey index: found ${duplicates.length} duplicate idempotencyKey groups in existing orders.`
-        );
-      }
-
-      // 3. Drop existing non-sparse or non-unique single-key index if present
-      if (existingIdx && existingIdx.name && (!existingIdx.unique || !existingIdx.sparse)) {
-        await Order.collection.dropIndex(existingIdx.name);
-      }
-
-      // 4. Create unique sparse index
-      await Order.collection.createIndex(
-        { idempotencyKey: 1 },
-        { unique: true, sparse: true, name: 'idempotencyKey_1' }
-      );
+      await executeOrderStringPartialUniqueStep('idempotencyKey', 'idempotencyKey_1', '005', false);
+    },
+    dryRun: async () => {
+      await executeOrderStringPartialUniqueStep('idempotencyKey', 'idempotencyKey_1', '005', true);
     },
   },
   /* ==========================================================================
@@ -477,7 +447,401 @@ export const migrationRegistry: MigrationStep[] = [
       await executeStep007(true);
     },
   },
+  /* ==========================================================================
+     Step 008 — Order verificationToken Q7 Unique Partial Index
+     ==========================================================================
+     Additive only: never drops/renames conflicting indexes and never modifies docs.
+     Rejects duplicate string values, empty/whitespace strings, and non-strings.
+     ========================================================================== */
+  {
+    name: '008_create_order_verification_token_partial_index',
+    description:
+      'Verify and create Q7 unique partial index on Order.verificationToken ({ $type: "string" }) with read-only duplicate/empty/non-string preflight (never drops existing conflicting index)',
+    up: async () => {
+      await executeOrderStringPartialUniqueStep(
+        'verificationToken',
+        'verificationToken_1',
+        '008',
+        false
+      );
+    },
+    dryRun: async () => {
+      await executeOrderStringPartialUniqueStep(
+        'verificationToken',
+        'verificationToken_1',
+        '008',
+        true
+      );
+    },
+  },
+  /* ==========================================================================
+     Step 009 — DeliveryAssignment Active Unique Partial Index
+     ==========================================================================
+     Additive only: enforces at most one active assignment per orderId via
+     { orderId: 1 } unique partial index where { isActive: true }, plus
+     supporting { orderId: 1, isActive: 1 } lookup index.
+     Read-only preflight checks duplicate active orderIds (including legacy
+     records with unset isActive), non-boolean isActive values, and orphan
+     orderId/partnerId references. Never drops indexes or modifies documents.
+     ========================================================================== */
+  {
+    name: '009_create_delivery_assignment_active_unique_index',
+    description:
+      'Additively verify and create orderId_active_unique partial index (isActive: true) and orderId_1_isActive_1 index on deliveryassignments with read-only orphan and duplicate preflight',
+    up: async () => {
+      await executeStep009(false);
+    },
+    dryRun: async () => {
+      await executeStep009(true);
+    },
+  },
 ];
+
+function checkIndexSpecConflicts(
+  collectionName: string,
+  existingIndexes: RawMongoIndexInfo[],
+  expectedSpecs: Array<[Record<string, unknown>, Record<string, unknown>]>
+): void {
+  for (const [expectedKey, expectedOpts] of expectedSpecs) {
+    const expectedName =
+      typeof expectedOpts.name === 'string' && expectedOpts.name.trim()
+        ? expectedOpts.name
+        : buildDefaultIndexName(expectedKey);
+
+    for (const existing of existingIndexes) {
+      if (existing.name === '_id_') continue;
+
+      const sameKeys = indexKeysEqual(existing.key, expectedKey);
+      const sameName = existing.name === expectedName;
+
+      if (sameKeys) {
+        const mismatchReasons: string[] = [];
+        if (Boolean(existing.unique) !== Boolean(expectedOpts.unique)) {
+          mismatchReasons.push(
+            `unique (existing=${Boolean(existing.unique)}, expected=${Boolean(expectedOpts.unique)})`
+          );
+        }
+        if (Boolean(existing.sparse) !== Boolean(expectedOpts.sparse)) {
+          mismatchReasons.push(
+            `sparse (existing=${Boolean(existing.sparse)}, expected=${Boolean(expectedOpts.sparse)})`
+          );
+        }
+        const existingExpire =
+          typeof existing.expireAfterSeconds === 'number' ? existing.expireAfterSeconds : undefined;
+        const expectedExpire =
+          typeof expectedOpts.expireAfterSeconds === 'number'
+            ? expectedOpts.expireAfterSeconds
+            : undefined;
+        if (existingExpire !== expectedExpire) {
+          mismatchReasons.push(
+            `expireAfterSeconds (existing=${String(existingExpire)}, expected=${String(expectedExpire)})`
+          );
+        }
+        if (
+          stableJson(existing.partialFilterExpression ?? null) !==
+          stableJson(expectedOpts.partialFilterExpression ?? null)
+        ) {
+          mismatchReasons.push('partialFilterExpression differs');
+        }
+        if (
+          typeof expectedOpts.name === 'string' &&
+          expectedOpts.name.trim() &&
+          existing.name !== expectedOpts.name
+        ) {
+          mismatchReasons.push(
+            `name (existing=${String(existing.name)}, expected=${expectedOpts.name})`
+          );
+        }
+
+        if (mismatchReasons.length > 0) {
+          throw new Error(
+            `[IndexOptionsConflict] Collection "${collectionName}" index "${String(existing.name || expectedName)}" on ${JSON.stringify(expectedKey)} conflicts with expected schema options: ${mismatchReasons.join('; ')}. Existing index was NOT dropped; inspect and resolve manually before retrying.`
+          );
+        }
+      } else if (sameName) {
+        throw new Error(
+          `[IndexKeySpecsConflict] Collection "${collectionName}" already has index named "${expectedName}" on ${JSON.stringify(existing.key)} instead of expected ${JSON.stringify(expectedKey)}. Existing index was NOT dropped; inspect and resolve manually before retrying.`
+        );
+      }
+    }
+  }
+}
+
+async function listExistingIndexesSafe(
+  collectionName: string,
+  collection: { indexes: () => Promise<unknown[]> }
+): Promise<RawMongoIndexInfo[]> {
+  try {
+    return (await collection.indexes()) as RawMongoIndexInfo[];
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    const isNamespaceMissing =
+      details.code === 26 ||
+      details.codeName === 'NamespaceNotFound' ||
+      details.message.includes('ns does not exist');
+    if (!isNamespaceMissing) {
+      throw new Error(
+        `[${collectionName}] Failed to inspect existing indexes: ${details.message}`
+      );
+    }
+    return [];
+  }
+}
+
+async function executeOrderStringPartialUniqueStep(
+  fieldName: 'idempotencyKey' | 'verificationToken',
+  indexName: string,
+  stepTag: string,
+  dryRun: boolean
+): Promise<void> {
+  const { Order } = await import('@/models/Order');
+  const collectionName = Order.collection.collectionName || 'orders';
+
+  const expectedKey: Record<string, unknown> = { [fieldName]: 1 };
+  const expectedOpts: Record<string, unknown> = {
+    unique: true,
+    partialFilterExpression: { [fieldName]: { $type: 'string' } },
+    name: indexName,
+  };
+
+  // 1. Inspect existing indexes and fail closed on conflicts (never drop existing index)
+  const existingIndexes = await listExistingIndexesSafe(collectionName, Order.collection);
+  checkIndexSpecConflicts(collectionName, existingIndexes, [[expectedKey, expectedOpts]]);
+
+  const alreadyExists = existingIndexes.some(
+    (ex) => ex.name === indexName && indexKeysEqual(ex.key, expectedKey)
+  );
+
+  // 2. Read-only preflight audit (missing/null, empty/whitespace, non-strings, duplicate strings)
+  const [missingOrNullCount, emptyOrWhitespaceCount, nonStringCount, duplicates] =
+    await Promise.all([
+      Order.countDocuments({
+        $or: [{ [fieldName]: { $exists: false } }, { [fieldName]: null }],
+      }),
+      Order.countDocuments({
+        [fieldName]: { $type: 'string', $regex: /^\s*$/ },
+      }),
+      Order.countDocuments({
+        [fieldName]: { $exists: true, $ne: null, $not: { $type: 'string' } },
+      }),
+      Order.aggregate<{ _id: string; count: number }>([
+        { $match: { [fieldName]: { $type: 'string' } } },
+        { $group: { _id: `$${fieldName}`, count: { $sum: 1 } } },
+        { $match: { count: { $gt: 1 } } },
+        { $limit: 5 },
+      ]),
+    ]);
+
+  if (emptyOrWhitespaceCount > 0) {
+    throw new Error(
+      `[${stepTag}] Cannot ensure Q7 unique partial index "${indexName}" on ${collectionName}.${fieldName}: found ${emptyOrWhitespaceCount} empty or whitespace-only string value(s). Clean up manually before retrying; no documents were modified.`
+    );
+  }
+  if (nonStringCount > 0) {
+    throw new Error(
+      `[${stepTag}] Cannot ensure Q7 unique partial index "${indexName}" on ${collectionName}.${fieldName}: found ${nonStringCount} non-string non-null value(s). Clean up manually before retrying; no documents were modified.`
+    );
+  }
+  if (duplicates.length > 0) {
+    throw new Error(
+      `[${stepTag}] Cannot ensure Q7 unique partial index "${indexName}" on ${collectionName}.${fieldName}: found ${duplicates.length}+ duplicate string group(s) (sample count=${duplicates[0]?.count ?? 0}). Resolve duplicates manually before retrying; no documents were deleted or modified.`
+    );
+  }
+
+  if (dryRun) {
+    console.log(
+      `[dry-run][${stepTag}] ${collectionName}.${fieldName}: existing=${existingIndexes.length}, missingOrNull=${missingOrNullCount}, emptyOrWhitespace=0, nonString=0, duplicateGroups=0, pendingCreate=${alreadyExists ? 'none' : indexName}`
+    );
+    return;
+  }
+
+  if (alreadyExists) {
+    return;
+  }
+
+  try {
+    await Order.collection.createIndex(
+      { [fieldName]: 1 },
+      {
+        unique: true,
+        partialFilterExpression: { [fieldName]: { $type: 'string' } },
+        name: indexName,
+      }
+    );
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    if (details.code === 11000 || details.message.includes('E11000')) {
+      throw new Error(
+        `[${stepTag}] Duplicate key error (E11000) creating "${indexName}" on ${collectionName}.${fieldName}: ${details.message}. Resolve duplicate documents manually; no documents were deleted.`
+      );
+    }
+    if (
+      details.code === 85 ||
+      details.code === 86 ||
+      details.codeName === 'IndexOptionsConflict' ||
+      details.codeName === 'IndexKeySpecsConflict' ||
+      details.message.includes('IndexOptionsConflict') ||
+      details.message.includes('IndexKeySpecsConflict')
+    ) {
+      throw new Error(
+        `[${stepTag}] Index conflict (${details.codeName || details.code || 'IndexOptionsConflict'}) on ${collectionName}.${fieldName}: ${details.message}. Inspect db.${collectionName}.getIndexes() before retrying.`
+      );
+    }
+    throw new Error(`[${stepTag}][${collectionName}] createIndex("${indexName}") failed: ${details.message}`);
+  }
+}
+
+async function executeStep009(dryRun: boolean): Promise<void> {
+  const [{ DeliveryAssignment }, { Order }, { DeliveryPartner }] = await Promise.all([
+    import('@/models/DeliveryAssignment'),
+    import('@/models/Order'),
+    import('@/models/DeliveryPartner'),
+  ]);
+
+  const collectionName = DeliveryAssignment.collection.collectionName || 'deliveryassignments';
+  const ordersCollectionName = Order.collection.collectionName || 'orders';
+  const partnersCollectionName = DeliveryPartner.collection.collectionName || 'deliverypartners';
+
+  const expectedSpecs: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+    [
+      { orderId: 1 },
+      {
+        unique: true,
+        partialFilterExpression: { isActive: true },
+        name: 'orderId_active_unique',
+      },
+    ],
+    [
+      { orderId: 1, isActive: 1 },
+      {
+        name: 'orderId_1_isActive_1',
+      },
+    ],
+  ];
+
+  // 1. Inspect existing indexes and fail closed on conflicts (never drop existing index)
+  const existingIndexes = await listExistingIndexesSafe(
+    collectionName,
+    DeliveryAssignment.collection
+  );
+  checkIndexSpecConflicts(collectionName, existingIndexes, expectedSpecs);
+
+  // 2. Read-only lifecycle & integrity preflight checks
+  const [
+    totalCount,
+    activeTrueCount,
+    legacyUnsetCount,
+    inactiveFalseCount,
+    nonBooleanIsActiveCount,
+    duplicateActiveOrders,
+    orphanOrderRefs,
+    orphanPartnerRefs,
+  ] = await Promise.all([
+    DeliveryAssignment.countDocuments({}),
+    DeliveryAssignment.countDocuments({ isActive: true }),
+    DeliveryAssignment.countDocuments({ isActive: { $exists: false } }),
+    DeliveryAssignment.countDocuments({ isActive: false }),
+    DeliveryAssignment.countDocuments({ isActive: { $exists: true, $not: { $type: 'bool' } } }),
+    DeliveryAssignment.aggregate<{ _id: unknown; count: number }>([
+      { $match: { isActive: { $ne: false } } },
+      { $group: { _id: '$orderId', count: { $sum: 1 } } },
+      { $match: { count: { $gt: 1 } } },
+      { $limit: 5 },
+    ]),
+    DeliveryAssignment.aggregate<{ _id: unknown; orderId: unknown }>([
+      {
+        $lookup: {
+          from: ordersCollectionName,
+          localField: 'orderId',
+          foreignField: '_id',
+          as: '_orderRef',
+        },
+      },
+      { $match: { _orderRef: { $size: 0 } } },
+      { $project: { _id: 1, orderId: 1 } },
+      { $limit: 5 },
+    ]),
+    DeliveryAssignment.aggregate<{ _id: unknown; partnerId: unknown }>([
+      {
+        $lookup: {
+          from: partnersCollectionName,
+          localField: 'partnerId',
+          foreignField: '_id',
+          as: '_partnerRef',
+        },
+      },
+      { $match: { _partnerRef: { $size: 0 } } },
+      { $project: { _id: 1, partnerId: 1 } },
+      { $limit: 5 },
+    ]),
+  ]);
+
+  if (nonBooleanIsActiveCount > 0) {
+    throw new Error(
+      `[009] Cannot create active unique index on ${collectionName}: found ${nonBooleanIsActiveCount} document(s) with non-boolean isActive values. Inspect and clean up manually before retrying; no documents were modified.`
+    );
+  }
+  if (duplicateActiveOrders.length > 0) {
+    throw new Error(
+      `[009] Cannot create "orderId_active_unique" on ${collectionName}: found ${duplicateActiveOrders.length}+ orderId group(s) with multiple active/legacy assignments (sample orderId=${String(duplicateActiveOrders[0]?._id)}, count=${duplicateActiveOrders[0]?.count ?? 0}). Resolve duplicate active assignments manually before retrying; no documents were modified.`
+    );
+  }
+  if (orphanOrderRefs.length > 0) {
+    throw new Error(
+      `[009] Preflight failed for ${collectionName}: found ${orphanOrderRefs.length}+ assignment(s) referencing missing orderId in ${ordersCollectionName} (sample assignmentId=${String(orphanOrderRefs[0]?._id)}). Inspect manually before retrying; no documents were deleted or modified.`
+    );
+  }
+  if (orphanPartnerRefs.length > 0) {
+    throw new Error(
+      `[009] Preflight failed for ${collectionName}: found ${orphanPartnerRefs.length}+ assignment(s) referencing missing partnerId in ${partnersCollectionName} (sample assignmentId=${String(orphanPartnerRefs[0]?._id)}). Inspect manually before retrying; no documents were deleted or modified.`
+    );
+  }
+
+  const missingSpecs = expectedSpecs.filter(([expectedKey, expectedOpts]) => {
+    const expectedName = String(expectedOpts.name);
+    return !existingIndexes.some(
+      (ex) => ex.name === expectedName && indexKeysEqual(ex.key, expectedKey)
+    );
+  });
+
+  if (dryRun) {
+    const pendingNames = missingSpecs.map(([, opts]) => String(opts.name));
+    console.log(
+      `[dry-run][009] ${collectionName}: total=${totalCount}, activeTrue=${activeTrueCount}, legacyUnset=${legacyUnsetCount}, inactiveFalse=${inactiveFalseCount}, nonBooleanIsActive=0, duplicateActiveOrderGroups=0, orphanOrders=0, orphanPartners=0, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
+    );
+    return;
+  }
+
+  for (const [key, opts] of missingSpecs) {
+    const indexName = String(opts.name);
+    try {
+      await DeliveryAssignment.collection.createIndex(
+        key as Record<string, 1 | -1>,
+        opts as Parameters<typeof DeliveryAssignment.collection.createIndex>[1]
+      );
+    } catch (err: unknown) {
+      const details = extractMongoErrorDetails(err);
+      if (details.code === 11000 || details.message.includes('E11000')) {
+        throw new Error(
+          `[009] Duplicate key error (E11000) creating "${indexName}" on ${collectionName}: ${details.message}. Resolve duplicate active assignments manually; no documents were modified.`
+        );
+      }
+      if (
+        details.code === 85 ||
+        details.code === 86 ||
+        details.codeName === 'IndexOptionsConflict' ||
+        details.codeName === 'IndexKeySpecsConflict' ||
+        details.message.includes('IndexOptionsConflict') ||
+        details.message.includes('IndexKeySpecsConflict')
+      ) {
+        throw new Error(
+          `[009] Index conflict (${details.codeName || details.code || 'IndexOptionsConflict'}) on ${collectionName}: ${details.message}. Inspect db.${collectionName}.getIndexes() before retrying.`
+        );
+      }
+      throw new Error(`[009][${collectionName}] createIndex("${indexName}") failed: ${details.message}`);
+    }
+  }
+}
 
 interface CompoundUniqueCheckSpec {
   indexName: string;
@@ -676,7 +1040,10 @@ async function executeStep007(dryRun: boolean): Promise<void> {
  */
 export interface RunMigrationsOptions {
   onlyStep?: string;
+  runAll?: boolean;
   dryRun?: boolean;
+  confirmProduction?: boolean;
+  expectedDb?: string;
 }
 
 /**
@@ -842,15 +1209,60 @@ async function runMigrationsInternal(
  * Executes pending database migrations sequentially with a distributed lock and supervised heartbeat.
  * Supports optional `onlyStep` (runs only that registered step) and `dryRun` (read-only: writes no lock or ledger).
  */
-export async function runMigrations(options?: RunMigrationsOptions): Promise<MigrationReport> {
+export function validateMigrationOptions(options?: RunMigrationsOptions): {
+  onlyStep?: string;
+  runAll: boolean;
+  dryRun: boolean;
+  confirmProduction: boolean;
+  expectedDb?: string;
+} {
   const onlyStep = options?.onlyStep?.trim() || undefined;
+  const runAll = Boolean(options?.runAll);
   const dryRun = Boolean(options?.dryRun);
+  const confirmProduction = Boolean(options?.confirmProduction);
+  const expectedDb = options?.expectedDb?.trim() || undefined;
 
+  if (!onlyStep && !runAll) {
+    throw new Error(
+      'Explicit migration selection required: pass --step=<name> or --all (bare invocations fail closed).'
+    );
+  }
+  if (onlyStep && runAll) {
+    throw new Error('Cannot combine --step=<name> and --all in the same invocation.');
+  }
   if (onlyStep && !migrationRegistry.some((step) => step.name === onlyStep)) {
     throw new Error(`Unknown migration step "${onlyStep}".`);
   }
 
-  await connectToDatabase();
+  if (process.env.NODE_ENV === 'production' && !dryRun) {
+    if (!confirmProduction || !expectedDb) {
+      throw new Error(
+        'Production migration blocked (fail-closed): NODE_ENV=production without --dry-run requires both --confirm-production and --expected-db=<dbName>.'
+      );
+    }
+  }
+
+  return { onlyStep, runAll, dryRun, confirmProduction, expectedDb };
+}
+
+/**
+ * Executes pending database migrations sequentially with a distributed lock and supervised heartbeat.
+ * Requires explicit `onlyStep` or `runAll: true`. Always connects with `autoIndex: false`.
+ * Enforces fail-closed production guard (`confirmProduction` + `expectedDb` match).
+ */
+export async function runMigrations(options?: RunMigrationsOptions): Promise<MigrationReport> {
+  const { onlyStep, dryRun, expectedDb } = validateMigrationOptions(options);
+
+  await connectToDatabase({ autoIndex: false });
+
+  if (process.env.NODE_ENV === 'production' && !dryRun) {
+    const connectedDbName = mongoose.connection.name;
+    if (!connectedDbName || connectedDbName !== expectedDb) {
+      throw new Error(
+        `Production migration aborted: connected database "${connectedDbName || '(unknown)'}" does not match --expected-db="${expectedDb}".`
+      );
+    }
+  }
 
   if (dryRun) {
     const executed = await MigrationRecord.find().sort({ appliedAt: 1 }).lean();

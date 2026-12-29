@@ -238,14 +238,20 @@ const orderSchema = new Schema<IOrder, OrderModelType>(
     verificationToken: {
       type: String,
       trim: true,
-      unique: true,
-      sparse: true,
+      validate: {
+        validator: (v: unknown) =>
+          v === undefined || v === null || (typeof v === 'string' && v.trim().length > 0),
+        message: 'Verification token cannot be an empty string.',
+      },
     },
     idempotencyKey: {
       type: String,
       trim: true,
-      unique: true,
-      sparse: true,
+      validate: {
+        validator: (v: unknown) =>
+          v === undefined || v === null || (typeof v === 'string' && v.trim().length > 0),
+        message: 'Idempotency key cannot be an empty string.',
+      },
     },
     archived: {
       type: Boolean,
@@ -296,6 +302,24 @@ orderSchema.index({ paymentStatus: 1, createdAt: -1 });
 orderSchema.index({ courier: 1, trackingNumber: 1 });
 orderSchema.index({ archived: 1, createdAt: -1 });
 orderSchema.index({ createdAt: -1 });
+
+// Q7: Unique partial indexes matching string values only (excludes missing and null values)
+orderSchema.index(
+  { idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+    name: 'idempotencyKey_1',
+  }
+);
+orderSchema.index(
+  { verificationToken: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { verificationToken: { $type: 'string' } },
+    name: 'verificationToken_1',
+  }
+);
 
 /**
  * Pre-save middleware: Generate OX-YYYY-XXXX order number and calculate total

@@ -21,8 +21,12 @@ import {
   normalizeRiderPhone,
 } from '@/lib/services/rider-registration.service';
 
+import { assignOrderToPartner } from '@/actions/delivery.actions';
+
 /**
- * Assigns an order to a rider with delivery:dispatch permission and city matching verification.
+ * @deprecated Q15: Retired legacy direct-Order assignment path.
+ * Delegates atomically to `assignOrderToPartner` so DeliveryAssignment records,
+ * snapshots, active uniqueness, and Order version CAS stay consistent.
  */
 export async function assignOrderToRider(
   orderId: string,
@@ -46,7 +50,7 @@ export async function assignOrderToRider(
 
     await connectToDatabase();
 
-    const order = await Order.findById(cleanOrderId);
+    const order = await Order.findById(cleanOrderId).select('version shippingAddress.city').lean();
     if (!order) {
       return { success: false, error: 'Order not found' };
     }
@@ -55,7 +59,9 @@ export async function assignOrderToRider(
       _id: cleanRiderId,
       isDeleted: false,
       status: DeliveryPartnerStatus.ACTIVE,
-    });
+    })
+      .select('city')
+      .lean();
     if (!rider) {
       return { success: false, error: 'Active rider not found' };
     }
@@ -67,19 +73,15 @@ export async function assignOrderToRider(
       return { success: false, error: 'City mismatch' };
     }
 
-    const updateData: Record<string, unknown> = {
-      riderId: cleanRiderId,
-      riderStatus: 'assigned',
-    };
-
-    if (auth.adminId) {
-      updateData.lastUpdatedBy = auth.adminId;
-    }
-
-    await Order.findByIdAndUpdate(cleanOrderId, {
-      $set: updateData,
-      $inc: { version: 1 },
+    const res = await assignOrderToPartner({
+      orderId: cleanOrderId,
+      partnerId: cleanRiderId,
+      expectedVersion: order.version ?? 0,
     });
+
+    if (!res.success) {
+      return { success: false, error: res.error || 'Failed to assign order to rider.' };
+    }
 
     return { success: true };
   } catch (error: unknown) {

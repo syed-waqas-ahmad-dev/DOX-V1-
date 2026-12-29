@@ -469,11 +469,10 @@ export async function reverseRiderLedgerEntryAction(
 }
 
 /**
- * 4. Read-only reconciliation wrapped in `executeWithOptionalTransaction(..., { allowStandaloneFallback: false })`.
- * NOTE: `executeWithOptionalTransaction()` calls `session.startTransaction()` without an explicit
- * `readConcern: { level: 'snapshot' }` option; real MongoDB replica-set snapshot isolation must
- * be verified in staging before claiming strict snapshot guarantees.
- * Also note that `reconcileRiderLedger()` loads all entries for the rider into memory.
+ * 4. Read-only reconciliation wrapped in `executeWithOptionalTransaction` with
+ * `allowStandaloneFallback: false` and `readConcern: { level: 'snapshot' }`.
+ * NOTE: `reconcileRiderLedger()` loads all entries for the rider into memory;
+ * real MongoDB replica-set snapshot isolation must still be verified in staging.
  */
 export async function reconcileRiderLedgerAction(
   partnerId: string
@@ -496,7 +495,7 @@ export async function reconcileRiderLedgerAction(
 
         return await reconcileRiderLedger(parsed.data, auth.actor, { session });
       },
-      { allowStandaloneFallback: false }
+      { allowStandaloneFallback: false, readConcern: { level: 'snapshot' } }
     );
   } catch (error: unknown) {
     return handleActionError(error);

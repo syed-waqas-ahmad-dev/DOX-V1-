@@ -268,11 +268,25 @@ export default function AdminDeliveryPartnersPage() {
       }
 
       if (oRes.success && oRes.data) {
-        // Find unassigned orders
+        // Find unassigned orders using active in-flight assignments only
         const assignmentsList = aRes.success && aRes.data ? aRes.data : [];
-        const assignedOrderIds = new Set(assignmentsList.map((a) => a.orderId.toString()));
+        const assignedOrderIds = new Set(
+          assignmentsList
+            .filter(
+              (a) =>
+                a.isActive !== false &&
+                (a.status === DeliveryAssignmentStatus.ASSIGNED ||
+                  a.status === DeliveryAssignmentStatus.PICKED ||
+                  a.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY)
+            )
+            .map((a) => a.orderId.toString())
+        );
         const unassigned = oRes.data.filter(
-          (ord) => !assignedOrderIds.has(ord._id.toString()) && ord.status !== 'Delivered' && ord.status !== 'Cancelled'
+          (ord) =>
+            !assignedOrderIds.has(ord._id.toString()) &&
+            ord.status !== 'Delivered' &&
+            ord.status !== 'Cancelled' &&
+            ord.status !== 'Returned'
         );
         setPendingOrders(unassigned);
       }
@@ -308,9 +322,23 @@ export default function AdminDeliveryPartnersPage() {
 
         if (oRes.success && oRes.data) {
           const assignmentsList = aRes.success && aRes.data ? aRes.data : [];
-          const assignedOrderIds = new Set(assignmentsList.map((a) => a.orderId.toString()));
+          const assignedOrderIds = new Set(
+            assignmentsList
+              .filter(
+                (a) =>
+                  a.isActive !== false &&
+                  (a.status === DeliveryAssignmentStatus.ASSIGNED ||
+                    a.status === DeliveryAssignmentStatus.PICKED ||
+                    a.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY)
+              )
+              .map((a) => a.orderId.toString())
+          );
           const unassigned = oRes.data.filter(
-            (ord) => !assignedOrderIds.has(ord._id.toString()) && ord.status !== 'Delivered' && ord.status !== 'Cancelled'
+            (ord) =>
+              !assignedOrderIds.has(ord._id.toString()) &&
+              ord.status !== 'Delivered' &&
+              ord.status !== 'Cancelled' &&
+              ord.status !== 'Returned'
           );
           setPendingOrders(unassigned);
         }
@@ -1210,6 +1238,14 @@ export default function AdminDeliveryPartnersPage() {
                             >
                               {assignment.status.replace(/_/g, ' ')}
                             </span>
+                            {assignment.isActive === false && (
+                              <div className="text-[10px] text-neutral-400 mt-1">
+                                Closed
+                                {assignment.endReason
+                                  ? ` (${assignment.endReason.replace(/_/g, ' ')})`
+                                  : ''}
+                              </div>
+                            )}
                             {assignment.failureReason && (
                               <div className="text-[10px] text-red-400 mt-1 line-clamp-1">
                                 Reason: {assignment.failureReason}
@@ -1220,6 +1256,9 @@ export default function AdminDeliveryPartnersPage() {
                             {formatPKR(assignment.codAmount)}
                             {assignment.codCollected ? (
                               <span className="block text-[10px] text-emerald-400 font-normal">✓ Collected</span>
+                            ) : assignment.codCollectionStatus === 'not_applicable' ||
+                              (assignment.codAmount ?? 0) === 0 ? (
+                              <span className="block text-[10px] text-neutral-400 font-normal">N/A (Prepaid / Zero-COD)</span>
                             ) : (
                               <span className="block text-[10px] text-neutral-500 font-normal">Pending Cash</span>
                             )}
@@ -1248,22 +1287,26 @@ export default function AdminDeliveryPartnersPage() {
                           </td>
                           <td className="p-4 text-right">
                             <div className="inline-flex items-center gap-1.5">
-                              {assignment.status !== DeliveryAssignmentStatus.DELIVERED && (
-                                <button
-                                  onClick={() => setReassigningAssignment(assignment)}
-                                  className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-xs font-bold transition-colors"
-                                  title="Reassign to another rider"
-                                >
-                                  Reassign
-                                </button>
-                              )}
-                              <button
-                                onClick={() => handleUnassign(assignment._id.toString())}
-                                className="p-1.5 text-neutral-500 hover:text-red-400 transition-colors"
-                                title="Unassign"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              {assignment.isActive !== false &&
+                                assignment.status === DeliveryAssignmentStatus.ASSIGNED && (
+                                  <button
+                                    onClick={() => setReassigningAssignment(assignment)}
+                                    className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-xs font-bold transition-colors"
+                                    title="Reassign to another rider"
+                                  >
+                                    Reassign
+                                  </button>
+                                )}
+                              {assignment.isActive !== false &&
+                                assignment.status !== DeliveryAssignmentStatus.DELIVERED && (
+                                  <button
+                                    onClick={() => handleUnassign(assignment._id.toString())}
+                                    className="p-1.5 text-neutral-500 hover:text-red-400 transition-colors"
+                                    title="Unassign"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
                             </div>
                           </td>
                         </tr>

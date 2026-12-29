@@ -18,7 +18,11 @@ import mongoose, { Types } from 'mongoose';
 import { isDatabaseConnected } from '@/lib/db/connect';
 import { AppError, handleActionError } from '@/lib/error-handler';
 import { errorResponse, successResponse, type ActionResult } from '@/lib/response';
-import { executeWithOptionalTransaction } from '@/lib/services/wallet.service';
+import {
+  executeWithOptionalTransaction,
+  isTransientTransactionError,
+  isUnknownCommitResultError,
+} from '@/lib/services/wallet.service';
 import { DeliveryPartner } from '@/models/DeliveryPartner';
 import { RiderLedgerEntry } from '@/models/RiderLedgerEntry';
 import {
@@ -467,6 +471,9 @@ export async function settleRiderCod(
       { existingSession: options?.session, allowStandaloneFallback: false }
     );
   } catch (error: unknown) {
+    if (options?.session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }
@@ -646,6 +653,9 @@ export async function adjustRiderWallet(
       { existingSession: options?.session, allowStandaloneFallback: false }
     );
   } catch (error: unknown) {
+    if (options?.session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }
@@ -849,6 +859,9 @@ export async function recordDeliveryCompletionEntries(
       { existingSession: options?.session, allowStandaloneFallback: false }
     );
   } catch (error: unknown) {
+    if (options?.session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }
@@ -1076,6 +1089,9 @@ export async function reverseRiderLedgerEntry(
       { existingSession: options?.session, allowStandaloneFallback: false }
     );
   } catch (error: unknown) {
+    if (options?.session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }
@@ -1250,6 +1266,9 @@ export async function recordOpeningBalance(
       { existingSession: options?.session, allowStandaloneFallback: false }
     );
   } catch (error: unknown) {
+    if (options?.session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }
@@ -1505,6 +1524,9 @@ export async function reconcileRiderLedger(
       cod: buildSummary(RiderLedgerBucket.COD, codCheck),
     });
   } catch (error: unknown) {
+    if (options?.session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
+      throw error;
+    }
     return handleActionError(error);
   }
 }

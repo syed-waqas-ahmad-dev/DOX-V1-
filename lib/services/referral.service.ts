@@ -217,7 +217,7 @@ export async function completeReferralInternal(
           couponCode,
         };
       },
-      { existingSession: session, allowStandaloneFallback: true }
+      { existingSession: session, allowStandaloneFallback: process.env.NODE_ENV !== 'production' }
     );
   } catch (error) {
     if (session) {
@@ -359,7 +359,7 @@ export async function cancelReferralInternal(
       await referral.save({ session: currentSession || undefined });
 
       return { success: true };
-    }, session);
+    }, { existingSession: session, allowStandaloneFallback: process.env.NODE_ENV !== 'production' });
   } catch (error) {
     if (session) {
       throw error;

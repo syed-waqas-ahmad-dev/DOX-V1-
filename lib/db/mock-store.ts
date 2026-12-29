@@ -1167,7 +1167,15 @@ export const MockDb = {
 
   updateOrderStatus(
     orderId: string,
-    updates: { status?: OrderStatus; paymentStatus?: PaymentStatus; trackingNumber?: string; version?: number }
+    updates: {
+      status?: OrderStatus;
+      paymentStatus?: PaymentStatus;
+      trackingNumber?: string;
+      courier?: string;
+      riderId?: string | null;
+      riderStatus?: string;
+      version?: number;
+    }
   ): IOrder | null {
     const idx = mockStore.orders.findIndex((o) => o._id === orderId || o._id?.toString() === orderId);
     if (idx === -1) return null;
@@ -1498,6 +1506,8 @@ export const MockDb = {
       _id: new Types.ObjectId().toString(),
       status: DeliveryAssignmentStatus.ASSIGNED,
       codCollected: false,
+      codCollectionStatus: (assignmentData.codAmount ?? 0) > 0 ? 'pending' : 'not_applicable',
+      isActive: true,
       assignedAt: new Date().toISOString(),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -1507,47 +1517,103 @@ export const MockDb = {
     return newAssignment as IDeliveryAssignment;
   },
 
-  reassignDeliveryAssignment(assignmentId: string, newPartnerId: string): IDeliveryAssignment | null {
-    const aIdx = mockStore.deliveryAssignments.findIndex((a) => a._id?.toString() === assignmentId || a._id === assignmentId);
+  reassignDeliveryAssignment(
+    assignmentId: string,
+    newPartnerId: string,
+    actorId?: string
+  ): IDeliveryAssignment | null {
+    const aIdx = mockStore.deliveryAssignments.findIndex(
+      (a) => a._id?.toString() === assignmentId || a._id === assignmentId
+    );
     if (aIdx === -1) return null;
-    const partner = mockStore.deliveryPartners.find((p) => p._id?.toString() === newPartnerId || p._id === newPartnerId);
+    const oldAssignment = mockStore.deliveryAssignments[aIdx];
+    const partner = mockStore.deliveryPartners.find(
+      (p) => p._id?.toString() === newPartnerId || p._id === newPartnerId
+    );
     if (!partner) return null;
 
-    mockStore.deliveryAssignments[aIdx].partnerId = partner._id;
-    mockStore.deliveryAssignments[aIdx].partnerName = partner.name;
-    mockStore.deliveryAssignments[aIdx].partnerPhone = partner.phone;
-    mockStore.deliveryAssignments[aIdx].status = DeliveryAssignmentStatus.ASSIGNED;
-    mockStore.deliveryAssignments[aIdx].assignedAt = new Date().toISOString();
-    mockStore.deliveryAssignments[aIdx].updatedAt = new Date().toISOString();
+    const now = new Date().toISOString();
+    oldAssignment.isActive = false;
+    oldAssignment.endedAt = now;
+    oldAssignment.endedBy = actorId || 'admin';
+    oldAssignment.endReason = 'reassigned';
+    oldAssignment.updatedAt = now;
 
-    return mockStore.deliveryAssignments[aIdx] as IDeliveryAssignment;
+    const newAssignment: any = {
+      ...oldAssignment,
+      _id: new Types.ObjectId().toString(),
+      partnerId: partner._id,
+      partnerName: partner.name,
+      partnerPhone: partner.phone,
+      status: DeliveryAssignmentStatus.ASSIGNED,
+      isActive: true,
+      endedAt: undefined,
+      endedBy: undefined,
+      endReason: undefined,
+      codCollected: false,
+      codCollectionStatus: (oldAssignment.codAmount ?? 0) > 0 ? 'pending' : 'not_applicable',
+      assignedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
+    mockStore.deliveryAssignments.unshift(newAssignment);
+
+    return newAssignment as IDeliveryAssignment;
   },
 
   updateDeliveryAssignmentStatus(assignmentId: string, updates: any): IDeliveryAssignment | null {
-    const aIdx = mockStore.deliveryAssignments.findIndex((a) => a._id?.toString() === assignmentId || a._id === assignmentId);
+    const aIdx = mockStore.deliveryAssignments.findIndex(
+      (a) => a._id?.toString() === assignmentId || a._id === assignmentId
+    );
     if (aIdx === -1) return null;
 
+    const now = new Date().toISOString();
     mockStore.deliveryAssignments[aIdx] = {
       ...mockStore.deliveryAssignments[aIdx],
       ...updates,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
 
     if (updates.status === DeliveryAssignmentStatus.PICKED) {
-      mockStore.deliveryAssignments[aIdx].pickedAt = new Date().toISOString();
+      mockStore.deliveryAssignments[aIdx].pickedAt = now;
     } else if (updates.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY) {
-      mockStore.deliveryAssignments[aIdx].outForDeliveryAt = new Date().toISOString();
+      mockStore.deliveryAssignments[aIdx].outForDeliveryAt = now;
     } else if (updates.status === DeliveryAssignmentStatus.DELIVERED) {
-      mockStore.deliveryAssignments[aIdx].deliveredAt = new Date().toISOString();
-      mockStore.deliveryAssignments[aIdx].codCollected = true;
+      mockStore.deliveryAssignments[aIdx].deliveredAt = now;
+      mockStore.deliveryAssignments[aIdx].isActive = false;
+      const didCollect =
+        typeof updates.codCollected === 'boolean'
+          ? updates.codCollected
+          : (mockStore.deliveryAssignments[aIdx].codAmount ?? 0) > 0;
+      mockStore.deliveryAssignments[aIdx].codCollected = didCollect;
+      mockStore.deliveryAssignments[aIdx].codCollectionStatus =
+        updates.codCollectionStatus || (didCollect ? 'collected' : 'not_applicable');
       if (updates.photoUrl) mockStore.deliveryAssignments[aIdx].proofPhotoUrl = updates.photoUrl;
       if (updates.note) mockStore.deliveryAssignments[aIdx].deliveryNotes = updates.note;
     } else if (updates.status === DeliveryAssignmentStatus.FAILED) {
-      mockStore.deliveryAssignments[aIdx].failedAt = new Date().toISOString();
+      mockStore.deliveryAssignments[aIdx].failedAt = now;
+      mockStore.deliveryAssignments[aIdx].isActive = false;
+      mockStore.deliveryAssignments[aIdx].endedAt = now;
+      mockStore.deliveryAssignments[aIdx].endedBy = updates.endedBy || 'system';
+      mockStore.deliveryAssignments[aIdx].endReason = updates.endReason || 'failed';
       if (updates.failureReason) mockStore.deliveryAssignments[aIdx].failureReason = updates.failureReason;
       if (updates.note) mockStore.deliveryAssignments[aIdx].deliveryNotes = updates.note;
     }
 
+    return mockStore.deliveryAssignments[aIdx] as IDeliveryAssignment;
+  },
+
+  closeDeliveryAssignment(assignmentId: string, endReason: string, endedBy: string): IDeliveryAssignment | null {
+    const aIdx = mockStore.deliveryAssignments.findIndex(
+      (a) => a._id?.toString() === assignmentId || a._id === assignmentId
+    );
+    if (aIdx === -1) return null;
+    const now = new Date().toISOString();
+    mockStore.deliveryAssignments[aIdx].isActive = false;
+    mockStore.deliveryAssignments[aIdx].endedAt = now;
+    mockStore.deliveryAssignments[aIdx].endedBy = endedBy;
+    mockStore.deliveryAssignments[aIdx].endReason = endReason;
+    mockStore.deliveryAssignments[aIdx].updatedAt = now;
     return mockStore.deliveryAssignments[aIdx] as IDeliveryAssignment;
   },
 

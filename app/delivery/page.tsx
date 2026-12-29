@@ -334,12 +334,21 @@ export default function RiderTerminalPage() {
       });
 
       if (res.success) {
-        showToast('success', `Order delivered! PKR ${completingAssignment.codAmount || 0} COD recorded. +PKR 150 wallet bonus!`);
-        // Update local partner state with bonus and COD
+        const collectedCod =
+          res.data?.codCollected === true && (res.data?.codAmount ?? 0) > 0
+            ? res.data.codAmount
+            : 0;
+        showToast(
+          'success',
+          collectedCod > 0
+            ? `Order delivered! PKR ${collectedCod} COD recorded. +PKR 150 wallet bonus!`
+            : 'Order delivered! No COD collection required. +PKR 150 wallet bonus!'
+        );
+        // Update local partner state with commission and collected COD only
         const updatedPartner = {
           ...partner,
           walletBalance: (partner.walletBalance || 0) + 150,
-          codCollectedBalance: (partner.codCollectedBalance || 0) + (completingAssignment.codAmount || 0),
+          codCollectedBalance: (partner.codCollectedBalance || 0) + collectedCod,
           totalDeliveries: (partner.totalDeliveries || 0) + 1,
         };
         setPartner(updatedPartner);
@@ -390,13 +399,15 @@ export default function RiderTerminalPage() {
   // Filter assignments
   const activeAssignments = assignments.filter(
     (a) =>
-      a.status === DeliveryAssignmentStatus.ASSIGNED ||
-      a.status === DeliveryAssignmentStatus.PICKED ||
-      a.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY
+      a.isActive !== false &&
+      (a.status === DeliveryAssignmentStatus.ASSIGNED ||
+        a.status === DeliveryAssignmentStatus.PICKED ||
+        a.status === DeliveryAssignmentStatus.OUT_FOR_DELIVERY)
   );
 
   const completedAssignments = assignments.filter(
     (a) =>
+      a.isActive === false ||
       a.status === DeliveryAssignmentStatus.DELIVERED ||
       a.status === DeliveryAssignmentStatus.FAILED ||
       a.status === DeliveryAssignmentStatus.RETURNED

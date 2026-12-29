@@ -525,6 +525,7 @@ export interface ICouponUsage {
   guestEmail?: string;
   guestPhone?: string;
   orderId: Types.ObjectId;
+  usageSlot?: number;
   discountApplied: number;
   usedAt: Date;
   createdAt: Date;

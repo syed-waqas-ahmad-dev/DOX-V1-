@@ -39,7 +39,7 @@ import {
   verifyDepartmentAuth,
   verifyElevatedAdminAuth,
 } from '@/lib/auth-guard';
-import { cancelReferralInternal, completeReferralInternal } from '@/lib/services/referral.service';
+import { cancelReferralInternal } from '@/lib/services/referral.service';
 import { executeWithOptionalTransaction } from '@/lib/services/wallet.service';
 import { TrackingAttempt } from '@/models/TrackingAttempt';
 import { headers } from 'next/headers';
@@ -333,6 +333,64 @@ function isOrderNumberDuplicateKeyError(err: unknown): boolean {
     typeof candidate.message === 'string' &&
     (candidate.message.includes('orderNumber') || candidate.message.includes('orderNumber_1'))
   );
+}
+
+const COUPON_USER_LIMIT_ERROR_MESSAGE = 'You have already used this coupon.';
+
+function isCouponUsageDuplicateKeyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (isIdempotencyDuplicateKeyError(err) || isOrderNumberDuplicateKeyError(err)) return false;
+  const candidate = err as {
+    code?: number;
+    message?: string;
+    keyPattern?: Record<string, unknown>;
+    keyValue?: Record<string, unknown>;
+  };
+  const isDuplicateCode =
+    candidate.code === 11000 ||
+    (typeof candidate.message === 'string' && candidate.message.includes('E11000'));
+  if (!isDuplicateCode) return false;
+  if (candidate.keyPattern && 'usageSlot' in candidate.keyPattern) return true;
+  if (candidate.keyValue && 'usageSlot' in candidate.keyValue) return true;
+  return typeof candidate.message === 'string' && candidate.message.includes('usageSlot');
+}
+
+function isCouponLimitError(err: unknown): boolean {
+  return err instanceof Error && err.message === COUPON_USER_LIMIT_ERROR_MESSAGE;
+}
+
+/**
+ * Selects the smallest unused 1-indexed usage slot within [1, perUserLimit].
+ * Historical records without `usageSlot` still count toward `existingUsages.length`,
+ * so existing multi-use history is respected without modifying legacy documents.
+ */
+function selectNextUsageSlot(
+  existingUsages: Array<{ usageSlot?: unknown }>,
+  perUserLimit: number
+): number | null {
+  if (!Number.isFinite(perUserLimit) || perUserLimit < 1) {
+    return null;
+  }
+  const normalizedLimit = Math.floor(perUserLimit);
+  if (existingUsages.length >= normalizedLimit) {
+    return null;
+  }
+  const occupiedSlots = new Set<number>();
+  for (const row of existingUsages) {
+    if (
+      typeof row.usageSlot === 'number' &&
+      Number.isInteger(row.usageSlot) &&
+      row.usageSlot >= 1
+    ) {
+      occupiedSlots.add(row.usageSlot);
+    }
+  }
+  for (let slot = 1; slot <= normalizedLimit; slot++) {
+    if (!occupiedSlots.has(slot)) {
+      return slot;
+    }
+  }
+  return null;
 }
 
 function generateCryptoOrderNumber(year: number): string {
@@ -844,6 +902,7 @@ export async function createOrder(
 
     // 3. Re-validate Coupon if provided (fail closed if invalid or ineligible)
     let appliedCouponDoc = null;
+    let couponPerUserQuery: Record<string, unknown> | null = null;
     if (validatedData.couponCode && validatedData.couponCode.trim()) {
       const couponDoc = await Coupon.findOne({ code: validatedData.couponCode.trim().toUpperCase() });
       if (!couponDoc) {
@@ -852,7 +911,7 @@ export async function createOrder(
 
       const subtotal = orderItems.reduce((acc, curr) => acc + curr.price * curr.quantity, 0);
 
-      // Per-user limit check
+      // Per-user limit check (fast-fail pre-check; re-verified inside the transaction after Coupon write lock)
       const query: Record<string, unknown> = { couponId: couponDoc._id };
       if (authoritativeUserId) {
         query.userId = new Types.ObjectId(authoritativeUserId);
@@ -874,8 +933,9 @@ export async function createOrder(
 
       const usageCount = await CouponUsage.countDocuments(query);
       if (usageCount >= couponDoc.perUserLimit) {
-        return errorResponse('You have already used this coupon.');
+        return errorResponse(COUPON_USER_LIMIT_ERROR_MESSAGE);
       }
+      couponPerUserQuery = query;
 
       // First-order check against explicit qualifying order statuses
       let isFirstOrder = true;
@@ -954,8 +1014,12 @@ export async function createOrder(
             throw new Error('Active MongoDB transaction session is required for order creation.');
           }
 
-      // 8a. Atomic Global Coupon Capacity Reservation
-      if (appliedCouponDoc) {
+      // 8a. Atomic Global Coupon Capacity Reservation & Write-Lock Serialization
+      // Updating the shared Coupon document first inside the transaction forces concurrent
+      // checkouts using this coupon to serialize via MongoDB WriteConflict retries before
+      // evaluating the authoritative per-user/per-guest usage count and assigning usageSlot.
+      let assignedCouponUsageSlot: number | undefined;
+      if (appliedCouponDoc && couponPerUserQuery) {
         const hasFiniteLimit = Boolean(appliedCouponDoc.usageLimit && appliedCouponDoc.usageLimit > 0);
         const couponQuery: Record<string, unknown> = {
           _id: appliedCouponDoc._id,
@@ -974,6 +1038,21 @@ export async function createOrder(
         if (!reservedCoupon) {
           throw new AppError('Promotional coupon usage limit has been reached.');
         }
+
+        const effectivePerUserLimit = Math.max(
+          1,
+          Number(reservedCoupon.perUserLimit ?? appliedCouponDoc.perUserLimit ?? 1)
+        );
+        const existingUsages = (await CouponUsage.find(couponPerUserQuery)
+          .select('usageSlot')
+          .session(dbSession)
+          .lean()) as Array<{ usageSlot?: unknown }>;
+
+        const nextSlot = selectNextUsageSlot(existingUsages, effectivePerUserLimit);
+        if (nextSlot === null) {
+          throw new AppError(COUPON_USER_LIMIT_ERROR_MESSAGE);
+        }
+        assignedCouponUsageSlot = nextSlot;
       }
 
       // 8b. Atomic Inventory Deduction BEFORE Order.create (prevents orphan orders)
@@ -1043,12 +1122,13 @@ export async function createOrder(
 
       const newOrder = createOrderDocs[0];
 
-      // 8d. Record Coupon Usage Audit
+      // 8d. Record Coupon Usage Audit with concurrency-safe usageSlot
       if (appliedCouponDoc) {
         const usagePayload: Record<string, unknown> = {
           couponId: appliedCouponDoc._id,
           orderId: newOrder._id,
           discountApplied: pricing.discountAmount,
+          ...(assignedCouponUsageSlot !== undefined ? { usageSlot: assignedCouponUsageSlot } : {}),
         };
         if (authoritativeUserId) {
           usagePayload.userId = new Types.ObjectId(authoritativeUserId);
@@ -1056,7 +1136,14 @@ export async function createOrder(
           if (cleanEmail) usagePayload.guestEmail = cleanEmail;
           if (cleanPhone) usagePayload.guestPhone = cleanPhone;
         }
-        await CouponUsage.create([usagePayload], { session: dbSession });
+        try {
+          await CouponUsage.create([usagePayload], { session: dbSession });
+        } catch (usageErr: unknown) {
+          if (isCouponUsageDuplicateKeyError(usageErr)) {
+            throw new AppError(COUPON_USER_LIMIT_ERROR_MESSAGE);
+          }
+          throw usageErr;
+        }
       }
 
       const isGuestOrder = !newOrder.userId || newOrder.userId.toString() === 'guest';
@@ -1069,7 +1156,7 @@ export async function createOrder(
         requiresOtp,
         ...(guestAccessToken ? { guestAccessToken } : {}),
       });
-        });
+        }, { maxRetries: 5 });
       } catch (txErr: unknown) {
         if (isOrderNumberDuplicateKeyError(txErr) && orderNumAttempt < MAX_ORDER_NUMBER_RETRIES - 1) {
           continue;
@@ -1079,7 +1166,11 @@ export async function createOrder(
     }
     return errorResponse('Unable to generate a unique order number. Please try again.');
   } catch (error: unknown) {
-    if (cleanIdempotencyKey && isIdempotencyDuplicateKeyError(error) && typeof Order.findOne === 'function') {
+    if (
+      cleanIdempotencyKey &&
+      (isIdempotencyDuplicateKeyError(error) || isCouponLimitError(error)) &&
+      typeof Order.findOne === 'function'
+    ) {
       try {
         const existingOrder = await Order.findOne({ idempotencyKey: cleanIdempotencyKey }).lean();
         if (existingOrder) {
@@ -1598,6 +1689,18 @@ export async function updateOrderStatus(
       ...(parsedUpdates.data.courier !== undefined ? { courier: parsedUpdates.data.courier } : {}),
     };
 
+    if (cleanUpdates.status === OrderStatus.DELIVERED) {
+      return errorResponse(
+        'Orders cannot be marked as DELIVERED via status update. Use the authorized delivery completion workflow.'
+      );
+    }
+
+    if (cleanUpdates.paymentStatus === PaymentStatus.PAID) {
+      return errorResponse(
+        'Orders cannot be marked as PAID via status update. Payment status is finalized only through verified COD collection during delivery completion or an authorized payment workflow.'
+      );
+    }
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
@@ -1610,6 +1713,17 @@ export async function updateOrderStatus(
       if (!existingMock) return errorResponse('Order not found.');
       if (isCancelOrReturn && existingMock.status === OrderStatus.DELIVERED) {
         return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
+      }
+      if (cleanUpdates.status !== undefined && existingMock.status === OrderStatus.DELIVERED) {
+        return errorResponse('Delivered orders cannot be changed to another status via status update.');
+      }
+      if (
+        cleanUpdates.paymentStatus !== undefined &&
+        String(existingMock.paymentStatus || '').toLowerCase() === PaymentStatus.PAID.toLowerCase() &&
+        (cleanUpdates.paymentStatus === PaymentStatus.PENDING ||
+          cleanUpdates.paymentStatus === PaymentStatus.FAILED)
+      ) {
+        return errorResponse('Paid order payment status cannot be reverted via status update.');
       }
 
       const updated = MockDb.updateOrderStatus(orderId, cleanUpdates);
@@ -1639,131 +1753,152 @@ export async function updateOrderStatus(
 
       // Idempotent Restocking: only restock if not already restocked
       let restockedOrderDoc: unknown = null;
-      if (cleanUpdates.status === OrderStatus.CANCELLED || cleanUpdates.status === OrderStatus.RETURNED) {
-        const orderDoc = await Order.findById(orderId).session(dbSession).lean();
-        if (!orderDoc) {
+      const isCancelOrReturn =
+        cleanUpdates.status === OrderStatus.CANCELLED || cleanUpdates.status === OrderStatus.RETURNED;
+
+      if (isCancelOrReturn || cleanUpdates.status !== undefined || cleanUpdates.paymentStatus !== undefined) {
+        const existingOrderDoc = await Order.findById(orderId).session(dbSession).lean();
+        if (!existingOrderDoc) {
           return errorResponse('Order not found.');
         }
-        if (orderDoc.status === OrderStatus.DELIVERED) {
+        if (isCancelOrReturn && existingOrderDoc.status === OrderStatus.DELIVERED) {
           return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
         }
+        if (
+          !isCancelOrReturn &&
+          cleanUpdates.status !== undefined &&
+          existingOrderDoc.status === OrderStatus.DELIVERED
+        ) {
+          return errorResponse('Delivered orders cannot be changed to another status via status update.');
+        }
+        if (
+          cleanUpdates.paymentStatus !== undefined &&
+          String(existingOrderDoc.paymentStatus || '').toLowerCase() === PaymentStatus.PAID.toLowerCase() &&
+          (cleanUpdates.paymentStatus === PaymentStatus.PENDING ||
+            cleanUpdates.paymentStatus === PaymentStatus.FAILED)
+        ) {
+          return errorResponse('Paid order payment status cannot be reverted via status update.');
+        }
 
-        if (!orderDoc.isRestocked && Array.isArray(orderDoc.orderItems)) {
-          // Phase 1: Pre-validate variant identity for all order items using normalized resolver
-          const itemsToRestock: Array<{
-            productId: string;
-            quantity: number;
-            variantId?: Types.ObjectId | string;
-            sku: string;
-            isSimpleProduct: boolean;
-          }> = [];
+        if (isCancelOrReturn) {
+          const orderDoc = existingOrderDoc;
+          if (!orderDoc.isRestocked && Array.isArray(orderDoc.orderItems)) {
+            // Phase 1: Pre-validate variant identity for all order items using normalized resolver
+            const itemsToRestock: Array<{
+              productId: string;
+              quantity: number;
+              variantId?: Types.ObjectId | string;
+              sku: string;
+              isSimpleProduct: boolean;
+            }> = [];
 
-          for (const item of orderDoc.orderItems) {
-            const product = await Product.findById(item.productId).session(dbSession).lean();
-            if (!product) {
-              throw new Error(`Product not found for ID: ${item.productId}`);
+            for (const item of orderDoc.orderItems) {
+              const product = await Product.findById(item.productId).session(dbSession).lean();
+              if (!product) {
+                throw new Error(`Product not found for ID: ${item.productId}`);
+              }
+
+              const { resolved, error } = resolveOrderProductVariant(
+                {
+                  name: product.name,
+                  sku: product.sku,
+                  stock: product.stock,
+                  variants: product.variants as unknown as VariantCandidate[],
+                },
+                {
+                  sku: item.sku,
+                  size: item.size,
+                  color: item.color,
+                },
+                'restock'
+              );
+
+              if (error || !resolved) {
+                throw new AppError(error || `Cannot identify variant for product "${product.name}".`);
+              }
+
+              itemsToRestock.push({
+                productId: item.productId.toString(),
+                quantity: item.quantity,
+                variantId: resolved.variantId,
+                sku: resolved.sku,
+                isSimpleProduct: resolved.isSimpleProduct,
+              });
             }
 
-            const { resolved, error } = resolveOrderProductVariant(
-              {
-                name: product.name,
-                sku: product.sku,
-                stock: product.stock,
-                variants: product.variants as unknown as VariantCandidate[],
-              },
-              {
-                sku: item.sku,
-                size: item.size,
-                color: item.color,
-              },
-              'restock'
-            );
+            // Phase 2: Atomically claim isRestocked flag BEFORE incrementing stock to prevent double-restocking
+            restockedOrderDoc = await Order.findOneAndUpdate(
+              { _id: orderId, isRestocked: { $ne: true }, status: { $ne: OrderStatus.DELIVERED } },
+              { $set: { ...cleanUpdates, isRestocked: true, restockedAt: new Date() } },
+              { session: dbSession, returnDocument: 'after' }
+            ).lean();
 
-            if (error || !resolved) {
-              throw new AppError(error || `Cannot identify variant for product "${product.name}".`);
-            }
-
-            itemsToRestock.push({
-              productId: item.productId.toString(),
-              quantity: item.quantity,
-              variantId: resolved.variantId,
-              sku: resolved.sku,
-              isSimpleProduct: resolved.isSimpleProduct,
-            });
-          }
-
-          // Phase 2: Atomically claim isRestocked flag BEFORE incrementing stock to prevent double-restocking
-          restockedOrderDoc = await Order.findOneAndUpdate(
-            { _id: orderId, isRestocked: { $ne: true }, status: { $ne: OrderStatus.DELIVERED } },
-            { $set: { ...cleanUpdates, isRestocked: true, restockedAt: new Date() } },
-            { session: dbSession, returnDocument: 'after' }
-          ).lean();
-
-          if (restockedOrderDoc) {
-            // Phase 3: Atomically increment variant stock and recalculate parent aggregate stock in one write
-            for (const target of itemsToRestock) {
-              if (target.isSimpleProduct) {
-                const updatedSimple = await Product.findByIdAndUpdate(
-                  target.productId,
-                  { $inc: { stock: target.quantity } },
-                  { session: dbSession, returnDocument: 'after' }
-                );
-                if (!updatedSimple) {
-                  throw new Error(`Failed to restock simple product ${target.productId}.`);
-                }
-              } else {
-                const restoredProd = await applyAtomicVariantStockDelta({
-                  productId: target.productId,
-                  variantId: target.variantId,
-                  sku: target.sku,
-                  delta: target.quantity,
-                  session: dbSession,
-                });
-                if (!restoredProd) {
-                  throw new Error(`Failed to restock variant (SKU: ${target.sku}) for product ${target.productId}.`);
+            if (restockedOrderDoc) {
+              // Phase 3: Atomically increment variant stock and recalculate parent aggregate stock in one write
+              for (const target of itemsToRestock) {
+                if (target.isSimpleProduct) {
+                  const updatedSimple = await Product.findByIdAndUpdate(
+                    target.productId,
+                    { $inc: { stock: target.quantity } },
+                    { session: dbSession, returnDocument: 'after' }
+                  );
+                  if (!updatedSimple) {
+                    throw new Error(`Failed to restock simple product ${target.productId}.`);
+                  }
+                } else {
+                  const restoredProd = await applyAtomicVariantStockDelta({
+                    productId: target.productId,
+                    variantId: target.variantId,
+                    sku: target.sku,
+                    delta: target.quantity,
+                    session: dbSession,
+                  });
+                  if (!restoredProd) {
+                    throw new Error(`Failed to restock variant (SKU: ${target.sku}) for product ${target.productId}.`);
+                  }
                 }
               }
             }
           }
-        }
 
-        // If already restocked previously, still update status/metadata if needed (unless concurrently delivered)
-        if (!restockedOrderDoc) {
-          restockedOrderDoc = await Order.findOneAndUpdate(
-            { _id: orderId, status: { $ne: OrderStatus.DELIVERED } },
-            { $set: { ...cleanUpdates, isRestocked: true, restockedAt: orderDoc.restockedAt || new Date() } },
-            { session: dbSession, returnDocument: 'after' }
-          ).lean();
-        }
+          // If already restocked previously, still update status/metadata if needed (unless concurrently delivered)
+          if (!restockedOrderDoc) {
+            restockedOrderDoc = await Order.findOneAndUpdate(
+              { _id: orderId, status: { $ne: OrderStatus.DELIVERED } },
+              { $set: { ...cleanUpdates, isRestocked: true, restockedAt: orderDoc.restockedAt || new Date() } },
+              { session: dbSession, returnDocument: 'after' }
+            ).lean();
+          }
 
-        if (!restockedOrderDoc) {
-          return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
-        }
+          if (!restockedOrderDoc) {
+            return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
+          }
 
-        // Phase 4: Cancel referral with session propagation & actor attribution
-        await cancelReferralInternal(orderId, dbSession, auth.userId || undefined);
+          // Phase 4: Cancel referral with session propagation & actor attribution
+          await cancelReferralInternal(orderId, dbSession, auth.userId || undefined);
 
-        // Phase 5 (B-01 / Q16d): Soft-close any active DeliveryAssignment inside the same transaction
-        // while preserving its operational status.
-        const assignmentEndReason =
-          cleanUpdates.status === OrderStatus.RETURNED
-            ? DeliveryAssignmentEndReason.ORDER_RETURNED
-            : DeliveryAssignmentEndReason.ORDER_CANCELLED;
-        await DeliveryAssignment.updateMany(
-          {
-            orderId: new Types.ObjectId(orderId),
-            isActive: { $ne: false },
-          },
-          {
-            $set: {
-              isActive: false,
-              endedAt: new Date(),
-              endedBy: auth.userId || 'system',
-              endReason: assignmentEndReason,
+          // Phase 5 (B-01 / Q16d): Soft-close any active DeliveryAssignment inside the same transaction
+          // while preserving its operational status.
+          const assignmentEndReason =
+            cleanUpdates.status === OrderStatus.RETURNED
+              ? DeliveryAssignmentEndReason.ORDER_RETURNED
+              : DeliveryAssignmentEndReason.ORDER_CANCELLED;
+          await DeliveryAssignment.updateMany(
+            {
+              orderId: new Types.ObjectId(orderId),
+              isActive: { $ne: false },
             },
-          },
-          { session: dbSession }
-        );
+            {
+              $set: {
+                isActive: false,
+                endedAt: new Date(),
+                endedBy: auth.userId || 'system',
+                endReason: assignmentEndReason,
+              },
+            },
+            { session: dbSession }
+          );
+        }
       }
 
       const updated =
@@ -1787,17 +1922,6 @@ export async function updateOrderStatus(
 
     const updatedOrder = txResult.data;
 
-    if (cleanUpdates.status === OrderStatus.DELIVERED) {
-      const targetUserId = (updatedOrder as unknown as { userId?: unknown }).userId;
-      if (targetUserId) {
-        try {
-          await completeReferralInternal(targetUserId.toString(), orderId);
-        } catch (e) {
-          console.warn('[Referral] Auto-complete error on delivery:', e);
-        }
-      }
-    }
-
     // Auto-trigger customer notification only after transaction commits cleanly
     // Only emit notifications for registered users (never create shared 'guest' notifications)
     if (cleanUpdates.status) {
@@ -1810,15 +1934,12 @@ export async function updateOrderStatus(
           const shipAddr = (updatedOrder as unknown as { shippingAddress?: { fullName?: string } }).shippingAddress;
           const custName = shipAddr?.fullName || 'Customer';
 
-          let notifTitle = `Order ${updates.status} - OX Shoes`;
-          let notifMessage = `Hello ${custName}, your order ${orderNum} status is now ${updates.status}.`;
+          let notifTitle = `Order ${cleanUpdates.status} - OX Shoes`;
+          let notifMessage = `Hello ${custName}, your order ${orderNum} status is now ${cleanUpdates.status}.`;
 
-          if (updates.status === OrderStatus.SHIPPED) {
+          if (cleanUpdates.status === OrderStatus.SHIPPED) {
             notifTitle = `Order ${orderNum} Dispatched! 🚚`;
             notifMessage = `Hello ${custName}, your order ${orderNum} is Shipped via ${(updatedOrder as unknown as { courier?: string }).courier || 'TCS'} with tracking #${(updatedOrder as unknown as { trackingNumber?: string }).trackingNumber || 'assigned'}.`;
-          } else if (updates.status === OrderStatus.DELIVERED) {
-            notifTitle = `Order ${orderNum} Delivered! 🎉`;
-            notifMessage = `Hello ${custName}, your order ${orderNum} is Delivered. Thank you for choosing OX Shoes Pakistan!`;
           }
 
           await Notification.create({

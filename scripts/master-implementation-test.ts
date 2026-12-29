@@ -39,15 +39,21 @@ import { matchesIdempotencyRequestIntent } from '../lib/order-idempotency';
 import { checkoutOrderSchema } from '../lib/validators';
 import {
   CodCollectionStatus,
+  CouponType,
   DeliveryAssignmentEndReason,
   DeliveryAssignmentStatus,
   DeliveryPartnerStatus,
+  Department,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
   UserRole,
 } from '../types';
 import { User } from '../models/User';
+import { Product } from '../models/Product';
+import { Coupon } from '../models/Coupon';
+import { CouponUsage } from '../models/CouponUsage';
+import { Notification } from '../models/Notification';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { DeliveryLog } from '../models/DeliveryLog';
 import { DeliveryPartner } from '../models/DeliveryPartner';
@@ -1190,6 +1196,881 @@ async function run(): Promise<void> {
         if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
         else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
         resetTransactionTopologyCache();
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // WORKSTREAM G: Post-Commit Review Fixes (COD/Delivery Bypass & Coupon Concurrency)
+    // -----------------------------------------------------------------------
+    console.log('\n[Workstream G — COD/Delivery Bypass & Coupon Per-User Concurrency]');
+
+    await test('G1: updateOrderStatus blocks DELIVERED, PAID, DELIVERED->PROCESSING, and PAID->PENDING/FAILED across roles while allowing PROCESSING/SHIPPED (MockDb)', async () => {
+      const ordersUserId = new Types.ObjectId().toHexString();
+      const pendingCodOrder = MockDb.createOrder({
+        orderNumber: `OX-TEST-G1A-${Date.now()}`,
+        orderItems: [],
+        shippingAddress: {
+          fullName: 'G1 Buyer',
+          phone: '+923001234580',
+          street: 'Khar',
+          city: 'Bajaur',
+          postalCode: '18500',
+          country: 'Pakistan',
+        },
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PENDING,
+        status: OrderStatus.CONFIRMED,
+        itemsPrice: 3500,
+        shippingPrice: 0,
+        discountAmount: 0,
+        totalAmount: 3500,
+      });
+      const paidDeliveredOrder = MockDb.createOrder({
+        orderNumber: `OX-TEST-G1B-${Date.now()}`,
+        orderItems: [],
+        shippingAddress: {
+          fullName: 'G1 Paid Buyer',
+          phone: '+923001234581',
+          street: 'Khar',
+          city: 'Bajaur',
+          postalCode: '18500',
+          country: 'Pakistan',
+        },
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PAID,
+        status: OrderStatus.DELIVERED,
+        itemsPrice: 3500,
+        shippingPrice: 0,
+        discountAmount: 0,
+        totalAmount: 3500,
+      });
+      const prepaidPendingShipOrder = MockDb.createOrder({
+        orderNumber: `OX-TEST-G1C-${Date.now()}`,
+        orderItems: [],
+        shippingAddress: {
+          fullName: 'G1 Prepaid Buyer',
+          phone: '+923001234582',
+          street: 'Khar',
+          city: 'Bajaur',
+          postalCode: '18500',
+          country: 'Pakistan',
+        },
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PAID,
+        status: OrderStatus.CONFIRMED,
+        itemsPrice: 3500,
+        shippingPrice: 0,
+        discountAmount: 0,
+        totalAmount: 3500,
+      });
+
+      const origSession = mockNextAuthSession;
+      const origGetUserById = MockDb.getUserById;
+      try {
+        const callerRoles: Array<{
+          id: string;
+          role: UserRole;
+          department?: Department;
+          permissions?: string[];
+        }> = [
+          {
+            id: `${ordersUserId}-mgr`,
+            role: UserRole.MANAGER,
+            department: Department.ORDERS,
+            permissions: ['orders:update_status'],
+          },
+          { id: `${ordersUserId}-admin`, role: UserRole.ADMIN },
+          { id: `${ordersUserId}-sa`, role: UserRole.SUPER_ADMIN },
+        ];
+
+        MockDb.getUserById = ((id: string) => {
+          const found = callerRoles.find((c) => c.id === id);
+          if (!found) return origGetUserById(id);
+          return {
+            _id: found.id,
+            name: found.role,
+            email: `${found.role}@ox.test`,
+            role: found.role,
+            department: found.department,
+            permissions: found.permissions ?? [],
+            isActive: true,
+            isDeleted: false,
+          };
+        }) as unknown as typeof MockDb.getUserById;
+
+        for (const caller of callerRoles) {
+          mockNextAuthSession = {
+            user: {
+              id: caller.id,
+              role: caller.role,
+              name: caller.role,
+              email: `${caller.role}@ox.test`,
+              isEmailVerified: true,
+            },
+          };
+
+          const delRes = await orderActions.updateOrderStatus(pendingCodOrder._id.toString(), {
+            status: OrderStatus.DELIVERED,
+          });
+          assert.equal(delRes.success, false, `${caller.role} must not mark DELIVERED directly`);
+          if (!delRes.success) {
+            assert.match(delRes.error, /cannot be marked as DELIVERED/i);
+          }
+
+          const paidRes = await orderActions.updateOrderStatus(pendingCodOrder._id.toString(), {
+            paymentStatus: PaymentStatus.PAID,
+          });
+          assert.equal(paidRes.success, false, `${caller.role} must not mark COD order PAID directly`);
+          if (!paidRes.success) {
+            assert.match(paidRes.error, /cannot be marked as PAID/i);
+          }
+
+          const combinedRes = await orderActions.updateOrderStatus(pendingCodOrder._id.toString(), {
+            status: OrderStatus.DELIVERED,
+            paymentStatus: PaymentStatus.PAID,
+          });
+          assert.equal(combinedRes.success, false, `${caller.role} must not bypass both via combined update`);
+          if (!combinedRes.success) {
+            assert.match(combinedRes.error, /cannot be marked as DELIVERED/i);
+          }
+        }
+
+        // Verify order stayed untouched after blocked calls
+        assert.equal(MockDb.getOrderById(pendingCodOrder._id.toString())?.status, OrderStatus.CONFIRMED);
+        assert.equal(MockDb.getOrderById(pendingCodOrder._id.toString())?.paymentStatus, PaymentStatus.PENDING);
+
+        // Two-step revert bypass (DELIVERED -> PROCESSING) must be blocked
+        const revertRes = await orderActions.updateOrderStatus(paidDeliveredOrder._id.toString(), {
+          status: OrderStatus.PROCESSING,
+        });
+        assert.equal(revertRes.success, false);
+        if (!revertRes.success) {
+          assert.match(revertRes.error, /cannot be changed to another status/i);
+        }
+        assert.equal(MockDb.getOrderById(paidDeliveredOrder._id.toString())?.status, OrderStatus.DELIVERED);
+
+        // Paid -> Pending / Failed downgrade must be blocked
+        const downgradePending = await orderActions.updateOrderStatus(prepaidPendingShipOrder._id.toString(), {
+          paymentStatus: PaymentStatus.PENDING,
+        });
+        assert.equal(downgradePending.success, false);
+        if (!downgradePending.success) {
+          assert.match(downgradePending.error, /cannot be reverted/i);
+        }
+        const downgradeFailed = await orderActions.updateOrderStatus(prepaidPendingShipOrder._id.toString(), {
+          paymentStatus: PaymentStatus.FAILED,
+        });
+        assert.equal(downgradeFailed.success, false);
+        if (!downgradeFailed.success) {
+          assert.match(downgradeFailed.error, /cannot be reverted/i);
+        }
+        assert.equal(MockDb.getOrderById(prepaidPendingShipOrder._id.toString())?.paymentStatus, PaymentStatus.PAID);
+
+        // Legitimate PROCESSING and SHIPPED updates still work
+        const procRes = await orderActions.updateOrderStatus(pendingCodOrder._id.toString(), {
+          status: OrderStatus.PROCESSING,
+        });
+        assert.equal(procRes.success, true);
+        const shipRes = await orderActions.updateOrderStatus(pendingCodOrder._id.toString(), {
+          status: OrderStatus.SHIPPED,
+        });
+        assert.equal(shipRes.success, true);
+        assert.equal(MockDb.getOrderById(pendingCodOrder._id.toString())?.status, OrderStatus.SHIPPED);
+      } finally {
+        MockDb.getUserById = origGetUserById;
+        mockNextAuthSession = origSession;
+      }
+    });
+
+    await test('G2: updateOrderStatus enforces DELIVERED/PAID/revert/downgrade blocks inside mocked MongoDB TX', async () => {
+      const orderId = new Types.ObjectId();
+      const adminId = new Types.ObjectId().toHexString();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: adminId, role: UserRole.SUPER_ADMIN, name: 'SA', email: 'sa@ox.test', isEmailVerified: true },
+      };
+
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origGetClient = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+      const origStartSession = mongoose.startSession;
+      const origUserFindById = User.findById;
+      const origOrderFindById = Order.findById;
+      const origOrderFindByIdAndUpdate = Order.findByIdAndUpdate;
+      const origNotifCreate = Notification.create;
+
+      let dbOrder: Record<string, unknown> = {
+        _id: orderId,
+        orderNumber: 'OX-2026-G201',
+        status: OrderStatus.CONFIRMED,
+        paymentStatus: PaymentStatus.PENDING,
+        isRestocked: false,
+        orderItems: [],
+      };
+      let updateCalls = 0;
+
+      resetTransactionTopologyCache();
+      process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+        configurable: true,
+      });
+      mongoose.startSession = (async () => {
+        let active = false;
+        return {
+          inTransaction: () => active,
+          startTransaction: () => {
+            active = true;
+          },
+          commitTransaction: async () => {
+            active = false;
+          },
+          abortTransaction: async () => {
+            active = false;
+          },
+          endSession: async () => undefined,
+        };
+      }) as unknown as typeof mongoose.startSession;
+      User.findById = (() => ({
+        select: () => ({
+          lean: async () => ({
+            _id: new Types.ObjectId(adminId),
+            role: UserRole.SUPER_ADMIN,
+            isDeleted: false,
+            isActive: true,
+          }),
+        }),
+      })) as unknown as typeof User.findById;
+      Order.findById = (() => ({
+        session: () => ({ lean: async () => ({ ...dbOrder }) }),
+      })) as unknown as typeof Order.findById;
+      Order.findByIdAndUpdate = ((_id: string, update: { $set?: Record<string, unknown> }) => {
+        updateCalls++;
+        if (update.$set) dbOrder = { ...dbOrder, ...update.$set };
+        return { lean: async () => ({ ...dbOrder }) };
+      }) as unknown as typeof Order.findByIdAndUpdate;
+      Notification.create = (async () => ({ _id: new Types.ObjectId() })) as unknown as typeof Notification.create;
+
+      try {
+        assert.equal((await orderActions.updateOrderStatus(orderId.toHexString(), { status: OrderStatus.DELIVERED })).success, false);
+        assert.equal((await orderActions.updateOrderStatus(orderId.toHexString(), { paymentStatus: PaymentStatus.PAID })).success, false);
+        assert.equal(updateCalls, 0);
+
+        const procRes = await orderActions.updateOrderStatus(orderId.toHexString(), { status: OrderStatus.PROCESSING });
+        assert.equal(procRes.success, true);
+        const shipRes = await orderActions.updateOrderStatus(orderId.toHexString(), {
+          status: OrderStatus.SHIPPED,
+          paymentStatus: PaymentStatus.PENDING,
+        });
+        assert.equal(shipRes.success, true);
+        assert.equal(updateCalls, 2);
+
+        // Delivered order cannot be reverted to PROCESSING
+        dbOrder = { ...dbOrder, status: OrderStatus.DELIVERED, paymentStatus: PaymentStatus.PAID };
+        assert.equal((await orderActions.updateOrderStatus(orderId.toHexString(), { status: OrderStatus.PROCESSING })).success, false);
+        assert.equal((await orderActions.updateOrderStatus(orderId.toHexString(), { paymentStatus: PaymentStatus.PENDING })).success, false);
+        assert.equal(updateCalls, 2);
+      } finally {
+        mockNextAuthSession = origSession;
+        delete process.env.MONGODB_URI;
+        User.findById = origUserFindById;
+        Order.findById = origOrderFindById;
+        Order.findByIdAndUpdate = origOrderFindByIdAndUpdate;
+        Notification.create = origNotifCreate;
+        mongoose.startSession = origStartSession;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+        resetTransactionTopologyCache();
+      }
+    });
+
+    await test('G3: CouponUsage schema defines optional integer usageSlot and scoped partial unique indexes', () => {
+      const usageSlotPath = CouponUsage.schema.path('usageSlot');
+      assert.ok(usageSlotPath, 'CouponUsage.usageSlot path missing');
+
+      const validLegacy = new CouponUsage({
+        couponId: new Types.ObjectId(),
+        userId: new Types.ObjectId(),
+        orderId: new Types.ObjectId(),
+        discountApplied: 200,
+      });
+      assert.equal(validLegacy.validateSync(), undefined, 'Legacy CouponUsage without usageSlot must remain valid');
+
+      const invalidSlot = new CouponUsage({
+        couponId: new Types.ObjectId(),
+        userId: new Types.ObjectId(),
+        orderId: new Types.ObjectId(),
+        discountApplied: 200,
+        usageSlot: 1.5,
+      });
+      assert.ok(invalidSlot.validateSync()?.errors.usageSlot, 'Fractional usageSlot must be rejected');
+
+      const indexes = CouponUsage.schema.indexes();
+      const userSlotIdx = indexes.find(
+        ([keys]) => keys.couponId === 1 && keys.userId === 1 && keys.usageSlot === 1
+      );
+      const emailSlotIdx = indexes.find(
+        ([keys]) => keys.couponId === 1 && keys.guestEmail === 1 && keys.usageSlot === 1
+      );
+      const phoneSlotIdx = indexes.find(
+        ([keys]) => keys.couponId === 1 && keys.guestPhone === 1 && keys.usageSlot === 1
+      );
+
+      assert.ok(userSlotIdx && userSlotIdx[1].unique === true);
+      assert.deepEqual(userSlotIdx[1].partialFilterExpression, {
+        userId: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+      assert.ok(emailSlotIdx && emailSlotIdx[1].unique === true);
+      assert.deepEqual(emailSlotIdx[1].partialFilterExpression, {
+        guestEmail: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+      assert.ok(phoneSlotIdx && phoneSlotIdx[1].unique === true);
+      assert.deepEqual(phoneSlotIdx[1].partialFilterExpression, {
+        guestPhone: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+
+      // Ensure NO blanket unique index restricting customers to 1 lifetime usage exists
+      const lifetimeBlockIdx = indexes.find(
+        ([keys, opts]) =>
+          keys.couponId === 1 &&
+          keys.userId === 1 &&
+          !('orderId' in keys) &&
+          !('usageSlot' in keys) &&
+          opts.unique === true
+      );
+      assert.equal(lifetimeBlockIdx, undefined, 'Must not add a 1-lifetime-usage unique index');
+    });
+
+    // Shared in-memory transactional MongoDB simulator for G4–G8
+    function createCouponTxHarness(config: {
+      perUserLimit: number;
+      usageLimit: number;
+      initialStock?: number;
+      initialUsages?: Array<Record<string, unknown>>;
+      throwSlotDuplicateOnCreate?: boolean;
+    }) {
+      const couponId = new Types.ObjectId();
+      const productId = new Types.ObjectId();
+      let committedCoupon = {
+        _id: couponId,
+        code: 'CONC10',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        minOrderAmount: 500,
+        maxDiscountAmount: 1000,
+        usageLimit: config.usageLimit,
+        usedCount: 0,
+        perUserLimit: config.perUserLimit,
+        applicableCategories: [] as string[],
+        applicableBrands: [] as string[],
+        isFirstOrderOnly: false,
+        startsAt: new Date(Date.now() - 60_000),
+        expiresAt: new Date(Date.now() + 86_400_000),
+        isActive: true,
+      };
+      let committedStock = config.initialStock ?? 20;
+      const committedOrders: Array<Record<string, unknown>> = [];
+      const committedUsages: Array<Record<string, unknown>> = (config.initialUsages ?? []).map((u) => ({
+        couponId,
+        ...u,
+      }));
+      let couponLockOwner: object | null = null;
+
+      const matchesUsageFilter = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        if (filter.couponId && String(doc.couponId) !== String(filter.couponId)) return false;
+        if (filter.userId && String(doc.userId ?? '') !== String(filter.userId)) return false;
+        if (typeof filter.guestEmail === 'string' && doc.guestEmail !== filter.guestEmail) return false;
+        if (typeof filter.guestPhone === 'string' && doc.guestPhone !== filter.guestPhone) return false;
+        if (Array.isArray(filter.$or)) {
+          return filter.$or.some((clause) => matchesUsageFilter(doc, clause as Record<string, unknown>));
+        }
+        return true;
+      };
+
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origGetClient = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+      const origStartSession = mongoose.startSession;
+      const origProductFind = Product.find;
+      const origProductFindOneAndUpdate = Product.findOneAndUpdate;
+      const origCouponFindOne = Coupon.findOne;
+      const origCouponFindOneAndUpdate = Coupon.findOneAndUpdate;
+      const origUsageCountDocuments = CouponUsage.countDocuments;
+      const origUsageFind = CouponUsage.find;
+      const origUsageCreate = CouponUsage.create;
+      const origOrderFindOne = Order.findOne;
+      const origOrderCountDocuments = Order.countDocuments;
+      const origOrderCreate = Order.create;
+
+      type PendingTx = {
+        active: boolean;
+        couponDelta: number;
+        stockDelta: number;
+        orders: Array<Record<string, unknown>>;
+        usages: Array<Record<string, unknown>>;
+        holdsCouponLock: boolean;
+      };
+      const sessionState = new WeakMap<object, PendingTx>();
+      const getTx = (s?: unknown): PendingTx | undefined =>
+        s && typeof s === 'object' ? sessionState.get(s) : undefined;
+
+      resetTransactionTopologyCache();
+      process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+        configurable: true,
+      });
+
+      mongoose.startSession = (async () => {
+        const token: PendingTx = {
+          active: false,
+          couponDelta: 0,
+          stockDelta: 0,
+          orders: [],
+          usages: [],
+          holdsCouponLock: false,
+        };
+        const sessionObj = {
+          inTransaction: () => token.active,
+          startTransaction: () => {
+            token.active = true;
+            token.couponDelta = 0;
+            token.stockDelta = 0;
+            token.orders = [];
+            token.usages = [];
+            token.holdsCouponLock = false;
+          },
+          commitTransaction: async () => {
+            // Check order idempotency uniqueness
+            for (const o of token.orders) {
+              if (
+                typeof o.idempotencyKey === 'string' &&
+                committedOrders.some((existing) => existing.idempotencyKey === o.idempotencyKey)
+              ) {
+                const dupErr = Object.assign(new Error('E11000 duplicate key error index: idempotencyKey_1'), {
+                  code: 11000,
+                  keyPattern: { idempotencyKey: 1 },
+                });
+                throw dupErr;
+              }
+            }
+            // Check slot uniqueness on commit
+            for (const u of token.usages) {
+              if (typeof u.usageSlot === 'number') {
+                const collides = committedUsages.some((ex) => {
+                  if (String(ex.couponId) !== String(u.couponId) || ex.usageSlot !== u.usageSlot) return false;
+                  if (u.userId && ex.userId && String(u.userId) === String(ex.userId)) return true;
+                  if (u.guestEmail && ex.guestEmail && u.guestEmail === ex.guestEmail) return true;
+                  if (u.guestPhone && ex.guestPhone && u.guestPhone === ex.guestPhone) return true;
+                  return false;
+                });
+                if (collides) {
+                  const dupErr = Object.assign(new Error('E11000 duplicate key error index: usageSlot'), {
+                    code: 11000,
+                    keyPattern: { couponId: 1, usageSlot: 1 },
+                  });
+                  throw dupErr;
+                }
+              }
+            }
+            committedCoupon = { ...committedCoupon, usedCount: committedCoupon.usedCount + token.couponDelta };
+            committedStock -= token.stockDelta;
+            committedOrders.push(...token.orders);
+            committedUsages.push(...token.usages);
+            if (couponLockOwner === sessionObj) couponLockOwner = null;
+            token.active = false;
+          },
+          abortTransaction: async () => {
+            if (couponLockOwner === sessionObj) couponLockOwner = null;
+            token.active = false;
+          },
+          endSession: async () => {
+            if (couponLockOwner === sessionObj) couponLockOwner = null;
+          },
+        };
+        sessionState.set(sessionObj, token);
+        return sessionObj;
+      }) as unknown as typeof mongoose.startSession;
+
+      Product.find = (async () => [
+        {
+          _id: productId,
+          name: 'OX Test Shoe',
+          sku: 'OX-TEST-1',
+          price: 2000,
+          stock: committedStock,
+          weight: 700,
+          images: ['https://example.com/shoe.jpg'],
+          variants: [],
+          category: 'Men',
+          brand: 'Local',
+          isActive: true,
+          isDeleted: false,
+        },
+      ]) as unknown as typeof Product.find;
+
+      Product.findOneAndUpdate = (async (
+        _filter: Record<string, unknown>,
+        update: { $inc?: { stock?: number } },
+        opts?: { session?: unknown }
+      ) => {
+        const tx = getTx(opts?.session);
+        const qty = Math.abs(update.$inc?.stock ?? 0);
+        if (committedStock - (tx?.stockDelta ?? 0) < qty) return null;
+        if (tx) tx.stockDelta += qty;
+        return { _id: productId, stock: committedStock - (tx?.stockDelta ?? 0) };
+      }) as unknown as typeof Product.findOneAndUpdate;
+
+      Coupon.findOne = (async (filter: Record<string, unknown>) => {
+        if (String(filter.code || '').toUpperCase() === committedCoupon.code) {
+          return { ...committedCoupon };
+        }
+        return null;
+      }) as unknown as typeof Coupon.findOne;
+
+      Coupon.findOneAndUpdate = (async (
+        filter: Record<string, unknown>,
+        _update: Record<string, unknown>,
+        opts?: { session?: unknown }
+      ) => {
+        const tx = getTx(opts?.session);
+        if (tx && opts?.session) {
+          if (couponLockOwner && couponLockOwner !== opts.session) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            throw makeLabeledError('WriteConflict on Coupon document', ['TransientTransactionError']);
+          }
+          couponLockOwner = opts.session;
+          tx.holdsCouponLock = true;
+        }
+        // Yield briefly to simulate real concurrent overlap across Promise.all requests
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (
+          filter.$expr &&
+          committedCoupon.usedCount + (tx?.couponDelta ?? 0) >= committedCoupon.usageLimit
+        ) {
+          return null;
+        }
+        if (tx) tx.couponDelta += 1;
+        return {
+          ...committedCoupon,
+          usedCount: committedCoupon.usedCount + (tx?.couponDelta ?? 0),
+        };
+      }) as unknown as typeof Coupon.findOneAndUpdate;
+
+      CouponUsage.countDocuments = (async (filter: Record<string, unknown>) =>
+        committedUsages.filter((u) => matchesUsageFilter(u, filter)).length) as unknown as typeof CouponUsage.countDocuments;
+
+      CouponUsage.find = ((filter: Record<string, unknown>) => ({
+        select: () => ({
+          session: (s?: unknown) => ({
+            lean: async () => {
+              const tx = getTx(s);
+              const all = [...committedUsages, ...(tx?.usages ?? [])];
+              return all.filter((u) => matchesUsageFilter(u, filter));
+            },
+          }),
+        }),
+      })) as unknown as typeof CouponUsage.find;
+
+      CouponUsage.create = (async (docs: Array<Record<string, unknown>>, opts?: { session?: unknown }) => {
+        if (config.throwSlotDuplicateOnCreate) {
+          throw Object.assign(new Error('E11000 duplicate key error collection: ox.couponusages index: couponId_1_userId_1_usageSlot_1'), {
+            code: 11000,
+            keyPattern: { couponId: 1, userId: 1, usageSlot: 1 },
+          });
+        }
+        const tx = getTx(opts?.session);
+        const created = docs.map((d) => ({ _id: new Types.ObjectId(), ...d }));
+        if (tx) tx.usages.push(...created);
+        else committedUsages.push(...created);
+        return created;
+      }) as unknown as typeof CouponUsage.create;
+
+      Order.findOne = ((filter: Record<string, unknown>) => ({
+        lean: async () => {
+          if (typeof filter.idempotencyKey === 'string') {
+            return committedOrders.find((o) => o.idempotencyKey === filter.idempotencyKey) ?? null;
+          }
+          return null;
+        },
+      })) as unknown as typeof Order.findOne;
+
+      Order.countDocuments = (async () => 0) as unknown as typeof Order.countDocuments;
+
+      Order.create = (async (docs: Array<Record<string, unknown>>, opts?: { session?: unknown }) => {
+        const tx = getTx(opts?.session);
+        const created = docs.map((d) => ({ _id: new Types.ObjectId(), ...d }));
+        if (tx) tx.orders.push(...created);
+        else committedOrders.push(...created);
+        return created;
+      }) as unknown as typeof Order.create;
+
+      const makePayload = (opts: {
+        userId?: string;
+        guestEmail?: string;
+        phone: string;
+        idempotencyKey?: string;
+      }) => ({
+        ...(opts.userId ? { userId: opts.userId } : {}),
+        items: [{ productId: productId.toHexString(), quantity: 1, size: 'Standard', color: 'Standard' }],
+        checkoutData: {
+          paymentMethod: PaymentMethod.COD,
+          couponCode: 'CONC10',
+          ...(opts.guestEmail ? { guestEmail: opts.guestEmail } : {}),
+          guestPhone: opts.phone,
+          ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+          shippingAddress: {
+            fullName: 'Test Buyer',
+            phone: opts.phone,
+            address: 'Khar Bazar',
+            street: 'Khar Bazar',
+            city: 'Bajaur',
+            postalCode: '18500',
+          },
+        },
+      });
+
+      const origEnvMode = process.env.NODE_ENV;
+      const origNextAuthSecret = process.env.NEXTAUTH_SECRET;
+      (process.env as Record<string, string | undefined>).NODE_ENV = 'test';
+      process.env.NEXTAUTH_SECRET = 'offline-test-only-signing-key-32-bytes';
+
+      const restore = () => {
+        delete process.env.MONGODB_URI;
+        if (origEnvMode === undefined) delete (process.env as Record<string, string | undefined>).NODE_ENV;
+        else (process.env as Record<string, string | undefined>).NODE_ENV = origEnvMode;
+        if (origNextAuthSecret === undefined) delete process.env.NEXTAUTH_SECRET;
+        else process.env.NEXTAUTH_SECRET = origNextAuthSecret;
+        Product.find = origProductFind;
+        Product.findOneAndUpdate = origProductFindOneAndUpdate;
+        Coupon.findOne = origCouponFindOne;
+        Coupon.findOneAndUpdate = origCouponFindOneAndUpdate;
+        CouponUsage.countDocuments = origUsageCountDocuments;
+        CouponUsage.find = origUsageFind;
+        CouponUsage.create = origUsageCreate;
+        Order.findOne = origOrderFindOne;
+        Order.countDocuments = origOrderCountDocuments;
+        Order.create = origOrderCreate;
+        mongoose.startSession = origStartSession;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+        resetTransactionTopologyCache();
+      };
+
+      return {
+        makePayload,
+        restore,
+        getState: () => ({
+          usedCount: committedCoupon.usedCount,
+          stock: committedStock,
+          orders: committedOrders,
+          usages: committedUsages,
+        }),
+      };
+    }
+
+    await test('G4: Concurrent createOrder calls for same authenticated user with perUserLimit=1 allow only 1 usage and roll back loser', async () => {
+      const userId = new Types.ObjectId().toHexString();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: userId, role: UserRole.CUSTOMER, name: 'Test Customer', email: 'auth@ox.test', isEmailVerified: true },
+      };
+      const harness = createCouponTxHarness({ perUserLimit: 1, usageLimit: 10, initialStock: 10 });
+
+      try {
+        const [r1, r2] = await Promise.all([
+          orderActions.createOrder(harness.makePayload({ userId, phone: '+923001110001' })),
+          orderActions.createOrder(harness.makePayload({ userId, phone: '+923001110001' })),
+        ]);
+        const successes = [r1, r2].filter((r) => r.success);
+        const failures = [r1, r2].filter((r) => !r.success);
+        assert.equal(successes.length, 1);
+        assert.equal(failures.length, 1);
+        if (!failures[0].success) {
+          assert.match(failures[0].error, /already used this coupon/i);
+        }
+        const state = harness.getState();
+        assert.equal(state.usedCount, 1);
+        assert.equal(state.stock, 9);
+        assert.equal(state.orders.length, 1);
+        assert.equal(state.usages.length, 1);
+        assert.equal(state.usages[0].usageSlot, 1);
+      } finally {
+        harness.restore();
+        mockNextAuthSession = origSession;
+      }
+    });
+
+    await test('G5: perUserLimit=2 allows 2 uses (including legacy doc without usageSlot) and rejects 3rd', async () => {
+      const userId = new Types.ObjectId();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: userId.toHexString(), role: UserRole.CUSTOMER, name: 'Test Customer', email: 'multi@ox.test', isEmailVerified: true },
+      };
+      const harness = createCouponTxHarness({
+        perUserLimit: 2,
+        usageLimit: 10,
+        initialStock: 10,
+      });
+
+      try {
+        const [r1, r2] = await Promise.all([
+          orderActions.createOrder(harness.makePayload({ userId: userId.toHexString(), phone: '+923001110002' })),
+          orderActions.createOrder(harness.makePayload({ userId: userId.toHexString(), phone: '+923001110002' })),
+        ]);
+        assert.equal(r1.success, true);
+        assert.equal(r2.success, true);
+        const r3 = await orderActions.createOrder(
+          harness.makePayload({ userId: userId.toHexString(), phone: '+923001110002' })
+        );
+        assert.equal(r3.success, false);
+        const state = harness.getState();
+        assert.equal(state.usedCount, 2);
+        assert.deepEqual(
+          state.usages.map((u) => u.usageSlot).sort(),
+          [1, 2]
+        );
+      } finally {
+        harness.restore();
+        mockNextAuthSession = origSession;
+      }
+
+      // Historical doc without usageSlot still counts toward perUserLimit=2
+      const legacyUserId = new Types.ObjectId();
+      mockNextAuthSession = {
+        user: { id: legacyUserId.toHexString(), role: UserRole.CUSTOMER, name: 'Test Customer', email: 'legacy@ox.test', isEmailVerified: true },
+      };
+      const legacyHarness = createCouponTxHarness({
+        perUserLimit: 2,
+        usageLimit: 10,
+        initialStock: 10,
+        initialUsages: [
+          {
+            userId: legacyUserId,
+            orderId: new Types.ObjectId(),
+            discountApplied: 200,
+          },
+        ],
+      });
+      try {
+        const ok2 = await orderActions.createOrder(
+          legacyHarness.makePayload({ userId: legacyUserId.toHexString(), phone: '+923001110003' })
+        );
+        assert.equal(ok2.success, true);
+        const blocked3 = await orderActions.createOrder(
+          legacyHarness.makePayload({ userId: legacyUserId.toHexString(), phone: '+923001110003' })
+        );
+        assert.equal(blocked3.success, false);
+        assert.equal(legacyHarness.getState().usages.length, 2);
+        assert.equal(legacyHarness.getState().usages[0].usageSlot, undefined);
+        assert.equal(legacyHarness.getState().usages[1].usageSlot, 1);
+      } finally {
+        legacyHarness.restore();
+        mockNextAuthSession = origSession;
+      }
+    });
+
+    await test('G6: Concurrent guest checkouts sharing email OR phone cannot exceed perUserLimit=1', async () => {
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = null;
+      const harness = createCouponTxHarness({ perUserLimit: 1, usageLimit: 10, initialStock: 10 });
+
+      try {
+        const [sameEmailA, sameEmailB] = await Promise.all([
+          orderActions.createOrder(harness.makePayload({ guestEmail: 'dup@ox.test', phone: '+923002220001' })),
+          orderActions.createOrder(harness.makePayload({ guestEmail: 'dup@ox.test', phone: '+923002220002' })),
+        ]);
+        assert.equal([sameEmailA, sameEmailB].filter((r) => r.success).length, 1);
+
+        const samePhoneRes = await orderActions.createOrder(
+          harness.makePayload({ guestEmail: 'other@ox.test', phone: sameEmailA.success ? '+923002220001' : '+923002220002' })
+        );
+        assert.equal(samePhoneRes.success, false);
+
+        const distinctGuestRes = await orderActions.createOrder(
+          harness.makePayload({ guestEmail: 'brandnew@ox.test', phone: '+923003330009' })
+        );
+        assert.equal(distinctGuestRes.success, true);
+        assert.equal(harness.getState().usedCount, 2);
+      } finally {
+        harness.restore();
+        mockNextAuthSession = origSession;
+      }
+    });
+
+    await test('G7: Concurrent duplicate-click checkout with same idempotencyKey and perUserLimit=1 returns winning order', async () => {
+      const userId = new Types.ObjectId().toHexString();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: userId, role: UserRole.CUSTOMER, name: 'Test Customer', email: 'idem@ox.test', isEmailVerified: true },
+      };
+      const harness = createCouponTxHarness({ perUserLimit: 1, usageLimit: 10, initialStock: 10 });
+
+      try {
+        const idemKey = `idem-coupon-${Date.now()}`;
+        const [r1, r2] = await Promise.all([
+          orderActions.createOrder(harness.makePayload({ userId, phone: '+923004440001', idempotencyKey: idemKey })),
+          orderActions.createOrder(harness.makePayload({ userId, phone: '+923004440001', idempotencyKey: idemKey })),
+        ]);
+        assert.equal(r1.success, true);
+        assert.equal(r2.success, true);
+        if (r1.success && r2.success) {
+          assert.equal(String(r1.data.order._id), String(r2.data.order._id));
+        }
+        assert.equal(harness.getState().orders.length, 1);
+        assert.equal(harness.getState().usedCount, 1);
+      } finally {
+        harness.restore();
+        mockNextAuthSession = origSession;
+      }
+    });
+
+    await test('G8: CouponUsage E11000 on usageSlot aborts cleanly with coupon-limit error (not idempotency collision)', async () => {
+      const userId = new Types.ObjectId().toHexString();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: userId, role: UserRole.CUSTOMER, name: 'Test Customer', email: 'dupidx@ox.test', isEmailVerified: true },
+      };
+      const harness = createCouponTxHarness({
+        perUserLimit: 1,
+        usageLimit: 10,
+        initialStock: 10,
+        throwSlotDuplicateOnCreate: true,
+      });
+
+      try {
+        const res = await orderActions.createOrder(
+          harness.makePayload({
+            userId,
+            phone: '+923005550001',
+            idempotencyKey: `idem-dup-${Date.now()}`,
+          })
+        );
+        assert.equal(res.success, false);
+        if (!res.success) {
+          assert.match(res.error, /already used this coupon/i);
+        }
+        assert.equal(harness.getState().orders.length, 0);
+        assert.equal(harness.getState().usedCount, 0);
+        assert.equal(harness.getState().stock, 10);
+      } finally {
+        harness.restore();
+        mockNextAuthSession = origSession;
       }
     });
   } finally {

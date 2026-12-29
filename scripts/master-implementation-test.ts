@@ -559,7 +559,7 @@ async function run(): Promise<void> {
     }
   });
 
-  await test('A13: Step 010 preflight rejects zero, negative, and fractional numeric usageSlot values before creating any index', async () => {
+  await test('A13: Step 010 preflight rejects zero, negative, fractional, and array-valued numeric usageSlot values before creating any index', async () => {
     const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
@@ -567,9 +567,14 @@ async function run(): Promise<void> {
     const origCountDocs = CouponUsage.countDocuments;
     const origAggregate = CouponUsage.aggregate;
 
-    // Minimal faithful evaluator for Step 010's 6 preflight countDocuments filters
+    // Faithfully simulates MongoDB MQL $type: 'number' (matches scalar numbers AND arrays containing numbers)
+    const matchesMqlTypeNumber = (value: unknown): boolean =>
+      typeof value === 'number' || (Array.isArray(value) && value.some((item) => typeof item === 'number'));
+
+    // Faithfully simulates $cond: { if: { $isNumber: '$usageSlot' }, then: !(finite integer >= 1), else: true }
     const evaluateInvalidNumericExpr = (value: unknown): boolean => {
-      if (typeof value !== 'number') return false; // non-numeric is excluded by usageSlot: { $type: 'number' }
+      if (!matchesMqlTypeNumber(value)) return false;
+      if (typeof value !== 'number') return true; // Non-scalar (e.g. [1], [1.5]) hits else: true without calling $trunc
       return !(Number.isFinite(value) && value >= 1 && Math.trunc(value) === value);
     };
 
@@ -578,24 +583,24 @@ async function run(): Promise<void> {
       filter: Record<string, unknown>
     ): boolean => {
       const slot = doc.usageSlot;
-      const isNumericSlot = typeof slot === 'number';
+      const isMqlNumber = matchesMqlTypeNumber(slot);
       if ('$expr' in filter) {
-        return isNumericSlot && evaluateInvalidNumericExpr(slot);
+        return evaluateInvalidNumericExpr(slot);
       }
       if (Object.keys(filter).length === 0) return true;
       if (Array.isArray(filter.$or) && !('usageSlot' in filter)) {
-        return !isNumericSlot; // legacyWithoutSlotCount
+        return !isMqlNumber; // legacyWithoutSlotCount
       }
       if ('userId' in filter) {
-        return isNumericSlot && 'userId' in doc && typeof doc.userId !== 'object';
+        return isMqlNumber && 'userId' in doc && typeof doc.userId !== 'object';
       }
       if (Array.isArray(filter.$or)) {
         const hasEmail = filter.$or.some((clause) => 'guestEmail' in (clause as Record<string, unknown>));
         if (hasEmail) {
-          if (!isNumericSlot || !('guestEmail' in doc)) return false;
+          if (!isMqlNumber || !('guestEmail' in doc)) return false;
           return typeof doc.guestEmail !== 'string' || doc.guestEmail.trim() === '';
         }
-        if (!isNumericSlot || !('guestPhone' in doc)) return false;
+        if (!isMqlNumber || !('guestPhone' in doc)) return false;
         return typeof doc.guestPhone !== 'string' || doc.guestPhone.trim() === '';
       }
       return false;
@@ -645,7 +650,7 @@ async function run(): Promise<void> {
       await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
       assert.equal(createCalls, 0, 'Must fail before creating any index for negative usageSlot');
 
-      // Case 3: fractional numeric usageSlot (1.5, 0.5, -0.5) -> rejected before createIndex
+      // Case 3: fractional numeric usageSlot (1.5, 0.5) -> rejected before createIndex
       activeDocs = [
         { guestEmail: piiEmail, usageSlot: 1.5 },
         { guestPhone: piiPhone, usageSlot: 0.5 },
@@ -653,10 +658,31 @@ async function run(): Promise<void> {
       await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
       assert.equal(createCalls, 0, 'Must fail before creating any index for fractional usageSlot');
 
-      // Verify exact AST shape sent to MongoDB countDocuments for invalid numeric check
+      // Case 4: array-valued usageSlot ([1], [1.5]) -> rejected in both dryRun and up without leaking PII
+      activeDocs = [
+        { guestEmail: piiEmail, usageSlot: [1] },
+        { guestPhone: piiPhone, usageSlot: [1.5] },
+      ];
+      await assert.rejects(
+        () => step010.dryRun!(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /found 2 record\(s\) with invalid numeric usageSlot/i);
+          assert.equal(err.message.includes(piiEmail), false, 'Error must never leak guestEmail');
+          assert.equal(err.message.includes(piiPhone), false, 'Error must never leak guestPhone');
+          return true;
+        }
+      );
+      await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
+      assert.equal(createCalls, 0, 'Must fail before creating any index for array usageSlot');
+
+      // Verify exact AST shape sent to MongoDB countDocuments uses $cond + $isNumber guard
       const numericFilter = observedFilters.find((f) => '$expr' in f);
       assert.ok(numericFilter, 'Expected Step 010 preflight to issue $expr numeric usageSlot query');
       assert.deepEqual(numericFilter.usageSlot, { $type: 'number' });
+      const expr = numericFilter.$expr as { $cond?: { if?: unknown; else?: unknown } };
+      assert.deepEqual(expr.$cond?.if, { $isNumber: '$usageSlot' });
+      assert.equal(expr.$cond?.else, true);
     } finally {
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;

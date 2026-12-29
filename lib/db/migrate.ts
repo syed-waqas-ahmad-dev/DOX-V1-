@@ -964,12 +964,18 @@ async function executeStep010(dryRun: boolean): Promise<void> {
     CouponUsage.countDocuments({
       usageSlot: numericUsageSlotCondition,
       $expr: {
-        $not: {
-          $and: [
-            { $gte: ['$usageSlot', 1] },
-            { $lt: ['$usageSlot', Infinity] },
-            { $eq: [{ $trunc: ['$usageSlot', 0] }, '$usageSlot'] },
-          ],
+        $cond: {
+          if: { $isNumber: '$usageSlot' },
+          then: {
+            $not: {
+              $and: [
+                { $gte: ['$usageSlot', 1] },
+                { $lt: ['$usageSlot', Infinity] },
+                { $eq: [{ $trunc: ['$usageSlot', 0] }, '$usageSlot'] },
+              ],
+            },
+          },
+          else: true,
         },
       },
     } as unknown as CouponUsageCountFilter),
@@ -992,7 +998,7 @@ async function executeStep010(dryRun: boolean): Promise<void> {
   }
   if (invalidNumericUsageSlotCount > 0) {
     throw new Error(
-      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${invalidNumericUsageSlotCount} record(s) with invalid numeric usageSlot (must be a finite integer >= 1). Clean up manually before retrying; no documents or indexes were modified.`
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${invalidNumericUsageSlotCount} record(s) with invalid numeric usageSlot (must be a scalar finite integer >= 1). Clean up manually before retrying; no documents or indexes were modified.`
     );
   }
 

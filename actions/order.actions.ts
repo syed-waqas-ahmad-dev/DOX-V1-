@@ -40,13 +40,17 @@ import {
   verifyElevatedAdminAuth,
 } from '@/lib/auth-guard';
 import { cancelReferralInternal } from '@/lib/services/referral.service';
-import { executeWithOptionalTransaction } from '@/lib/services/wallet.service';
+import {
+  executeWithOptionalTransaction,
+  isTransientTransactionError,
+  TransactionRetryExhaustedError,
+} from '@/lib/services/wallet.service';
 import { TrackingAttempt } from '@/models/TrackingAttempt';
 import { headers } from 'next/headers';
 import type { ITrackOrderDTO } from '@/types';
 import { generateVerificationToken, getInvoiceVerificationToken } from '@/lib/invoice';
 import { rateLimit, extractClientIp } from '@/lib/rate-limit';
-import { escapeRegex } from '@/lib/sanitize';
+import { escapeRegex, sanitizePakistaniPhone } from '@/lib/sanitize';
 import {
   signGuestOrderToken,
   verifyGuestOrderToken,
@@ -357,6 +361,182 @@ function isCouponUsageDuplicateKeyError(err: unknown): boolean {
 
 function isCouponLimitError(err: unknown): boolean {
   return err instanceof Error && err.message === COUPON_USER_LIMIT_ERROR_MESSAGE;
+}
+
+function isTransientRetryOrConflictError(err: unknown): boolean {
+  return err instanceof TransactionRetryExhaustedError || isTransientTransactionError(err);
+}
+
+const COUPON_GUEST_BFS_MAX_WAVES = 20;
+const COUPON_GUEST_BFS_MAX_VISITS = 50;
+const COUPON_GUEST_BFS_MAX_TERMS = 100;
+const COUPON_TRAVERSAL_LIMIT_ERROR_MESSAGE =
+  'Unable to verify promotional coupon eligibility due to excessive linked usage records.';
+
+function normalizeGuestEmail(email?: string): string {
+  return (email || '').trim().toLowerCase();
+}
+
+function normalizeGuestPhone(phone?: string): string {
+  return sanitizePakistaniPhone(phone);
+}
+
+/**
+ * Expands a phone string into its canonical Pakistani mobile format plus common
+ * historical stored variants so legacy CouponUsage documents are matched without
+ * modifying historical records.
+ */
+function expandPakistaniPhoneVariants(phone?: string): string[] {
+  const trimmed = (phone || '').trim();
+  if (!trimmed) return [];
+
+  const variants = new Set<string>([trimmed]);
+  const canonical = sanitizePakistaniPhone(trimmed);
+  if (canonical) {
+    variants.add(canonical);
+    const pkMatch = /^\+92(3\d{9})$/.exec(canonical);
+    if (pkMatch) {
+      const subscriber = pkMatch[1]; // 3XXXXXXXXX
+      variants.add(`+92${subscriber}`);
+      variants.add(`0${subscriber}`);
+      variants.add(`92${subscriber}`);
+      variants.add(subscriber);
+      variants.add(`0${subscriber.slice(0, 3)}-${subscriber.slice(3)}`);
+    }
+  }
+  return [...variants];
+}
+
+interface GuestCouponUsageDocLike {
+  _id?: Types.ObjectId | string;
+  guestEmail?: string;
+  guestPhone?: string;
+  usageSlot?: unknown;
+}
+
+interface LinkedGuestUsageResolution {
+  usages: Array<{ usageSlot?: unknown }>;
+  limitExceeded: boolean;
+  traversalExceeded: boolean;
+}
+
+/**
+ * Bounded BFS across linked guestEmail and guestPhone CouponUsage documents for a coupon.
+ * Must be executed with `session` strictly AFTER acquiring the Coupon document write lock
+ * inside the transaction so concurrent checkouts with overlapping identities serialize cleanly.
+ */
+async function resolveLinkedGuestCouponUsages(params: {
+  couponId: Types.ObjectId | string;
+  initialEmail: string;
+  initialPhone: string;
+  perUserLimit: number;
+  session?: mongoose.ClientSession | null;
+}): Promise<LinkedGuestUsageResolution> {
+  const normalizedLimit =
+    Number.isFinite(params.perUserLimit) && params.perUserLimit >= 1
+      ? Math.floor(params.perUserLimit)
+      : 1;
+
+  const visitedEmails = new Set<string>();
+  const visitedPhones = new Set<string>();
+  const pendingEmails = new Set<string>();
+  const pendingPhones = new Set<string>();
+  const seenDocs = new Map<string, { usageSlot?: unknown }>();
+
+  const seedEmail = normalizeGuestEmail(params.initialEmail);
+  if (seedEmail) pendingEmails.add(seedEmail);
+
+  for (const variant of expandPakistaniPhoneVariants(params.initialPhone)) {
+    pendingPhones.add(variant);
+  }
+
+  let waves = 0;
+  while (pendingEmails.size > 0 || pendingPhones.size > 0) {
+    if (waves >= COUPON_GUEST_BFS_MAX_WAVES) {
+      return { usages: [...seenDocs.values()], limitExceeded: false, traversalExceeded: true };
+    }
+
+    const totalTrackedTerms =
+      visitedEmails.size + visitedPhones.size + pendingEmails.size + pendingPhones.size;
+    if (totalTrackedTerms > COUPON_GUEST_BFS_MAX_TERMS) {
+      return { usages: [...seenDocs.values()], limitExceeded: false, traversalExceeded: true };
+    }
+
+    const emailBatch = [...pendingEmails];
+    const phoneBatch = [...pendingPhones];
+    for (const e of emailBatch) visitedEmails.add(e);
+    for (const p of phoneBatch) visitedPhones.add(p);
+    pendingEmails.clear();
+    pendingPhones.clear();
+
+    const orClauses: Array<Record<string, unknown>> = [];
+    if (emailBatch.length > 0) {
+      orClauses.push({ guestEmail: { $in: emailBatch } });
+    }
+    if (phoneBatch.length > 0) {
+      orClauses.push({ guestPhone: { $in: phoneBatch } });
+    }
+    if (orClauses.length === 0) break;
+
+    const query: Record<string, unknown> = { couponId: params.couponId };
+    if (orClauses.length === 1) {
+      Object.assign(query, orClauses[0]);
+    } else {
+      query.$or = orClauses;
+    }
+
+    const docs = (await CouponUsage.find(query)
+      .select('_id guestEmail guestPhone usageSlot')
+      .session(params.session ?? null)
+      .lean()) as GuestCouponUsageDocLike[];
+
+    waves += 1;
+
+    for (const doc of docs) {
+      const docKey =
+        doc._id !== undefined && doc._id !== null
+          ? String(doc._id)
+          : JSON.stringify([doc.guestEmail ?? '', doc.guestPhone ?? '', doc.usageSlot ?? null]);
+
+      if (!seenDocs.has(docKey)) {
+        seenDocs.set(docKey, { usageSlot: doc.usageSlot });
+      }
+
+      if (seenDocs.size >= normalizedLimit) {
+        return { usages: [...seenDocs.values()], limitExceeded: true, traversalExceeded: false };
+      }
+
+      if (seenDocs.size > COUPON_GUEST_BFS_MAX_VISITS) {
+        return { usages: [...seenDocs.values()], limitExceeded: false, traversalExceeded: true };
+      }
+
+      const linkedEmail = normalizeGuestEmail(doc.guestEmail);
+      if (linkedEmail && !visitedEmails.has(linkedEmail) && !pendingEmails.has(linkedEmail)) {
+        pendingEmails.add(linkedEmail);
+      }
+
+      if (doc.guestPhone) {
+        for (const variant of expandPakistaniPhoneVariants(doc.guestPhone)) {
+          if (!visitedPhones.has(variant) && !pendingPhones.has(variant)) {
+            pendingPhones.add(variant);
+          }
+        }
+      }
+
+      if (
+        visitedEmails.size + visitedPhones.size + pendingEmails.size + pendingPhones.size >
+        COUPON_GUEST_BFS_MAX_TERMS
+      ) {
+        return { usages: [...seenDocs.values()], limitExceeded: false, traversalExceeded: true };
+      }
+    }
+  }
+
+  return {
+    usages: [...seenDocs.values()],
+    limitExceeded: seenDocs.size >= normalizedLimit,
+    traversalExceeded: false,
+  };
 }
 
 /**
@@ -897,8 +1077,8 @@ export async function createOrder(
       });
     }
 
-    const cleanEmail = validatedData.guestEmail?.toLowerCase().trim() || '';
-    const cleanPhone = validatedGuestPhone || '';
+    const cleanEmail = normalizeGuestEmail(validatedData.guestEmail);
+    const cleanPhone = validatedGuestPhone ? normalizeGuestPhone(validatedGuestPhone) : '';
 
     // 3. Re-validate Coupon if provided (fail closed if invalid or ineligible)
     let appliedCouponDoc = null;
@@ -915,25 +1095,27 @@ export async function createOrder(
       const query: Record<string, unknown> = { couponId: couponDoc._id };
       if (authoritativeUserId) {
         query.userId = new Types.ObjectId(authoritativeUserId);
+        const usageCount = await CouponUsage.countDocuments(query);
+        if (usageCount >= couponDoc.perUserLimit) {
+          return errorResponse(COUPON_USER_LIMIT_ERROR_MESSAGE);
+        }
       } else {
-        const guestConditions: Array<Record<string, string>> = [];
-        if (cleanEmail) guestConditions.push({ guestEmail: cleanEmail });
-        if (cleanPhone) guestConditions.push({ guestPhone: cleanPhone });
-
-        if (guestConditions.length === 0) {
+        if (!cleanEmail && !cleanPhone) {
           return errorResponse('Coupon requires user contact details for limit verification.');
         }
-
-        if (guestConditions.length === 1) {
-          Object.assign(query, guestConditions[0]);
-        } else {
-          query.$or = guestConditions;
+        const preCheckResolution = await resolveLinkedGuestCouponUsages({
+          couponId: couponDoc._id,
+          initialEmail: cleanEmail,
+          initialPhone: cleanPhone,
+          perUserLimit: couponDoc.perUserLimit,
+          session: null,
+        });
+        if (preCheckResolution.traversalExceeded) {
+          return errorResponse(COUPON_TRAVERSAL_LIMIT_ERROR_MESSAGE);
         }
-      }
-
-      const usageCount = await CouponUsage.countDocuments(query);
-      if (usageCount >= couponDoc.perUserLimit) {
-        return errorResponse(COUPON_USER_LIMIT_ERROR_MESSAGE);
+        if (preCheckResolution.limitExceeded) {
+          return errorResponse(COUPON_USER_LIMIT_ERROR_MESSAGE);
+        }
       }
       couponPerUserQuery = query;
 
@@ -1043,10 +1225,28 @@ export async function createOrder(
           1,
           Number(reservedCoupon.perUserLimit ?? appliedCouponDoc.perUserLimit ?? 1)
         );
-        const existingUsages = (await CouponUsage.find(couponPerUserQuery)
-          .select('usageSlot')
-          .session(dbSession)
-          .lean()) as Array<{ usageSlot?: unknown }>;
+        let existingUsages: Array<{ usageSlot?: unknown }>;
+        if (authoritativeUserId) {
+          existingUsages = (await CouponUsage.find(couponPerUserQuery)
+            .select('usageSlot')
+            .session(dbSession)
+            .lean()) as Array<{ usageSlot?: unknown }>;
+        } else {
+          const guestResolution = await resolveLinkedGuestCouponUsages({
+            couponId: appliedCouponDoc._id,
+            initialEmail: cleanEmail,
+            initialPhone: cleanPhone,
+            perUserLimit: effectivePerUserLimit,
+            session: dbSession,
+          });
+          if (guestResolution.traversalExceeded) {
+            throw new AppError(COUPON_TRAVERSAL_LIMIT_ERROR_MESSAGE);
+          }
+          if (guestResolution.limitExceeded) {
+            throw new AppError(COUPON_USER_LIMIT_ERROR_MESSAGE);
+          }
+          existingUsages = guestResolution.usages;
+        }
 
         const nextSlot = selectNextUsageSlot(existingUsages, effectivePerUserLimit);
         if (nextSlot === null) {
@@ -1156,7 +1356,12 @@ export async function createOrder(
         requiresOtp,
         ...(guestAccessToken ? { guestAccessToken } : {}),
       });
-        }, { maxRetries: 5 });
+        }, {
+          maxRetries: 5,
+          retryBaseDelayMs: 25,
+          retryMaxDelayMs: 250,
+          maxRetryTimeMs: 3500,
+        });
       } catch (txErr: unknown) {
         if (isOrderNumberDuplicateKeyError(txErr) && orderNumAttempt < MAX_ORDER_NUMBER_RETRIES - 1) {
           continue;
@@ -1168,7 +1373,9 @@ export async function createOrder(
   } catch (error: unknown) {
     if (
       cleanIdempotencyKey &&
-      (isIdempotencyDuplicateKeyError(error) || isCouponLimitError(error)) &&
+      (isIdempotencyDuplicateKeyError(error) ||
+        isCouponLimitError(error) ||
+        isTransientRetryOrConflictError(error)) &&
       typeof Order.findOne === 'function'
     ) {
       try {

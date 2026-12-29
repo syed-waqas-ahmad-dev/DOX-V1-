@@ -39,6 +39,20 @@ export interface MongoTransactionSupportStatus {
     | 'UNKNOWN';
 }
 
+export class TransactionRetryExhaustedError extends Error {
+  public readonly attempts: number;
+  public readonly elapsedMs: number;
+  public readonly originalError: unknown;
+
+  constructor(message: string, attempts: number, elapsedMs: number, originalError: unknown) {
+    super(message);
+    this.name = 'TransactionRetryExhaustedError';
+    this.attempts = attempts;
+    this.elapsedMs = elapsedMs;
+    this.originalError = originalError;
+  }
+}
+
 export interface ExecuteTransactionOptions {
   existingSession?: mongoose.ClientSession;
   /**
@@ -49,6 +63,9 @@ export interface ExecuteTransactionOptions {
    */
   allowStandaloneFallback?: boolean;
   maxRetries?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  maxRetryTimeMs?: number;
   readConcern?: { level: 'local' | 'majority' | 'linearizable' | 'snapshot' | 'available' };
   writeConcern?: { w?: number | 'majority'; j?: boolean; wtimeout?: number };
 }
@@ -114,6 +131,28 @@ export function isTransientTransactionError(err: unknown): boolean {
 
 export function isUnknownCommitResultError(err: unknown): boolean {
   return hasMongoErrorLabel(err, 'UnknownTransactionCommitResult');
+}
+
+function computeJitteredBackoffMs(
+  attempt: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  remainingMs: number | null
+): number {
+  if (baseDelayMs <= 0 || maxDelayMs <= 0) return 0;
+  const expCap = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)));
+  const jittered = Math.floor(Math.random() * (expCap + 1));
+  if (remainingMs !== null) {
+    return Math.max(0, Math.min(jittered, remainingMs));
+  }
+  return Math.max(0, jittered);
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 /**
@@ -285,6 +324,10 @@ export async function executeWithOptionalTransaction<T>(
 
   const maxAttempts = Math.max(1, options.maxRetries ?? 3);
   const maxCommitRetries = 3;
+  const retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 25);
+  const retryMaxDelayMs = Math.max(retryBaseDelayMs, options.retryMaxDelayMs ?? 250);
+  const maxRetryTimeMs = Math.max(0, options.maxRetryTimeMs ?? 3500);
+  const startedAt = Date.now();
   const startTxOptions: Parameters<mongoose.ClientSession['startTransaction']>[0] =
     options.readConcern || options.writeConcern
       ? {
@@ -323,6 +366,23 @@ export async function executeWithOptionalTransaction<T>(
         } catch (commitErr) {
           // Commit retries MUST stay inside this loop — never retry transaction body after uncertain commit.
           if (isUnknownCommitResultError(commitErr) && commitAttempt < maxCommitRetries) {
+            const elapsedMs = Date.now() - startedAt;
+            const remainingMs = maxRetryTimeMs > 0 ? maxRetryTimeMs - elapsedMs : null;
+            if (remainingMs !== null && remainingMs <= 0) {
+              throw new TransactionRetryExhaustedError(
+                'Transaction commit retry time budget exceeded after uncertain commit result.',
+                commitAttempt,
+                elapsedMs,
+                commitErr
+              );
+            }
+            const delayMs = computeJitteredBackoffMs(
+              commitAttempt,
+              retryBaseDelayMs,
+              retryMaxDelayMs,
+              remainingMs
+            );
+            await sleepMs(delayMs);
             continue;
           }
           throw commitErr;
@@ -340,8 +400,25 @@ export async function executeWithOptionalTransaction<T>(
       // - Never retry the transaction body when the error carries UnknownTransactionCommitResult.
       // - Retry the transaction body in a fresh session when the error carries TransientTransactionError
       //   (and NOT UnknownTransactionCommitResult), even if raised during commitTransaction().
-      if (!unknownCommit && isTransientTransactionError(txErr) && attempt < maxAttempts) {
-        continue;
+      if (!unknownCommit && isTransientTransactionError(txErr)) {
+        const elapsedMs = Date.now() - startedAt;
+        const remainingMs = maxRetryTimeMs > 0 ? maxRetryTimeMs - elapsedMs : null;
+        if (attempt < maxAttempts && (remainingMs === null || remainingMs > 0)) {
+          const delayMs = computeJitteredBackoffMs(
+            attempt,
+            retryBaseDelayMs,
+            retryMaxDelayMs,
+            remainingMs
+          );
+          await sleepMs(delayMs);
+          continue;
+        }
+        throw new TransactionRetryExhaustedError(
+          `Transaction exceeded transient retry limits after ${attempt} attempt(s) (${elapsedMs}ms).`,
+          attempt,
+          elapsedMs,
+          txErr
+        );
       }
 
       throw txErr;

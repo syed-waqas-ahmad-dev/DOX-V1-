@@ -75,6 +75,12 @@ export function handleActionError<T = never>(error: unknown): ActionResult<T> {
     );
   }
 
+  if (error instanceof Error && error.name === 'TransactionRetryExhaustedError') {
+    return errorResponse<T>(
+      'High concurrent activity prevented completing this request. No changes were applied; please try again.'
+    );
+  }
+
   const dupMessage = getDuplicateKeyMessage(error);
   if (dupMessage) {
     return errorResponse<T>(dupMessage);

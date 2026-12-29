@@ -1585,11 +1585,19 @@ async function run(): Promise<void> {
       }));
       let couponLockOwner: object | null = null;
 
+      const matchesStringOrIn = (actual: unknown, cond: unknown): boolean => {
+        if (typeof cond === 'string') return actual === cond;
+        if (cond && typeof cond === 'object' && '$in' in cond && Array.isArray((cond as { $in: unknown[] }).$in)) {
+          return (cond as { $in: unknown[] }).$in.includes(actual);
+        }
+        return true;
+      };
+
       const matchesUsageFilter = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
         if (filter.couponId && String(doc.couponId) !== String(filter.couponId)) return false;
         if (filter.userId && String(doc.userId ?? '') !== String(filter.userId)) return false;
-        if (typeof filter.guestEmail === 'string' && doc.guestEmail !== filter.guestEmail) return false;
-        if (typeof filter.guestPhone === 'string' && doc.guestPhone !== filter.guestPhone) return false;
+        if (filter.guestEmail !== undefined && !matchesStringOrIn(doc.guestEmail, filter.guestEmail)) return false;
+        if (filter.guestPhone !== undefined && !matchesStringOrIn(doc.guestPhone, filter.guestPhone)) return false;
         if (Array.isArray(filter.$or)) {
           return filter.$or.some((clause) => matchesUsageFilter(doc, clause as Record<string, unknown>));
         }

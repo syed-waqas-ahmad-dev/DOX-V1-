@@ -53,6 +53,20 @@ export class TransactionRetryExhaustedError extends Error {
   }
 }
 
+export class TransactionCommitUncertainError extends Error {
+  public readonly commitAttempts: number;
+  public readonly elapsedMs: number;
+  public readonly originalError: unknown;
+
+  constructor(message: string, commitAttempts: number, elapsedMs: number, originalError: unknown) {
+    super(message);
+    this.name = 'TransactionCommitUncertainError';
+    this.commitAttempts = commitAttempts;
+    this.elapsedMs = elapsedMs;
+    this.originalError = originalError;
+  }
+}
+
 export interface ExecuteTransactionOptions {
   existingSession?: mongoose.ClientSession;
   /**
@@ -63,6 +77,7 @@ export interface ExecuteTransactionOptions {
    */
   allowStandaloneFallback?: boolean;
   maxRetries?: number;
+  maxCommitRetries?: number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
   maxRetryTimeMs?: number;
@@ -323,7 +338,7 @@ export async function executeWithOptionalTransaction<T>(
   }
 
   const maxAttempts = Math.max(1, options.maxRetries ?? 3);
-  const maxCommitRetries = 3;
+  const maxCommitRetries = Math.max(1, options.maxCommitRetries ?? 10);
   const retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 25);
   const retryMaxDelayMs = Math.max(retryBaseDelayMs, options.retryMaxDelayMs ?? 250);
   const maxRetryTimeMs = Math.max(0, options.maxRetryTimeMs ?? 3500);
@@ -365,12 +380,12 @@ export async function executeWithOptionalTransaction<T>(
           return result;
         } catch (commitErr) {
           // Commit retries MUST stay inside this loop — never retry transaction body after uncertain commit.
-          if (isUnknownCommitResultError(commitErr) && commitAttempt < maxCommitRetries) {
+          if (isUnknownCommitResultError(commitErr)) {
             const elapsedMs = Date.now() - startedAt;
             const remainingMs = maxRetryTimeMs > 0 ? maxRetryTimeMs - elapsedMs : null;
-            if (remainingMs !== null && remainingMs <= 0) {
-              throw new TransactionRetryExhaustedError(
-                'Transaction commit retry time budget exceeded after uncertain commit result.',
+            if (commitAttempt >= maxCommitRetries || (remainingMs !== null && remainingMs <= 0)) {
+              throw new TransactionCommitUncertainError(
+                `Transaction commit outcome remained unknown after ${commitAttempt} commit attempt(s) (${elapsedMs}ms).`,
                 commitAttempt,
                 elapsedMs,
                 commitErr
@@ -388,19 +403,36 @@ export async function executeWithOptionalTransaction<T>(
           throw commitErr;
         }
       }
-      throw new Error('Transaction commit exceeded maximum retry attempts.');
+      throw new TransactionCommitUncertainError(
+        'Transaction commit exceeded maximum commit retry attempts with uncertain outcome.',
+        maxCommitRetries,
+        Date.now() - startedAt,
+        undefined
+      );
     } catch (txErr) {
-      const unknownCommit = isUnknownCommitResultError(txErr);
+      const isUncertainCommit =
+        txErr instanceof TransactionCommitUncertainError || isUnknownCommitResultError(txErr);
 
-      if (!unknownCommit && session.inTransaction()) {
+      if (!isUncertainCommit && session.inTransaction()) {
         await session.abortTransaction().catch(() => null);
       }
 
-      // Per MongoDB transactions spec:
-      // - Never retry the transaction body when the error carries UnknownTransactionCommitResult.
-      // - Retry the transaction body in a fresh session when the error carries TransientTransactionError
-      //   (and NOT UnknownTransactionCommitResult), even if raised during commitTransaction().
-      if (!unknownCommit && isTransientTransactionError(txErr)) {
+      if (isUncertainCommit) {
+        // Per MongoDB transactions spec: NEVER replay the transaction body when commit outcome is uncertain.
+        if (txErr instanceof TransactionCommitUncertainError) {
+          throw txErr;
+        }
+        throw new TransactionCommitUncertainError(
+          'Transaction commit outcome remained unknown.',
+          1,
+          Date.now() - startedAt,
+          txErr
+        );
+      }
+
+      // Retry the transaction body in a fresh session ONLY when TransientTransactionError occurs
+      // without UnknownTransactionCommitResult.
+      if (isTransientTransactionError(txErr)) {
         const elapsedMs = Date.now() - startedAt;
         const remainingMs = maxRetryTimeMs > 0 ? maxRetryTimeMs - elapsedMs : null;
         if (attempt < maxAttempts && (remainingMs === null || remainingMs > 0)) {

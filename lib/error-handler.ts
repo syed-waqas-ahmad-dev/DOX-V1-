@@ -75,6 +75,29 @@ export function handleActionError<T = never>(error: unknown): ActionResult<T> {
     );
   }
 
+  const isCommitUncertain = (() => {
+    if (!error || typeof error !== 'object') return false;
+    if (error instanceof Error && error.name === 'TransactionCommitUncertainError') return true;
+    const candidate = error as { errorLabels?: unknown; hasErrorLabel?: (label: string) => boolean };
+    if (typeof candidate.hasErrorLabel === 'function') {
+      try {
+        if (candidate.hasErrorLabel('UnknownTransactionCommitResult')) return true;
+      } catch {
+        // Ignore custom error label getter failures
+      }
+    }
+    return (
+      Array.isArray(candidate.errorLabels) &&
+      candidate.errorLabels.includes('UnknownTransactionCommitResult')
+    );
+  })();
+
+  if (isCommitUncertain) {
+    return errorResponse<T>(
+      'Your request outcome could not be confirmed because final database confirmation was interrupted. Your changes may have been applied—please verify the status before submitting a new request with a different idempotency key.'
+    );
+  }
+
   if (error instanceof Error && error.name === 'TransactionRetryExhaustedError') {
     return errorResponse<T>(
       'High concurrent activity prevented completing this request. No changes were applied; please try again.'

@@ -43,6 +43,8 @@ import { cancelReferralInternal } from '@/lib/services/referral.service';
 import {
   executeWithOptionalTransaction,
   isTransientTransactionError,
+  isUnknownCommitResultError,
+  TransactionCommitUncertainError,
   TransactionRetryExhaustedError,
 } from '@/lib/services/wallet.service';
 import { TrackingAttempt } from '@/models/TrackingAttempt';
@@ -365,6 +367,10 @@ function isCouponLimitError(err: unknown): boolean {
 
 function isTransientRetryOrConflictError(err: unknown): boolean {
   return err instanceof TransactionRetryExhaustedError || isTransientTransactionError(err);
+}
+
+function isUnknownCommitOutcomeError(err: unknown): boolean {
+  return err instanceof TransactionCommitUncertainError || isUnknownCommitResultError(err);
 }
 
 const COUPON_GUEST_BFS_MAX_WAVES = 20;
@@ -1358,6 +1364,7 @@ export async function createOrder(
       });
         }, {
           maxRetries: 5,
+          maxCommitRetries: 10,
           retryBaseDelayMs: 25,
           retryMaxDelayMs: 250,
           maxRetryTimeMs: 3500,
@@ -1371,11 +1378,14 @@ export async function createOrder(
     }
     return errorResponse('Unable to generate a unique order number. Please try again.');
   } catch (error: unknown) {
+    const uncertainCommit = isUnknownCommitOutcomeError(error);
+
     if (
       cleanIdempotencyKey &&
       (isIdempotencyDuplicateKeyError(error) ||
         isCouponLimitError(error) ||
-        isTransientRetryOrConflictError(error)) &&
+        isTransientRetryOrConflictError(error) ||
+        uncertainCommit) &&
       typeof Order.findOne === 'function'
     ) {
       try {
@@ -1409,9 +1419,21 @@ export async function createOrder(
           });
         }
       } catch {
-        // Fall through to handleActionError if lookup also fails
+        // Fall through to safe uncertain-outcome or general error handling if lookup fails
       }
     }
+
+    if (uncertainCommit) {
+      if (cleanIdempotencyKey) {
+        return errorResponse(
+          'Your checkout confirmation timed out before the final database acknowledgment was received. Your order may have already been placed—please check your orders or retry with the same checkout session rather than submitting a new checkout with a different idempotency key.'
+        );
+      }
+      return errorResponse(
+        'Your checkout confirmation timed out before the final database acknowledgment was received. Your order may have already been placed—please check your existing orders before trying again.'
+      );
+    }
+
     return handleActionError(error);
   }
 }

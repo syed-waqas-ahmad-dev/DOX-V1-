@@ -20,11 +20,13 @@ import {
   executeWithOptionalTransaction,
   resetTransactionTopologyCache,
   TransactionUnavailableError,
+  TransactionCommitUncertainError,
   isTransientTransactionError,
   isUnknownCommitResultError,
   addCreditInternal,
   deductCreditInternal,
 } from '../lib/services/wallet.service';
+import { handleActionError } from '../lib/error-handler';
 import Module from 'node:module';
 import {
   buildOrderSnapshotRestoreUpdate,
@@ -352,6 +354,75 @@ async function run(): Promise<void> {
       assert.equal(bodyCalls, 2, 'Body should retry once for TransientTransactionError, NOT after uncertain commit');
       assert.equal(commitCalls, 2, 'Commit should retry once on UnknownTransactionCommitResult');
       assert.deepEqual(capturedStartTxOpts, { readConcern: { level: 'snapshot' } });
+    } finally {
+      resetTransactionTopologyCache();
+      mongoose.startSession = origStartSession;
+      if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+      if (origClientDesc) Object.defineProperty(mongoose.connection, 'getClient', origClientDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+    }
+  });
+
+  await test('B4: Exhausted UnknownTransactionCommitResult throws TransactionCommitUncertainError without body replay, abort, or rollback claim', async () => {
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origClientDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+    const origStartSession = mongoose.startSession;
+
+    try {
+      resetTransactionTopologyCache();
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+        configurable: true,
+      });
+
+      let bodyCalls = 0;
+      let commitCalls = 0;
+      let abortCalls = 0;
+
+      mongoose.startSession = (async () => ({
+        startTransaction: () => undefined,
+        inTransaction: () => true,
+        abortTransaction: async () => {
+          abortCalls++;
+        },
+        endSession: async () => undefined,
+        commitTransaction: async () => {
+          commitCalls++;
+          throw makeLabeledError('commit uncertain', [
+            'UnknownTransactionCommitResult',
+            'TransientTransactionError',
+          ]);
+        },
+      })) as unknown as typeof mongoose.startSession;
+
+      let caught: unknown;
+      try {
+        await executeWithOptionalTransaction(
+          async () => {
+            bodyCalls++;
+            return 'ok';
+          },
+          { maxRetries: 5, maxCommitRetries: 4, retryBaseDelayMs: 5, retryMaxDelayMs: 10, maxRetryTimeMs: 500 }
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      assert.ok(caught instanceof TransactionCommitUncertainError, 'Expected TransactionCommitUncertainError');
+      assert.equal(bodyCalls, 1, 'Transaction body must NEVER be replayed after UnknownTransactionCommitResult');
+      assert.equal(commitCalls, 4, 'commitTransaction should retry up to maxCommitRetries within time budget');
+      assert.equal(abortCalls, 0, 'abortTransaction must NOT be called when commit outcome is uncertain');
+
+      const actionErr = handleActionError(caught);
+      assert.equal(actionErr.success, false);
+      assert.ok(!/no changes were applied|rolled back/i.test(actionErr.error || ''), 'Must NOT claim rollback');
+      assert.match(actionErr.error || '', /may have been applied/i);
     } finally {
       resetTransactionTopologyCache();
       mongoose.startSession = origStartSession;

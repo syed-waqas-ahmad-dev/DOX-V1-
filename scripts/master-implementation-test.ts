@@ -559,6 +559,190 @@ async function run(): Promise<void> {
     }
   });
 
+  await test('A13: Step 010 preflight rejects zero, negative, and fractional numeric usageSlot values before creating any index', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origDropIndex = CouponUsage.collection.dropIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+
+    // Minimal faithful evaluator for Step 010's 6 preflight countDocuments filters
+    const evaluateInvalidNumericExpr = (value: unknown): boolean => {
+      if (typeof value !== 'number') return false; // non-numeric is excluded by usageSlot: { $type: 'number' }
+      return !(Number.isFinite(value) && value >= 1 && Math.trunc(value) === value);
+    };
+
+    const matchesStep010CountFilter = (
+      doc: Record<string, unknown>,
+      filter: Record<string, unknown>
+    ): boolean => {
+      const slot = doc.usageSlot;
+      const isNumericSlot = typeof slot === 'number';
+      if ('$expr' in filter) {
+        return isNumericSlot && evaluateInvalidNumericExpr(slot);
+      }
+      if (Object.keys(filter).length === 0) return true;
+      if (Array.isArray(filter.$or) && !('usageSlot' in filter)) {
+        return !isNumericSlot; // legacyWithoutSlotCount
+      }
+      if ('userId' in filter) {
+        return isNumericSlot && 'userId' in doc && typeof doc.userId !== 'object';
+      }
+      if (Array.isArray(filter.$or)) {
+        const hasEmail = filter.$or.some((clause) => 'guestEmail' in (clause as Record<string, unknown>));
+        if (hasEmail) {
+          if (!isNumericSlot || !('guestEmail' in doc)) return false;
+          return typeof doc.guestEmail !== 'string' || doc.guestEmail.trim() === '';
+        }
+        if (!isNumericSlot || !('guestPhone' in doc)) return false;
+        return typeof doc.guestPhone !== 'string' || doc.guestPhone.trim() === '';
+      }
+      return false;
+    };
+
+    let activeDocs: Array<Record<string, unknown>> = [];
+    const observedFilters: Array<Record<string, unknown>> = [];
+    let createCalls = 0;
+
+    CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+    CouponUsage.collection.createIndex = (async () => {
+      createCalls++;
+      return 'unexpected';
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.collection.dropIndex = (async () => ({})) as unknown as typeof CouponUsage.collection.dropIndex;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+    CouponUsage.countDocuments = (async (filter?: unknown) => {
+      const filterObj = (filter ?? {}) as Record<string, unknown>;
+      observedFilters.push(filterObj);
+      return activeDocs.filter((doc) => matchesStep010CountFilter(doc, filterObj)).length;
+    }) as unknown as typeof CouponUsage.countDocuments;
+
+    try {
+      const piiEmail = 'hidden-slot-user@ox.test';
+      const piiPhone = '+923001112233';
+
+      // Case 1: usageSlot = 0 -> rejected in both dryRun and up, before createIndex
+      activeDocs = [{ guestEmail: piiEmail, guestPhone: piiPhone, usageSlot: 0 }];
+      await assert.rejects(
+        () => step010.dryRun!(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /invalid numeric usageSlot/i);
+          assert.equal(err.message.includes(piiEmail), false, 'Error must never leak guestEmail');
+          assert.equal(err.message.includes(piiPhone), false, 'Error must never leak guestPhone');
+          return true;
+        }
+      );
+      await assert.rejects(() => step010.up(), /invalid numeric usageSlot/i);
+      assert.equal(createCalls, 0, 'Must fail before creating any index for usageSlot = 0');
+
+      // Case 2: negative usageSlot (-1, -5) -> rejected before createIndex
+      activeDocs = [
+        { guestEmail: piiEmail, usageSlot: -1 },
+        { guestPhone: piiPhone, usageSlot: -5 },
+      ];
+      await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
+      assert.equal(createCalls, 0, 'Must fail before creating any index for negative usageSlot');
+
+      // Case 3: fractional numeric usageSlot (1.5, 0.5, -0.5) -> rejected before createIndex
+      activeDocs = [
+        { guestEmail: piiEmail, usageSlot: 1.5 },
+        { guestPhone: piiPhone, usageSlot: 0.5 },
+      ];
+      await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
+      assert.equal(createCalls, 0, 'Must fail before creating any index for fractional usageSlot');
+
+      // Verify exact AST shape sent to MongoDB countDocuments for invalid numeric check
+      const numericFilter = observedFilters.find((f) => '$expr' in f);
+      assert.ok(numericFilter, 'Expected Step 010 preflight to issue $expr numeric usageSlot query');
+      assert.deepEqual(numericFilter.usageSlot, { $type: 'number' });
+    } finally {
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.collection.dropIndex = origDropIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+    }
+  });
+
+  await test('A14: Step 010 accepts positive integer usageSlot and historical non-numeric records while preserving identity checks', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+    const origLog = console.log;
+
+    const evaluateInvalidNumericExpr = (value: unknown): boolean => {
+      if (typeof value !== 'number') return false;
+      return !(Number.isFinite(value) && value >= 1 && Math.trunc(value) === value);
+    };
+
+    const docs: Array<Record<string, unknown>> = [
+      // Valid positive integer usageSlots
+      { guestEmail: 'a@ox.test', usageSlot: 1 },
+      { guestPhone: '+923001234567', usageSlot: 2 },
+      { guestEmail: 'b@ox.test', usageSlot: 1.0 },
+      // Historical records without numeric usageSlot
+      { guestEmail: 'legacy-missing@ox.test' },
+      { guestEmail: 'legacy-null@ox.test', usageSlot: null },
+      { guestPhone: '+923009876543', usageSlot: 'legacy-str' },
+    ];
+
+    const createdIndexNames: string[] = [];
+    const loggedLines: string[] = [];
+
+    CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+    CouponUsage.collection.createIndex = (async (_key: Record<string, unknown>, opts: Record<string, unknown>) => {
+      const name = String(opts.name ?? '');
+      createdIndexNames.push(name);
+      return name;
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+    CouponUsage.countDocuments = (async (filter?: unknown) => {
+      const f = (filter ?? {}) as Record<string, unknown>;
+      if ('$expr' in f) {
+        return docs.filter((d) => evaluateInvalidNumericExpr(d.usageSlot)).length;
+      }
+      if (Array.isArray(f.$or) && !('usageSlot' in f)) {
+        return docs.filter((d) => typeof d.usageSlot !== 'number').length;
+      }
+      if ('userId' in f || Array.isArray(f.$or)) {
+        return 0;
+      }
+      return docs.length;
+    }) as unknown as typeof CouponUsage.countDocuments;
+    console.log = (...args: unknown[]) => {
+      loggedLines.push(args.map((a) => String(a)).join(' '));
+    };
+
+    try {
+      await step010.dryRun!();
+      assert.equal(createdIndexNames.length, 0, 'dryRun must not create indexes');
+      const dryRunLine = loggedLines.find((l) => l.includes('[dry-run][010]'));
+      assert.ok(dryRunLine, 'Expected dry-run summary log');
+      assert.match(dryRunLine, /total=6/);
+      assert.match(dryRunLine, /legacyWithoutNumericSlot=3/);
+      assert.match(dryRunLine, /invalidNumericSlots=0/);
+      assert.equal(dryRunLine.includes('@ox.test'), false, 'Dry-run summary must never contain PII');
+      assert.equal(dryRunLine.includes('+92300'), false, 'Dry-run summary must never contain PII');
+
+      await step010.up();
+      assert.deepEqual(createdIndexNames, [
+        'couponId_1_userId_1_usageSlot_1',
+        'couponId_1_guestEmail_1_usageSlot_1',
+        'couponId_1_guestPhone_1_usageSlot_1',
+      ]);
+    } finally {
+      console.log = origLog;
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+    }
+  });
+
   // -------------------------------------------------------------------------
   // WORKSTREAM B: Transaction Retry Semantics & Wallet Balance Fail-Closed
   // -------------------------------------------------------------------------

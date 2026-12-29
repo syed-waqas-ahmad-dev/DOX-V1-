@@ -933,6 +933,7 @@ async function executeStep010(dryRun: boolean): Promise<void> {
     nullUserIdWithSlotCount,
     nullOrEmptyEmailWithSlotCount,
     nullOrEmptyPhoneWithSlotCount,
+    invalidNumericUsageSlotCount,
   ] = await Promise.all([
     CouponUsage.countDocuments({}),
     CouponUsage.countDocuments({
@@ -960,6 +961,18 @@ async function executeStep010(dryRun: boolean): Promise<void> {
         { guestPhone: { $type: 'string', $regex: /^\s*$/ } },
       ],
     } as unknown as CouponUsageCountFilter),
+    CouponUsage.countDocuments({
+      usageSlot: numericUsageSlotCondition,
+      $expr: {
+        $not: {
+          $and: [
+            { $gte: ['$usageSlot', 1] },
+            { $lt: ['$usageSlot', Infinity] },
+            { $eq: [{ $trunc: ['$usageSlot', 0] }, '$usageSlot'] },
+          ],
+        },
+      },
+    } as unknown as CouponUsageCountFilter),
   ]);
 
   if (nullUserIdWithSlotCount > 0) {
@@ -975,6 +988,11 @@ async function executeStep010(dryRun: boolean): Promise<void> {
   if (nullOrEmptyPhoneWithSlotCount > 0) {
     throw new Error(
       `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullOrEmptyPhoneWithSlotCount} record(s) with null/empty/non-string guestPhone and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (invalidNumericUsageSlotCount > 0) {
+    throw new Error(
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${invalidNumericUsageSlotCount} record(s) with invalid numeric usageSlot (must be a finite integer >= 1). Clean up manually before retrying; no documents or indexes were modified.`
     );
   }
 
@@ -1030,7 +1048,7 @@ async function executeStep010(dryRun: boolean): Promise<void> {
   if (dryRun) {
     const pendingNames = missingSpecs.map((s) => s.name);
     console.log(
-      `[dry-run][010] ${collectionName}: total=${totalCount}, legacyWithoutNumericSlot=${legacyWithoutSlotCount}, duplicates=0, nullOrEmptyIdentityAnomalies=0, existingTargetIndexes=${existingTargetNames.length > 0 ? existingTargetNames.join(', ') : 'none'}, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
+      `[dry-run][010] ${collectionName}: total=${totalCount}, legacyWithoutNumericSlot=${legacyWithoutSlotCount}, duplicates=0, nullOrEmptyIdentityAnomalies=0, invalidNumericSlots=0, existingTargetIndexes=${existingTargetNames.length > 0 ? existingTargetNames.join(', ') : 'none'}, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
     );
     return;
   }

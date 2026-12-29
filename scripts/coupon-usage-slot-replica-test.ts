@@ -1,0 +1,877 @@
+/**
+ * @file scripts/coupon-usage-slot-replica-test.ts
+ * @description Step 1 isolated real MongoDB replica-set integration test suite for
+ * Coupon usageSlot indexes, concurrency control, Option A guest identity, legacy
+ * compatibility, transaction rollback atomicity, and duplicate-key handling.
+ *
+ * SAFETY:
+ * - Strictly isolated: NEVER reads MONGODB_URI and NEVER connects to Atlas or remote hosts.
+ * - Fails closed before connecting unless mongodb-memory-server (MongoMemoryReplSet)
+ *   or an explicitly proven localhost replica-set URI (ISOLATED_TEST_MONGODB_URI) is available.
+ * - Zero `any`.
+ */
+
+import assert from 'node:assert/strict';
+import Module, { createRequire } from 'node:module';
+import mongoose, { Types } from 'mongoose';
+import {
+  CouponType,
+  PaymentMethod,
+  ProductBrand,
+  ProductCategory,
+  ProductSubCategory,
+  UserRole,
+} from '../types';
+import { Coupon } from '../models/Coupon';
+import { CouponUsage } from '../models/CouponUsage';
+import { Order } from '../models/Order';
+import { Product } from '../models/Product';
+import { RateLimit } from '../models/RateLimit';
+import { User } from '../models/User';
+import { resetTransactionTopologyCache } from '../lib/services/wallet.service';
+
+interface MongoMemoryReplSetLike {
+  getUri(): string;
+  stop(): Promise<boolean | void>;
+}
+
+interface MongoMemoryReplSetConstructorLike {
+  create(opts?: { replSet?: { count?: number; storageEngine?: 'wiredTiger' | 'ephemeralForTest' } }): Promise<MongoMemoryReplSetLike>;
+}
+
+interface MongoMemoryServerModuleLike {
+  MongoMemoryReplSet?: MongoMemoryReplSetConstructorLike;
+}
+
+interface HelloResultLike {
+  setName?: string;
+  isWritablePrimary?: boolean;
+  ismaster?: boolean;
+  hosts?: string[];
+  me?: string;
+  msg?: string;
+}
+
+interface BuildInfoResultLike {
+  version?: string;
+}
+
+interface MongoIndexInfoLike {
+  name?: string;
+  key?: Record<string, unknown>;
+  unique?: boolean;
+  partialFilterExpression?: Record<string, unknown>;
+}
+
+function getMongoErrorCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const candidate = err as { code?: unknown; cause?: { code?: unknown } };
+  if (typeof candidate.code === 'number') return candidate.code;
+  if (candidate.cause && typeof candidate.cause.code === 'number') return candidate.cause.code;
+  return undefined;
+}
+
+function isLocalHostAddress(hostPort: string): boolean {
+  const host = hostPort.split(':')[0]?.toLowerCase() ?? '';
+  return host === '127.0.0.1' || host === 'localhost';
+}
+
+function validateIsolatedLocalReplicaUri(rawUri: string): string {
+  const trimmed = rawUri.trim();
+  if (!trimmed) {
+    throw new Error('BLOCKED: Empty ISOLATED_TEST_MONGODB_URI.');
+  }
+  if (/mongodb\+srv:/i.test(trimmed) || /mongodb\.net/i.test(trimmed)) {
+    throw new Error('BLOCKED: Refusing SRV or Atlas (*.mongodb.net) URI for isolated testing.');
+  }
+  if (!/^mongodb:\/\/(?:127\.0\.0\.1|localhost):\d+(?:\/|$|\?)/i.test(trimmed)) {
+    throw new Error(
+      'BLOCKED: ISOLATED_TEST_MONGODB_URI must target localhost or 127.0.0.1 on an explicit port.'
+    );
+  }
+  if (trimmed.includes('@')) {
+    throw new Error('BLOCKED: Authenticated remote-style URIs are not accepted for isolated local RS tests.');
+  }
+  return trimmed;
+}
+
+async function acquireIsolatedReplicaSet(): Promise<{
+  uri: string;
+  source: 'mongodb-memory-server' | 'isolated-local-env';
+  cleanup: () => Promise<void>;
+}> {
+  const localRequire = createRequire(import.meta.url);
+  let loadedMms: MongoMemoryServerModuleLike | null = null;
+  try {
+    loadedMms = localRequire('mongodb-memory-server') as MongoMemoryServerModuleLike;
+  } catch {
+    loadedMms = null;
+  }
+
+  if (loadedMms?.MongoMemoryReplSet) {
+    const replSet = await loadedMms.MongoMemoryReplSet.create({
+      replSet: { count: 1, storageEngine: 'wiredTiger' },
+    });
+    const uri = replSet.getUri();
+    return {
+      uri,
+      source: 'mongodb-memory-server',
+      cleanup: async () => {
+        await replSet.stop();
+      },
+    };
+  }
+
+  const explicitLocalUri = process.env.ISOLATED_TEST_MONGODB_URI;
+  if (explicitLocalUri) {
+    const validated = validateIsolatedLocalReplicaUri(explicitLocalUri);
+    return {
+      uri: validated,
+      source: 'isolated-local-env',
+      cleanup: async () => undefined,
+    };
+  }
+
+  throw new Error(
+    'BLOCKED: No isolated ephemeral MongoDB replica set available. ' +
+      '`mongodb-memory-server` is not installed and no validated localhost `ISOLATED_TEST_MONGODB_URI` is present. ' +
+      'Refusing to connect to any non-isolated or production database.'
+  );
+}
+
+async function verifyConnectedReplicaSetIsIsolated(): Promise<{
+  version: string;
+  topology: string;
+  setName: string;
+}> {
+  const admin = mongoose.connection.db?.admin();
+  if (!admin) {
+    throw new Error('BLOCKED: Mongoose admin interface unavailable after connect.');
+  }
+  const hello = (await admin.command({ hello: 1 })) as HelloResultLike;
+  if (!hello.setName || (!hello.isWritablePrimary && !hello.ismaster)) {
+    throw new Error(
+      `BLOCKED: Connected MongoDB is not an active replica-set primary (setName=${String(hello.setName)}).`
+    );
+  }
+  const hosts = hello.hosts ?? (hello.me ? [hello.me] : []);
+  if (hosts.length === 0 || hosts.some((h) => !isLocalHostAddress(h))) {
+    throw new Error(
+      `BLOCKED: Replica-set members include non-localhost host(s): ${JSON.stringify(hosts)}.`
+    );
+  }
+  const buildInfo = (await admin.command({ buildInfo: 1 })) as BuildInfoResultLike;
+  return {
+    version: buildInfo.version ?? 'unknown',
+    topology: `ReplicaSet(${hello.setName})`,
+    setName: hello.setName,
+  };
+}
+
+let passed = 0;
+let failed = 0;
+
+async function runTest(name: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  } catch (err: unknown) {
+    failed++;
+    console.error(`  FAIL  ${name}`);
+    console.error(`        ${err instanceof Error ? err.stack || err.message : String(err)}`);
+  }
+}
+
+async function main(): Promise<void> {
+  console.log('=== Step 1: Coupon usageSlot Real MongoDB Replica-Set Integration Tests ===\n');
+
+  let envHandle: Awaited<ReturnType<typeof acquireIsolatedReplicaSet>>;
+  try {
+    envHandle = await acquireIsolatedReplicaSet();
+  } catch (err: unknown) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 2;
+    return;
+  }
+
+  let currentMockSession: {
+    user: { id: string; role: string; name: string; email: string; isEmailVerified: boolean };
+  } | null = null;
+  let requestCounter = 0;
+
+  const moduleRuntime = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const origLoad = moduleRuntime._load;
+  moduleRuntime._load = function patchedLoad(
+    request: string,
+    parent: unknown,
+    isMain: boolean
+  ): unknown {
+    if (request === 'server-only') {
+      return {};
+    }
+    if (request === 'next-auth') {
+      const actual = origLoad.call(this, request, parent, isMain) as Record<string, unknown>;
+      return { ...actual, getServerSession: async () => currentMockSession };
+    }
+    if (request === 'next/headers') {
+      return {
+        cookies: async () => ({ get: () => undefined }),
+        headers: async () => {
+          requestCounter += 1;
+          const octet = (requestCounter % 200) + 10;
+          return {
+            get: (key: string) => (key.toLowerCase() === 'x-forwarded-for' ? `10.10.0.${octet}` : null),
+          };
+        },
+      };
+    }
+    if (request === 'next/cache') {
+      return { revalidatePath: () => undefined, revalidateTag: () => undefined };
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  const savedNodeEnv = process.env.NODE_ENV;
+  const savedNextAuthSecret = process.env.NEXTAUTH_SECRET;
+  const mutableEnv = process.env as Record<string, string | undefined>;
+  mutableEnv.NODE_ENV = 'test';
+  mutableEnv.NEXTAUTH_SECRET = 'isolated-replset-test-secret-key-32-bytes';
+
+  try {
+    resetTransactionTopologyCache();
+    await mongoose.connect(envHandle.uri, {
+      dbName: 'ox_shoes_isolated_test',
+      maxPoolSize: 20,
+      serverSelectionTimeoutMS: 5000,
+    });
+
+    const clusterMeta = await verifyConnectedReplicaSetIsIsolated();
+    console.log(
+      `Connected isolated MongoDB: version=${clusterMeta.version}, topology=${clusterMeta.topology}, source=${envHandle.source}\n`
+    );
+
+    await Promise.all([
+      Coupon.createIndexes(),
+      CouponUsage.createIndexes(),
+      Product.createIndexes(),
+      Order.createIndexes(),
+      User.createIndexes(),
+      RateLimit.createIndexes(),
+    ]);
+
+    const orderActions = await import('../actions/order.actions');
+
+    const seedProduct = async (opts: { stock: number; skuSuffix: string; price?: number }) => {
+      return Product.create({
+        name: `OX Peshawari Test ${opts.skuSuffix}`,
+        nameUr: `ٹیسٹ چپل ${opts.skuSuffix}`,
+        slug: `ox-peshawari-test-${opts.skuSuffix.toLowerCase()}-${Date.now()}`,
+        sku: `OX-RS-${opts.skuSuffix}-${Date.now()}`,
+        price: opts.price ?? 4000,
+        originalPrice: 5000,
+        discount: 20,
+        category: ProductCategory.MEN,
+        subCategory: ProductSubCategory.PESHAWARI_CHAPPAL,
+        brand: ProductBrand.LOCAL,
+        sizes: ['42'],
+        colors: [{ name: 'Black', hex: '#000000' }],
+        variants: [],
+        stock: opts.stock,
+        reservedStock: 0,
+        lowStockThreshold: 2,
+        images: ['https://example.com/ox-test.jpg'],
+        description: 'Isolated replica-set integration test footwear.',
+        weight: 700,
+        isActive: true,
+        isDeleted: false,
+      });
+    };
+
+    const seedCoupon = async (opts: {
+      codePrefix: string;
+      usageLimit: number;
+      perUserLimit: number;
+    }) => {
+      return Coupon.create({
+        code: `${opts.codePrefix}${Date.now().toString().slice(-6)}`.toUpperCase(),
+        type: CouponType.FIXED,
+        value: 500,
+        minOrderAmount: 1000,
+        maxDiscountAmount: 500,
+        usageLimit: opts.usageLimit,
+        usedCount: 0,
+        perUserLimit: opts.perUserLimit,
+        applicableCategories: [],
+        applicableBrands: [],
+        isFirstOrderOnly: false,
+        startsAt: new Date(Date.now() - 60_000),
+        expiresAt: new Date(Date.now() + 86_400_000),
+        isActive: true,
+      });
+    };
+
+    const makeOrderInput = (params: {
+      productId: string;
+      couponCode?: string;
+      userId?: string;
+      guestEmail?: string;
+      guestPhone?: string;
+      shippingPhone: string;
+      idempotencyKey?: string;
+      extraItems?: Array<{ productId: string; quantity: number }>;
+    }) => ({
+      ...(params.userId ? { userId: params.userId } : {}),
+      items: [
+        { productId: params.productId, quantity: 1, size: 'Standard', color: 'Standard' },
+        ...(params.extraItems ?? []).map((item) => ({
+          productId: item.productId,
+          quantity: item.quantity,
+          size: 'Standard',
+          color: 'Standard',
+        })),
+      ],
+      checkoutData: {
+        paymentMethod: PaymentMethod.COD,
+        ...(params.couponCode ? { couponCode: params.couponCode } : {}),
+        ...(params.guestEmail ? { guestEmail: params.guestEmail } : {}),
+        ...(params.guestPhone ? { guestPhone: params.guestPhone } : {}),
+        ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+        shippingAddress: {
+          fullName: 'Replica Test Buyer',
+          phone: params.shippingPhone,
+          address: 'Khar Main Bazaar',
+          street: 'Khar Main Bazaar',
+          city: 'Bajaur',
+          postalCode: '18500',
+        },
+      },
+    });
+
+    // -----------------------------------------------------------------------
+    // B. Three partial unique usageSlot indexes
+    // -----------------------------------------------------------------------
+    await runTest('B1: Real MongoDB creates all 3 usageSlot partial unique indexes on CouponUsage', async () => {
+      const indexes = (await CouponUsage.collection.indexes()) as MongoIndexInfoLike[];
+      const findSlotIdx = (field: 'userId' | 'guestEmail' | 'guestPhone') =>
+        indexes.find(
+          (idx) =>
+            idx.unique === true &&
+            idx.key?.couponId === 1 &&
+            idx.key?.[field] === 1 &&
+            idx.key?.usageSlot === 1
+        );
+
+      const userIdx = findSlotIdx('userId');
+      const emailIdx = findSlotIdx('guestEmail');
+      const phoneIdx = findSlotIdx('guestPhone');
+
+      assert.ok(userIdx, 'Missing DB index { couponId: 1, userId: 1, usageSlot: 1 }');
+      assert.deepEqual(userIdx.partialFilterExpression, {
+        userId: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+
+      assert.ok(emailIdx, 'Missing DB index { couponId: 1, guestEmail: 1, usageSlot: 1 }');
+      assert.deepEqual(emailIdx.partialFilterExpression, {
+        guestEmail: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+
+      assert.ok(phoneIdx, 'Missing DB index { couponId: 1, guestPhone: 1, usageSlot: 1 }');
+      assert.deepEqual(phoneIdx.partialFilterExpression, {
+        guestPhone: { $exists: true },
+        usageSlot: { $type: 'number' },
+      });
+    });
+
+    await runTest('B2: Duplicate usageSlot fails with E11000 across userId, guestEmail, and guestPhone while distinct slots succeed', async () => {
+      const couponId = new Types.ObjectId();
+      const userId = new Types.ObjectId();
+      const email = `slot-idx-${Date.now()}@ox.test`;
+      const phone = `+92300${String(Date.now()).slice(-7)}`;
+
+      await CouponUsage.create({
+        couponId,
+        userId,
+        orderId: new Types.ObjectId(),
+        usageSlot: 1,
+        discountApplied: 500,
+      });
+      await assert.rejects(
+        () =>
+          CouponUsage.create({
+            couponId,
+            userId,
+            orderId: new Types.ObjectId(),
+            usageSlot: 1,
+            discountApplied: 500,
+          }),
+        (err: unknown) => getMongoErrorCode(err) === 11000
+      );
+      await CouponUsage.create({
+        couponId,
+        userId,
+        orderId: new Types.ObjectId(),
+        usageSlot: 2,
+        discountApplied: 500,
+      });
+
+      await CouponUsage.create({
+        couponId,
+        guestEmail: email,
+        orderId: new Types.ObjectId(),
+        usageSlot: 1,
+        discountApplied: 500,
+      });
+      await assert.rejects(
+        () =>
+          CouponUsage.create({
+            couponId,
+            guestEmail: email,
+            orderId: new Types.ObjectId(),
+            usageSlot: 1,
+            discountApplied: 500,
+          }),
+        (err: unknown) => getMongoErrorCode(err) === 11000
+      );
+
+      await CouponUsage.create({
+        couponId,
+        guestPhone: phone,
+        orderId: new Types.ObjectId(),
+        usageSlot: 1,
+        discountApplied: 500,
+      });
+      await assert.rejects(
+        () =>
+          CouponUsage.create({
+            couponId,
+            guestPhone: phone,
+            orderId: new Types.ObjectId(),
+            usageSlot: 1,
+            discountApplied: 500,
+          }),
+        (err: unknown) => getMongoErrorCode(err) === 11000
+      );
+    });
+
+    // -----------------------------------------------------------------------
+    // A. Concurrent coupon usage
+    // -----------------------------------------------------------------------
+    await runTest('A1: 5 concurrent checkouts for same registered user with perUserLimit=1 allow only 1 order & slot=1', async () => {
+      const product = await seedProduct({ stock: 20, skuSuffix: 'A1' });
+      const coupon = await seedCoupon({ codePrefix: 'RSA1', usageLimit: 20, perUserLimit: 1 });
+      const userId = new Types.ObjectId().toHexString();
+      currentMockSession = {
+        user: { id: userId, role: UserRole.CUSTOMER, name: 'RS User A1', email: 'rsa1@ox.test', isEmailVerified: true },
+      };
+
+      try {
+        const results = await Promise.all(
+          Array.from({ length: 5 }, (_, idx) =>
+            orderActions.createOrder(
+              makeOrderInput({
+                productId: product._id.toHexString(),
+                couponCode: coupon.code,
+                userId,
+                shippingPhone: '+923001110101',
+                idempotencyKey: `rs-a1-${Date.now()}-${idx}`,
+              })
+            )
+          )
+        );
+        const successes = results.filter((r) => r.success);
+        const failures = results.filter((r) => !r.success);
+        assert.equal(successes.length, 1);
+        assert.equal(failures.length, 4);
+
+        const refreshedCoupon = await Coupon.findById(coupon._id).lean();
+        const usages = await CouponUsage.find({ couponId: coupon._id }).lean();
+        const orders = await Order.find({ couponCode: coupon.code }).lean();
+        const refreshedProduct = await Product.findById(product._id).lean();
+
+        assert.equal(refreshedCoupon?.usedCount, 1);
+        assert.equal(usages.length, 1);
+        assert.equal(usages[0]?.usageSlot, 1);
+        assert.equal(orders.length, 1);
+        assert.equal(refreshedProduct?.stock, 19);
+      } finally {
+        currentMockSession = null;
+      }
+    });
+
+    await runTest('A2: 5 concurrent checkouts for same registered user with perUserLimit=2 allow exactly 2 orders (slots 1,2)', async () => {
+      const product = await seedProduct({ stock: 20, skuSuffix: 'A2' });
+      const coupon = await seedCoupon({ codePrefix: 'RSA2', usageLimit: 20, perUserLimit: 2 });
+      const userId = new Types.ObjectId().toHexString();
+      currentMockSession = {
+        user: { id: userId, role: UserRole.CUSTOMER, name: 'RS User A2', email: 'rsa2@ox.test', isEmailVerified: true },
+      };
+
+      try {
+        const results = await Promise.all(
+          Array.from({ length: 5 }, (_, idx) =>
+            orderActions.createOrder(
+              makeOrderInput({
+                productId: product._id.toHexString(),
+                couponCode: coupon.code,
+                userId,
+                shippingPhone: '+923001110201',
+                idempotencyKey: `rs-a2-${Date.now()}-${idx}`,
+              })
+            )
+          )
+        );
+        assert.equal(results.filter((r) => r.success).length, 2);
+        assert.equal(results.filter((r) => !r.success).length, 3);
+
+        const usages = await CouponUsage.find({ couponId: coupon._id }).lean();
+        assert.equal(usages.length, 2);
+        assert.deepEqual(
+          usages.map((u) => u.usageSlot).sort((a, b) => Number(a) - Number(b)),
+          [1, 2]
+        );
+        const refreshedCoupon = await Coupon.findById(coupon._id).lean();
+        assert.equal(refreshedCoupon?.usedCount, 2);
+      } finally {
+        currentMockSession = null;
+      }
+    });
+
+    await runTest('A3: Concurrent guest checkouts with overlapping Option A email/phone graph enforce perUserLimit=1', async () => {
+      await RateLimit.deleteMany({});
+      const product = await seedProduct({ stock: 20, skuSuffix: 'A3' });
+      const coupon = await seedCoupon({ codePrefix: 'RSA3', usageLimit: 20, perUserLimit: 1 });
+      currentMockSession = null;
+
+      const results = await Promise.all([
+        orderActions.createOrder(
+          makeOrderInput({
+            productId: product._id.toHexString(),
+            couponCode: coupon.code,
+            guestEmail: 'graph-a@ox.test',
+            guestPhone: '+923007770001',
+            shippingPhone: '+923007770001',
+            idempotencyKey: `rs-a3-1-${Date.now()}`,
+          })
+        ),
+        orderActions.createOrder(
+          makeOrderInput({
+            productId: product._id.toHexString(),
+            couponCode: coupon.code,
+            guestEmail: 'graph-a@ox.test',
+            guestPhone: '+923007770002',
+            shippingPhone: '+923007770002',
+            idempotencyKey: `rs-a3-2-${Date.now()}`,
+          })
+        ),
+        orderActions.createOrder(
+          makeOrderInput({
+            productId: product._id.toHexString(),
+            couponCode: coupon.code,
+            guestEmail: 'graph-b@ox.test',
+            guestPhone: '0300-7770001',
+            shippingPhone: '+923007770001',
+            idempotencyKey: `rs-a3-3-${Date.now()}`,
+          })
+        ),
+      ]);
+
+      assert.equal(results.filter((r) => r.success).length, 1);
+      const usages = await CouponUsage.find({ couponId: coupon._id }).lean();
+      assert.equal(usages.length, 1);
+      const refreshedCoupon = await Coupon.findById(coupon._id).lean();
+      assert.equal(refreshedCoupon?.usedCount, 1);
+    });
+
+    await runTest('A4: 6 concurrent checkouts across distinct guests enforce tight global usageLimit=2', async () => {
+      await RateLimit.deleteMany({});
+      const product = await seedProduct({ stock: 20, skuSuffix: 'A4' });
+      const coupon = await seedCoupon({ codePrefix: 'RSA4', usageLimit: 2, perUserLimit: 1 });
+      currentMockSession = null;
+
+      const results = await Promise.all(
+        Array.from({ length: 6 }, (_, idx) =>
+          orderActions.createOrder(
+            makeOrderInput({
+              productId: product._id.toHexString(),
+              couponCode: coupon.code,
+              guestEmail: `distinct-${idx}-${Date.now()}@ox.test`,
+              guestPhone: `+92301555010${idx}`,
+              shippingPhone: `+92301555010${idx}`,
+              idempotencyKey: `rs-a4-${Date.now()}-${idx}`,
+            })
+          )
+        )
+      );
+
+      assert.equal(results.filter((r) => r.success).length, 2);
+      assert.equal(results.filter((r) => !r.success).length, 4);
+      const refreshedCoupon = await Coupon.findById(coupon._id).lean();
+      assert.equal(refreshedCoupon?.usedCount, 2);
+      const usages = await CouponUsage.find({ couponId: coupon._id }).lean();
+      assert.equal(usages.length, 2);
+    });
+
+    // -----------------------------------------------------------------------
+    // C. Legacy compatibility
+    // -----------------------------------------------------------------------
+    await runTest('C1: Legacy CouponUsage docs without usageSlot coexist safely and count toward perUserLimit + transitive Option A', async () => {
+      await RateLimit.deleteMany({});
+      const product = await seedProduct({ stock: 20, skuSuffix: 'C1' });
+      const coupon = await seedCoupon({ codePrefix: 'RSC1', usageLimit: 20, perUserLimit: 2 });
+
+      const userId = new Types.ObjectId();
+      await CouponUsage.create({
+        couponId: coupon._id,
+        userId,
+        orderId: new Types.ObjectId(),
+        discountApplied: 500,
+      });
+      await CouponUsage.create({
+        couponId: coupon._id,
+        userId,
+        orderId: new Types.ObjectId(),
+        discountApplied: 500,
+      });
+
+      const legacyCount = await CouponUsage.countDocuments({ couponId: coupon._id, userId });
+      assert.equal(legacyCount, 2, 'Multiple legacy docs without usageSlot must coexist without E11000');
+
+      const regUser = new Types.ObjectId();
+      await CouponUsage.create({
+        couponId: coupon._id,
+        userId: regUser,
+        orderId: new Types.ObjectId(),
+        discountApplied: 500,
+      });
+
+      currentMockSession = {
+        user: {
+          id: regUser.toHexString(),
+          role: UserRole.CUSTOMER,
+          name: 'Legacy Reg User',
+          email: 'legacy-reg@ox.test',
+          isEmailVerified: true,
+        },
+      };
+
+      const secondReg = await orderActions.createOrder(
+        makeOrderInput({
+          productId: product._id.toHexString(),
+          couponCode: coupon.code,
+          userId: regUser.toHexString(),
+          shippingPhone: '+923009990001',
+          idempotencyKey: `rs-c1-reg-2-${Date.now()}`,
+        })
+      );
+      assert.equal(secondReg.success, true);
+
+      const thirdReg = await orderActions.createOrder(
+        makeOrderInput({
+          productId: product._id.toHexString(),
+          couponCode: coupon.code,
+          userId: regUser.toHexString(),
+          shippingPhone: '+923009990001',
+          idempotencyKey: `rs-c1-reg-3-${Date.now()}`,
+        })
+      );
+      assert.equal(thirdReg.success, false);
+
+      currentMockSession = null;
+
+      await CouponUsage.create({
+        couponId: coupon._id,
+        guestEmail: 'legacy-guest@ox.test',
+        guestPhone: '03008887766',
+        orderId: new Types.ObjectId(),
+        discountApplied: 500,
+      });
+
+      const guestUse2 = await orderActions.createOrder(
+        makeOrderInput({
+          productId: product._id.toHexString(),
+          couponCode: coupon.code,
+          guestEmail: 'legacy-guest@ox.test',
+          guestPhone: '+923008887799',
+          shippingPhone: '+923008887799',
+          idempotencyKey: `rs-c1-guest-2-${Date.now()}`,
+        })
+      );
+      assert.equal(guestUse2.success, true);
+
+      const guestUse3 = await orderActions.createOrder(
+        makeOrderInput({
+          productId: product._id.toHexString(),
+          couponCode: coupon.code,
+          guestEmail: 'rotated-guest@ox.test',
+          guestPhone: '+923008887766',
+          shippingPhone: '+923008887766',
+          idempotencyKey: `rs-c1-guest-3-${Date.now()}`,
+        })
+      );
+      assert.equal(guestUse3.success, false);
+    });
+
+    // -----------------------------------------------------------------------
+    // D. Transaction rollback
+    // -----------------------------------------------------------------------
+    await runTest('D1: Mid-transaction failure rolls back Coupon.usedCount, first product stock, Order, and CouponUsage atomically', async () => {
+      await RateLimit.deleteMany({});
+      const inStockProduct = await seedProduct({ stock: 5, skuSuffix: 'D1OK' });
+      const zeroStockProduct = await seedProduct({ stock: 0, skuSuffix: 'D1OOS' });
+      const coupon = await seedCoupon({ codePrefix: 'RSD1', usageLimit: 5, perUserLimit: 1 });
+      const userId = new Types.ObjectId().toHexString();
+      currentMockSession = {
+        user: { id: userId, role: UserRole.CUSTOMER, name: 'RS User D1', email: 'rsd1@ox.test', isEmailVerified: true },
+      };
+
+      try {
+        const failedRes = await orderActions.createOrder(
+          makeOrderInput({
+            productId: inStockProduct._id.toHexString(),
+            extraItems: [{ productId: zeroStockProduct._id.toHexString(), quantity: 1 }],
+            couponCode: coupon.code,
+            userId,
+            shippingPhone: '+923006660001',
+            idempotencyKey: `rs-d1-fail-${Date.now()}`,
+          })
+        );
+        assert.equal(failedRes.success, false);
+
+        const couponAfterFail = await Coupon.findById(coupon._id).lean();
+        const productAfterFail = await Product.findById(inStockProduct._id).lean();
+        const ordersAfterFail = await Order.find({ couponCode: coupon.code }).lean();
+        const usagesAfterFail = await CouponUsage.find({ couponId: coupon._id }).lean();
+
+        assert.equal(couponAfterFail?.usedCount, 0);
+        assert.equal(productAfterFail?.stock, 5);
+        assert.equal(ordersAfterFail.length, 0);
+        assert.equal(usagesAfterFail.length, 0);
+
+        const successRes = await orderActions.createOrder(
+          makeOrderInput({
+            productId: inStockProduct._id.toHexString(),
+            couponCode: coupon.code,
+            userId,
+            shippingPhone: '+923006660001',
+            idempotencyKey: `rs-d1-ok-${Date.now()}`,
+          })
+        );
+        assert.equal(successRes.success, true);
+
+        const couponAfterOk = await Coupon.findById(coupon._id).lean();
+        const productAfterOk = await Product.findById(inStockProduct._id).lean();
+        const usagesAfterOk = await CouponUsage.find({ couponId: coupon._id }).lean();
+        assert.equal(couponAfterOk?.usedCount, 1);
+        assert.equal(productAfterOk?.stock, 4);
+        assert.equal(usagesAfterOk.length, 1);
+      } finally {
+        currentMockSession = null;
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // E. Duplicate-key concurrency
+    // -----------------------------------------------------------------------
+    await runTest('E1: Simultaneous duplicate-click checkout with shared idempotencyKey converges cleanly to 1 Order & 1 CouponUsage', async () => {
+      await RateLimit.deleteMany({});
+      const product = await seedProduct({ stock: 10, skuSuffix: 'E1' });
+      const coupon = await seedCoupon({ codePrefix: 'RSE1', usageLimit: 10, perUserLimit: 1 });
+      const userId = new Types.ObjectId().toHexString();
+      currentMockSession = {
+        user: { id: userId, role: UserRole.CUSTOMER, name: 'RS User E1', email: 'rse1@ox.test', isEmailVerified: true },
+      };
+
+      try {
+        const sharedKey = `rs-e1-idem-${Date.now()}`;
+        const results = await Promise.all([
+          orderActions.createOrder(
+            makeOrderInput({
+              productId: product._id.toHexString(),
+              couponCode: coupon.code,
+              userId,
+              shippingPhone: '+923005551101',
+              idempotencyKey: sharedKey,
+            })
+          ),
+          orderActions.createOrder(
+            makeOrderInput({
+              productId: product._id.toHexString(),
+              couponCode: coupon.code,
+              userId,
+              shippingPhone: '+923005551101',
+              idempotencyKey: sharedKey,
+            })
+          ),
+        ]);
+
+        assert.equal(results[0].success, true);
+        assert.equal(results[1].success, true);
+        if (results[0].success && results[1].success) {
+          assert.equal(String(results[0].data.order._id), String(results[1].data.order._id));
+        }
+        const orders = await Order.find({ idempotencyKey: sharedKey }).lean();
+        const usages = await CouponUsage.find({ couponId: coupon._id }).lean();
+        const refreshedCoupon = await Coupon.findById(coupon._id).lean();
+        assert.equal(orders.length, 1);
+        assert.equal(usages.length, 1);
+        assert.equal(refreshedCoupon?.usedCount, 1);
+      } finally {
+        currentMockSession = null;
+      }
+    });
+
+    await runTest('E2: Concurrent raw inserts for same (couponId, userId, usageSlot=1) allow exactly 1 insert and reject others with E11000', async () => {
+      const couponId = new Types.ObjectId();
+      const userId = new Types.ObjectId();
+
+      const writes = await Promise.allSettled(
+        Array.from({ length: 4 }, () =>
+          CouponUsage.create({
+            couponId,
+            userId,
+            orderId: new Types.ObjectId(),
+            usageSlot: 1,
+            discountApplied: 500,
+          })
+        )
+      );
+
+      const fulfilled = writes.filter((w) => w.status === 'fulfilled');
+      const rejected = writes.filter(
+        (w): w is PromiseRejectedResult => w.status === 'rejected'
+      );
+      assert.equal(fulfilled.length, 1);
+      assert.equal(rejected.length, 3);
+      for (const r of rejected) {
+        assert.equal(getMongoErrorCode(r.reason), 11000);
+      }
+    });
+
+    console.log(`\nReal RS Summary: ${passed} passed, ${failed} failed.`);
+    if (failed > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    moduleRuntime._load = origLoad;
+    if (savedNodeEnv === undefined) delete mutableEnv.NODE_ENV;
+    else mutableEnv.NODE_ENV = savedNodeEnv;
+    if (savedNextAuthSecret === undefined) delete mutableEnv.NEXTAUTH_SECRET;
+    else mutableEnv.NEXTAUTH_SECRET = savedNextAuthSecret;
+
+    if (mongoose.connection.readyState !== 0) {
+      await mongoose.disconnect();
+    }
+    resetTransactionTopologyCache();
+    await envHandle.cleanup();
+  }
+}
+
+main().catch((err: unknown) => {
+  console.error('Unhandled replica-set test runner error:', err);
+  process.exit(1);
+});

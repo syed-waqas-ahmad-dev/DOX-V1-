@@ -934,6 +934,7 @@ async function executeStep010(dryRun: boolean): Promise<void> {
     nullOrEmptyEmailWithSlotCount,
     nullOrEmptyPhoneWithSlotCount,
     invalidNumericUsageSlotCount,
+    missingAllIdentitiesWithSlotCount,
   ] = await Promise.all([
     CouponUsage.countDocuments({}),
     CouponUsage.countDocuments({
@@ -945,21 +946,30 @@ async function executeStep010(dryRun: boolean): Promise<void> {
     } as unknown as CouponUsageCountFilter),
     CouponUsage.countDocuments({
       usageSlot: numericUsageSlotCondition,
-      userId: { $exists: true, $not: { $type: 'objectId' } },
+      userId: { $exists: true },
+      $expr: { $ne: [{ $type: '$userId' }, 'objectId'] },
     } as unknown as CouponUsageCountFilter),
     CouponUsage.countDocuments({
       usageSlot: numericUsageSlotCondition,
-      $or: [
-        { guestEmail: { $exists: true, $not: { $type: 'string' } } },
-        { guestEmail: { $type: 'string', $regex: /^\s*$/ } },
-      ],
+      guestEmail: { $exists: true },
+      $expr: {
+        $cond: {
+          if: { $eq: [{ $type: '$guestEmail' }, 'string'] },
+          then: { $regexMatch: { input: '$guestEmail', regex: /^\s*$/ } },
+          else: true,
+        },
+      },
     } as unknown as CouponUsageCountFilter),
     CouponUsage.countDocuments({
       usageSlot: numericUsageSlotCondition,
-      $or: [
-        { guestPhone: { $exists: true, $not: { $type: 'string' } } },
-        { guestPhone: { $type: 'string', $regex: /^\s*$/ } },
-      ],
+      guestPhone: { $exists: true },
+      $expr: {
+        $cond: {
+          if: { $eq: [{ $type: '$guestPhone' }, 'string'] },
+          then: { $regexMatch: { input: '$guestPhone', regex: /^\s*$/ } },
+          else: true,
+        },
+      },
     } as unknown as CouponUsageCountFilter),
     CouponUsage.countDocuments({
       usageSlot: numericUsageSlotCondition,
@@ -979,26 +989,37 @@ async function executeStep010(dryRun: boolean): Promise<void> {
         },
       },
     } as unknown as CouponUsageCountFilter),
+    CouponUsage.countDocuments({
+      usageSlot: numericUsageSlotCondition,
+      userId: { $exists: false },
+      guestEmail: { $exists: false },
+      guestPhone: { $exists: false },
+    } as unknown as CouponUsageCountFilter),
   ]);
 
   if (nullUserIdWithSlotCount > 0) {
     throw new Error(
-      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullUserIdWithSlotCount} record(s) with null/non-ObjectId userId and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullUserIdWithSlotCount} record(s) with non-scalar/null/non-ObjectId userId and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
     );
   }
   if (nullOrEmptyEmailWithSlotCount > 0) {
     throw new Error(
-      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullOrEmptyEmailWithSlotCount} record(s) with null/empty/non-string guestEmail and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullOrEmptyEmailWithSlotCount} record(s) with null/empty/non-string/array guestEmail and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
     );
   }
   if (nullOrEmptyPhoneWithSlotCount > 0) {
     throw new Error(
-      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullOrEmptyPhoneWithSlotCount} record(s) with null/empty/non-string guestPhone and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullOrEmptyPhoneWithSlotCount} record(s) with null/empty/non-string/array guestPhone and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
     );
   }
   if (invalidNumericUsageSlotCount > 0) {
     throw new Error(
       `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${invalidNumericUsageSlotCount} record(s) with invalid numeric usageSlot (must be a scalar finite integer >= 1). Clean up manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (missingAllIdentitiesWithSlotCount > 0) {
+    throw new Error(
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${missingAllIdentitiesWithSlotCount} record(s) with numeric usageSlot and no valid identity (at least one of scalar userId, guestEmail, or guestPhone is required). Clean up manually before retrying; no documents or indexes were modified.`
     );
   }
 
@@ -1054,7 +1075,7 @@ async function executeStep010(dryRun: boolean): Promise<void> {
   if (dryRun) {
     const pendingNames = missingSpecs.map((s) => s.name);
     console.log(
-      `[dry-run][010] ${collectionName}: total=${totalCount}, legacyWithoutNumericSlot=${legacyWithoutSlotCount}, duplicates=0, nullOrEmptyIdentityAnomalies=0, invalidNumericSlots=0, existingTargetIndexes=${existingTargetNames.length > 0 ? existingTargetNames.join(', ') : 'none'}, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
+      `[dry-run][010] ${collectionName}: total=${totalCount}, legacyWithoutNumericSlot=${legacyWithoutSlotCount}, duplicates=0, nullOrEmptyIdentityAnomalies=0, invalidNumericSlots=0, missingIdentityWithSlot=0, existingTargetIndexes=${existingTargetNames.length > 0 ? existingTargetNames.join(', ') : 'none'}, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
     );
     return;
   }

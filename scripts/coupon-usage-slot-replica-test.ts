@@ -29,6 +29,7 @@ import { Product } from '../models/Product';
 import { RateLimit } from '../models/RateLimit';
 import { User } from '../models/User';
 import { resetTransactionTopologyCache } from '../lib/services/wallet.service';
+import { migrationRegistry } from '../lib/db/migrate';
 
 interface MongoMemoryReplSetLike {
   getUri(): string;
@@ -850,6 +851,137 @@ async function main(): Promise<void> {
       for (const r of rejected) {
         assert.equal(getMongoErrorCode(r.reason), 11000);
       }
+    });
+
+    // -----------------------------------------------------------------------
+    // F. Step 010 Real MongoDB Preflight Identity & Legacy Safety Tests
+    // -----------------------------------------------------------------------
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes');
+    assert.ok(step010, 'Missing step 010_create_coupon_usage_slot_indexes');
+
+    const resetRawCouponUsageCollection = async (docs: Array<Record<string, unknown>>) => {
+      const col = CouponUsage.collection;
+      await col.drop().catch(() => {});
+      await mongoose.connection.db!.createCollection(col.collectionName);
+      if (docs.length > 0) {
+        await col.insertMany(docs);
+      }
+    };
+
+    const assertStep010FailsClosedBeforeIndexCreation = async (
+      docs: Array<Record<string, unknown>>,
+      expectedErrPattern: RegExp,
+      forbiddenPii: string[] = []
+    ) => {
+      await resetRawCouponUsageCollection(docs);
+      assert.equal((await CouponUsage.collection.indexes()).length, 1, 'Expected only _id_ before preflight');
+
+      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+        await assert.rejects(exec, (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, expectedErrPattern);
+          for (const pii of forbiddenPii) {
+            assert.equal(err.message.includes(pii), false, `Error leaked PII: ${pii}`);
+          }
+          return true;
+        });
+        assert.equal(
+          (await CouponUsage.collection.indexes()).length,
+          1,
+          'No indexes may be created after preflight failure'
+        );
+      }
+    };
+
+    await runTest('F1: Real MongoDB Step 010 rejects array, mixed-type array, and invalid scalar userId before createIndex', async () => {
+      const couponId = new Types.ObjectId();
+      const validUserId = new Types.ObjectId();
+
+      // Array-valued & mixed-type userId
+      await assertStep010FailsClosedBeforeIndexCreation(
+        [
+          { couponId, orderId: new Types.ObjectId(), userId: [validUserId], usageSlot: 1, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), userId: [validUserId, null], usageSlot: 2, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), userId: [validUserId, 'bad'], usageSlot: 3, discountApplied: 100 },
+        ],
+        /found 3 record\(s\) with non-scalar\/null\/non-ObjectId userId/i
+      );
+
+      // Invalid scalar userId (null, string, number, object)
+      await assertStep010FailsClosedBeforeIndexCreation(
+        [
+          { couponId, orderId: new Types.ObjectId(), userId: null, usageSlot: 1, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), userId: validUserId.toHexString(), usageSlot: 2, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), userId: 12345, usageSlot: 3, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), userId: { nested: true }, usageSlot: 4, discountApplied: 100 },
+        ],
+        /found 4 record\(s\) with non-scalar\/null\/non-ObjectId userId/i
+      );
+    });
+
+    await runTest('F2: Real MongoDB Step 010 rejects array, mixed-type, null, non-string, empty, and whitespace guestEmail/guestPhone without PII leaks', async () => {
+      const couponId = new Types.ObjectId();
+      const secretEmail = 'rs-hidden-email@ox.test';
+      const secretPhone = '+923007778899';
+
+      await assertStep010FailsClosedBeforeIndexCreation(
+        [
+          { couponId, orderId: new Types.ObjectId(), guestEmail: [secretEmail], usageSlot: 1, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestEmail: [secretEmail, null], usageSlot: 2, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestEmail: null, usageSlot: 3, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestEmail: 999, usageSlot: 4, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestEmail: '', usageSlot: 5, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestEmail: '   \t\n ', usageSlot: 6, discountApplied: 100 },
+        ],
+        /found 6 record\(s\) with null\/empty\/non-string\/array guestEmail/i,
+        [secretEmail]
+      );
+
+      await assertStep010FailsClosedBeforeIndexCreation(
+        [
+          { couponId, orderId: new Types.ObjectId(), guestPhone: [secretPhone], usageSlot: 1, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestPhone: [secretPhone, 123], usageSlot: 2, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestPhone: null, usageSlot: 3, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestPhone: false, usageSlot: 4, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestPhone: '', usageSlot: 5, discountApplied: 100 },
+          { couponId, orderId: new Types.ObjectId(), guestPhone: '  \t ', usageSlot: 6, discountApplied: 100 },
+        ],
+        /found 6 record\(s\) with null\/empty\/non-string\/array guestPhone/i,
+        [secretPhone]
+      );
+
+      // All three identities missing on numeric usageSlot record
+      await assertStep010FailsClosedBeforeIndexCreation(
+        [{ couponId, orderId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 }],
+        /found 1 record\(s\) with numeric usageSlot and no valid identity/i
+      );
+    });
+
+    await runTest('F3: Real MongoDB Step 010 accepts valid user/email/phone identities and legacy non-numeric docs and creates exact 3 indexes', async () => {
+      const couponId = new Types.ObjectId();
+      await resetRawCouponUsageCollection([
+        // Valid positive integer usageSlots with valid scalar identities
+        { couponId, orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+        { couponId, orderId: new Types.ObjectId(), guestEmail: 'rs-valid-guest@ox.test', usageSlot: 1, discountApplied: 100 },
+        { couponId, orderId: new Types.ObjectId(), guestPhone: '+923001112233', usageSlot: 2, discountApplied: 100 },
+        // Historical records without numeric usageSlot (preserved even when identities are missing/null/empty)
+        { couponId, orderId: new Types.ObjectId(), discountApplied: 100 },
+        { couponId, orderId: new Types.ObjectId(), usageSlot: null, guestEmail: null, discountApplied: 100 },
+        { couponId, orderId: new Types.ObjectId(), usageSlot: 'legacy-slot', guestPhone: '', discountApplied: 100 },
+      ]);
+
+      await step010.dryRun!();
+      assert.equal((await CouponUsage.collection.indexes()).length, 1, 'dryRun must create zero indexes');
+
+      await step010.up();
+      const indexes = (await CouponUsage.collection.indexes()) as MongoIndexInfoLike[];
+      assert.equal(indexes.length, 4, 'up() must create only the 3 usageSlot partial unique indexes');
+      const createdNames = indexes.map((i) => i.name).filter((n) => n !== '_id_').sort();
+      assert.deepEqual(createdNames, [
+        'couponId_1_guestEmail_1_usageSlot_1',
+        'couponId_1_guestPhone_1_usageSlot_1',
+        'couponId_1_userId_1_usageSlot_1',
+      ]);
     });
 
     console.log(`\nReal RS Summary: ${passed} passed, ${failed} failed.`);

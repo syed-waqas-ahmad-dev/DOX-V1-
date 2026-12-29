@@ -449,7 +449,7 @@ async function run(): Promise<void> {
         countCall++;
         return countCall === 4 ? 2 : 0; // null/empty guestEmail with numeric usageSlot
       }) as unknown as typeof CouponUsage.countDocuments;
-      await assert.rejects(() => step010.up(), /null\/empty\/non-string guestEmail/i);
+      await assert.rejects(() => step010.up(), /null\/empty\/non-string\/array guestEmail/i);
       assert.equal(createCalled, false);
 
       // 3. Duplicate group preflight rejection (verify zero email/phone leaked)
@@ -584,24 +584,29 @@ async function run(): Promise<void> {
     ): boolean => {
       const slot = doc.usageSlot;
       const isMqlNumber = matchesMqlTypeNumber(slot);
-      if ('$expr' in filter) {
-        return evaluateInvalidNumericExpr(slot);
-      }
       if (Object.keys(filter).length === 0) return true;
       if (Array.isArray(filter.$or) && !('usageSlot' in filter)) {
         return !isMqlNumber; // legacyWithoutSlotCount
       }
-      if ('userId' in filter) {
-        return isMqlNumber && 'userId' in doc && typeof doc.userId !== 'object';
+      if ('userId' in filter && 'guestEmail' in filter && 'guestPhone' in filter) {
+        return (
+          isMqlNumber &&
+          !('userId' in doc) &&
+          !('guestEmail' in doc) &&
+          !('guestPhone' in doc)
+        );
       }
-      if (Array.isArray(filter.$or)) {
-        const hasEmail = filter.$or.some((clause) => 'guestEmail' in (clause as Record<string, unknown>));
-        if (hasEmail) {
-          if (!isMqlNumber || !('guestEmail' in doc)) return false;
-          return typeof doc.guestEmail !== 'string' || doc.guestEmail.trim() === '';
-        }
-        if (!isMqlNumber || !('guestPhone' in doc)) return false;
-        return typeof doc.guestPhone !== 'string' || doc.guestPhone.trim() === '';
+      if ('userId' in filter) {
+        return isMqlNumber && 'userId' in doc && (Array.isArray(doc.userId) || !(doc.userId instanceof mongoose.Types.ObjectId));
+      }
+      if ('guestEmail' in filter) {
+        return isMqlNumber && 'guestEmail' in doc && (typeof doc.guestEmail !== 'string' || doc.guestEmail.trim() === '');
+      }
+      if ('guestPhone' in filter) {
+        return isMqlNumber && 'guestPhone' in doc && (typeof doc.guestPhone !== 'string' || doc.guestPhone.trim() === '');
+      }
+      if ('$expr' in filter) {
+        return evaluateInvalidNumericExpr(slot);
       }
       return false;
     };
@@ -677,7 +682,9 @@ async function run(): Promise<void> {
       assert.equal(createCalls, 0, 'Must fail before creating any index for array usageSlot');
 
       // Verify exact AST shape sent to MongoDB countDocuments uses $cond + $isNumber guard
-      const numericFilter = observedFilters.find((f) => '$expr' in f);
+      const numericFilter = observedFilters.find(
+        (f) => '$expr' in f && !('userId' in f) && !('guestEmail' in f) && !('guestPhone' in f)
+      );
       assert.ok(numericFilter, 'Expected Step 010 preflight to issue $expr numeric usageSlot query');
       assert.deepEqual(numericFilter.usageSlot, { $type: 'number' });
       const expr = numericFilter.$expr as { $cond?: { if?: unknown; else?: unknown } };
@@ -728,14 +735,17 @@ async function run(): Promise<void> {
     CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
     CouponUsage.countDocuments = (async (filter?: unknown) => {
       const f = (filter ?? {}) as Record<string, unknown>;
-      if ('$expr' in f) {
-        return docs.filter((d) => evaluateInvalidNumericExpr(d.usageSlot)).length;
+      if (Object.keys(f).length === 0) {
+        return docs.length;
       }
       if (Array.isArray(f.$or) && !('usageSlot' in f)) {
         return docs.filter((d) => typeof d.usageSlot !== 'number').length;
       }
-      if ('userId' in f || Array.isArray(f.$or)) {
+      if ('userId' in f || 'guestEmail' in f || 'guestPhone' in f) {
         return 0;
+      }
+      if ('$expr' in f) {
+        return docs.filter((d) => evaluateInvalidNumericExpr(d.usageSlot)).length;
       }
       return docs.length;
     }) as unknown as typeof CouponUsage.countDocuments;
@@ -764,6 +774,210 @@ async function run(): Promise<void> {
       console.log = origLog;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+    }
+  });
+
+  await test('A15: Step 010 preflight emits scalar-only $expr identity checks, rejects array/invalid/missing identities before createIndex, and preserves legacy docs', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origDropIndex = CouponUsage.collection.dropIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+
+    const matchesMqlTypeNumber = (value: unknown): boolean =>
+      typeof value === 'number' || (Array.isArray(value) && value.some((item) => typeof item === 'number'));
+
+    const isScalarInvalidNumericSlot = (value: unknown): boolean => {
+      if (!matchesMqlTypeNumber(value)) return false;
+      if (typeof value !== 'number') return true;
+      return !(Number.isFinite(value) && value >= 1 && Math.trunc(value) === value);
+    };
+
+    const isScalarObjectId = (value: unknown): boolean =>
+      !Array.isArray(value) && value instanceof mongoose.Types.ObjectId;
+
+    const isScalarInvalidGuestString = (value: unknown): boolean =>
+      typeof value !== 'string' || /^\s*$/.test(value);
+
+    const matchesCountFilter = (
+      doc: Record<string, unknown>,
+      filter: Record<string, unknown>
+    ): boolean => {
+      const slot = doc.usageSlot;
+      const isMqlNumber = matchesMqlTypeNumber(slot);
+      if (Object.keys(filter).length === 0) return true;
+      if (Array.isArray(filter.$or) && !('usageSlot' in filter)) {
+        return !isMqlNumber;
+      }
+      if ('userId' in filter && 'guestEmail' in filter && 'guestPhone' in filter) {
+        return (
+          isMqlNumber &&
+          !('userId' in doc) &&
+          !('guestEmail' in doc) &&
+          !('guestPhone' in doc)
+        );
+      }
+      if ('userId' in filter) {
+        return isMqlNumber && 'userId' in doc && !isScalarObjectId(doc.userId);
+      }
+      if ('guestEmail' in filter) {
+        return isMqlNumber && 'guestEmail' in doc && isScalarInvalidGuestString(doc.guestEmail);
+      }
+      if ('guestPhone' in filter) {
+        return isMqlNumber && 'guestPhone' in doc && isScalarInvalidGuestString(doc.guestPhone);
+      }
+      if ('$expr' in filter) {
+        return isScalarInvalidNumericSlot(slot);
+      }
+      return false;
+    };
+
+    let activeDocs: Array<Record<string, unknown>> = [];
+    const capturedFilters: Array<Record<string, unknown>> = [];
+    let createCalls = 0;
+
+    CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+    CouponUsage.collection.createIndex = (async () => {
+      createCalls++;
+      return 'unexpected';
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.collection.dropIndex = (async () => ({})) as unknown as typeof CouponUsage.collection.dropIndex;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+    CouponUsage.countDocuments = (async (filter?: unknown) => {
+      const f = (filter ?? {}) as Record<string, unknown>;
+      capturedFilters.push(f);
+      return activeDocs.filter((d) => matchesCountFilter(d, f)).length;
+    }) as unknown as typeof CouponUsage.countDocuments;
+
+    const assertRejectsDryAndUp = async (
+      docs: Array<Record<string, unknown>>,
+      pattern: RegExp,
+      forbiddenPii: string[] = []
+    ) => {
+      activeDocs = docs;
+      for (const fn of [() => step010.dryRun!(), () => step010.up()]) {
+        await assert.rejects(fn, (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, pattern);
+          for (const secret of forbiddenPii) {
+            assert.equal(err.message.includes(secret), false, `Must never expose PII: ${secret}`);
+          }
+          return true;
+        });
+      }
+      assert.equal(createCalls, 0, `Must fail before createIndex for ${pattern}`);
+    };
+
+    try {
+      const validOid = new mongoose.Types.ObjectId();
+
+      // 1-2. Array-valued & mixed-type userId
+      await assertRejectsDryAndUp(
+        [
+          { usageSlot: 1, userId: [validOid] },
+          { usageSlot: 1, userId: [validOid, null] },
+          { usageSlot: 1, userId: [validOid, 'bad'] },
+        ],
+        /found 3 record\(s\) with non-scalar\/null\/non-ObjectId userId/i
+      );
+
+      // 3. Invalid scalar userId (null, string, number, object)
+      await assertRejectsDryAndUp(
+        [
+          { usageSlot: 1, userId: null },
+          { usageSlot: 1, userId: validOid.toHexString() },
+          { usageSlot: 1, userId: 123 },
+          { usageSlot: 1, userId: {} },
+        ],
+        /found 4 record\(s\) with non-scalar\/null\/non-ObjectId userId/i
+      );
+
+      // 1-2 & 4. Array-valued, mixed-type, null, non-string, empty, whitespace guestEmail
+      const secretEmail = 'hidden-array@ox.test';
+      await assertRejectsDryAndUp(
+        [
+          { usageSlot: 1, guestEmail: [secretEmail] },
+          { usageSlot: 1, guestEmail: [secretEmail, null] },
+          { usageSlot: 1, guestEmail: null },
+          { usageSlot: 1, guestEmail: 42 },
+          { usageSlot: 1, guestEmail: '' },
+          { usageSlot: 1, guestEmail: '   \t ' },
+        ],
+        /found 6 record\(s\) with null\/empty\/non-string\/array guestEmail/i,
+        [secretEmail]
+      );
+
+      // 1-2 & 4. Array-valued, mixed-type, null, non-string, empty, whitespace guestPhone
+      const secretPhone = '+923009998877';
+      await assertRejectsDryAndUp(
+        [
+          { usageSlot: 1, guestPhone: [secretPhone] },
+          { usageSlot: 1, guestPhone: [secretPhone, 123] },
+          { usageSlot: 1, guestPhone: null },
+          { usageSlot: 1, guestPhone: true },
+          { usageSlot: 1, guestPhone: '' },
+          { usageSlot: 1, guestPhone: ' \n ' },
+        ],
+        /found 6 record\(s\) with null\/empty\/non-string\/array guestPhone/i,
+        [secretPhone]
+      );
+
+      // 5. All three identity fields missing on numeric usageSlot record
+      await assertRejectsDryAndUp(
+        [{ usageSlot: 1 }],
+        /found 1 record\(s\) with numeric usageSlot and no valid identity/i
+      );
+
+      // Verify exact ASTs sent for scalar-only checks & all-missing check
+      const userIdFilter = capturedFilters.find((f) => 'userId' in f && '$expr' in f);
+      assert.deepEqual(userIdFilter?.$expr, { $ne: [{ $type: '$userId' }, 'objectId'] });
+
+      const emailFilter = capturedFilters.find((f) => 'guestEmail' in f && '$expr' in f);
+      assert.deepEqual((emailFilter?.$expr as { $cond?: { if?: unknown; else?: unknown } })?.$cond?.if, {
+        $eq: [{ $type: '$guestEmail' }, 'string'],
+      });
+      assert.equal((emailFilter?.$expr as { $cond?: { else?: unknown } })?.$cond?.else, true);
+
+      const phoneFilter = capturedFilters.find((f) => 'guestPhone' in f && '$expr' in f);
+      assert.deepEqual((phoneFilter?.$expr as { $cond?: { if?: unknown; else?: unknown } })?.$cond?.if, {
+        $eq: [{ $type: '$guestPhone' }, 'string'],
+      });
+
+      const missingFilter = capturedFilters.find(
+        (f) => 'userId' in f && 'guestEmail' in f && 'guestPhone' in f
+      );
+      assert.deepEqual(missingFilter, {
+        usageSlot: { $type: 'number' },
+        userId: { $exists: false },
+        guestEmail: { $exists: false },
+        guestPhone: { $exists: false },
+      });
+
+      // 6-9. Valid userId, guestEmail, guestPhone + historical non-numeric usageSlot (even without identities) pass!
+      const created: string[] = [];
+      CouponUsage.collection.createIndex = (async (_k: unknown, opts: Record<string, unknown>) => {
+        created.push(String(opts.name ?? ''));
+        return '';
+      }) as unknown as typeof CouponUsage.collection.createIndex;
+      activeDocs = [
+        { usageSlot: 1, userId: validOid },
+        { usageSlot: 1, guestEmail: 'ok@ox.test' },
+        { usageSlot: 2, guestPhone: '+923001112233' },
+        { guestEmail: null }, // legacy without usageSlot
+        { usageSlot: null }, // legacy null usageSlot with all identities missing
+        { usageSlot: 'legacy-str', guestPhone: '' }, // legacy non-numeric usageSlot
+      ];
+      await step010.dryRun!();
+      assert.equal(created.length, 0);
+      await step010.up();
+      assert.equal(created.length, 3);
+    } finally {
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.collection.dropIndex = origDropIndex;
       CouponUsage.countDocuments = origCountDocs;
       CouponUsage.aggregate = origAggregate;
     }

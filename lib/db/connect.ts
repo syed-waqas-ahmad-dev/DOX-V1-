@@ -71,6 +71,45 @@ function resolveMongoConfig(): { uri: string | null; dbName?: string } {
 }
 
 /**
+ * Strictly validates MongoDB configuration for migrations and maintenance scripts.
+ * Never falls back to 'shoes_app_db', never swaps env vars, never accepts placeholder hosts,
+ * and never prints or exposes secret URI values in error messages.
+ */
+export function resolveStrictMongoConfig(): { uri: string; dbName: string } {
+  const rawUri = process.env.MONGODB_URI?.trim();
+  const rawDbName = process.env.MONGODB_DB_NAME?.trim();
+
+  if (!rawUri) {
+    throw new Error(
+      'Database configuration error: MONGODB_URI is required for migration execution.'
+    );
+  }
+  if (rawUri.includes('cluster0.abcde.mongodb.net') || rawUri.includes('example.com')) {
+    throw new Error(
+      'Database configuration error: MONGODB_URI cannot use a placeholder host for migration execution.'
+    );
+  }
+  if (!rawUri.startsWith('mongodb://') && !rawUri.startsWith('mongodb+srv://')) {
+    throw new Error(
+      'Database configuration error: MONGODB_URI must be a valid MongoDB connection URI.'
+    );
+  }
+
+  if (!rawDbName) {
+    throw new Error(
+      'Database configuration error: MONGODB_DB_NAME is required for migration execution (silent fallback to a default database is disabled).'
+    );
+  }
+  if (rawDbName.startsWith('mongodb://') || rawDbName.startsWith('mongodb+srv://')) {
+    throw new Error(
+      'Database configuration error: MONGODB_DB_NAME must be a database name, not a connection URI.'
+    );
+  }
+
+  return { uri: rawUri, dbName: rawDbName };
+}
+
+/**
  * Checks if the singleton connection is currently in an active and ready state.
  */
 export function isDatabaseConnected(): boolean {
@@ -196,15 +235,20 @@ export function canUseMockDatabase(): boolean {
 
 export interface ConnectDatabaseOptions {
   autoIndex?: boolean;
+  requireExplicitConfig?: boolean;
 }
 
 /**
  * Establishes or retrieves the cached singleton MongoDB connection.
  * Configured with enterprise connection pooling, fail-fast buffering, and graceful offline fallback.
+ * When `requireExplicitConfig` is true (used by migrations), missing/invalid MONGODB_URI or
+ * MONGODB_DB_NAME and connection failures throw safe errors instead of silently returning null.
  *
  * @returns Promise resolving to active Mongoose instance or null if offline/mock mode
  */
 export async function connectToDatabase(options?: ConnectDatabaseOptions): Promise<Mongoose | null> {
+  const strictConfig = options?.requireExplicitConfig ? resolveStrictMongoConfig() : null;
+
   // Fail fast, don't hang requests if disconnected
   mongoose.set('bufferCommands', false);
   mongoose.set('strictQuery', true);
@@ -220,7 +264,7 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
     return cached.conn;
   }
 
-  const { uri, dbName } = resolveMongoConfig();
+  const { uri, dbName } = strictConfig ?? resolveMongoConfig();
 
   // If no valid MongoDB URI is available or it is a placeholder, operate in graceful mock mode
   if (!uri) {
@@ -228,6 +272,7 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
   }
 
   // If a connection attempt is in-flight, await the same promise
+  let lastStrictConnectError: string | null = null;
   if (!cached.promise) {
     const resolvedAutoIndex =
       typeof options?.autoIndex === 'boolean'
@@ -283,7 +328,8 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
           return retryInstance;
         } catch (retryErr: unknown) {
           const retryMsg = retryErr instanceof Error ? retryErr.message : 'Retry connection error';
-          console.warn('[OX Shoes DB] MongoDB connection failed:', sanitizeMongoLogMessage(retryMsg));
+          lastStrictConnectError = sanitizeMongoLogMessage(retryMsg);
+          console.warn('[OX Shoes DB] MongoDB connection failed:', lastStrictConnectError);
           cached.conn = null;
           cached.promise = null;
           return null;
@@ -301,7 +347,19 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
   } catch {
     cached.promise = null;
     cached.conn = null;
+    if (options?.requireExplicitConfig) {
+      throw new Error(
+        `Database connection failed: ${lastStrictConnectError || 'unable to connect to configured MongoDB database.'}`
+      );
+    }
     return null;
+  }
+
+  const currentReadyState: number = mongoose.connection.readyState;
+  if (options?.requireExplicitConfig && (!cached.conn || currentReadyState !== 1)) {
+    throw new Error(
+      `Database connection failed: ${lastStrictConnectError || 'unable to connect to configured MongoDB database.'}`
+    );
   }
 
   return cached.conn;

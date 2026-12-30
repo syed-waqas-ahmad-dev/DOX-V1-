@@ -7,7 +7,7 @@
  */
 
 import mongoose, { Schema, model, models, type Model, type PipelineStage } from 'mongoose';
-import { connectToDatabase } from './connect';
+import { connectToDatabase, resolveStrictMongoConfig } from './connect';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -1527,15 +1527,37 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
 export async function runMigrations(options?: RunMigrationsOptions): Promise<MigrationReport> {
   const { onlyStep, dryRun, expectedDb } = validateMigrationOptions(options);
 
-  await connectToDatabase({ autoIndex: false });
+  // Require explicit MONGODB_URI and MONGODB_DB_NAME (never fall back to shoes_app_db)
+  // before attempting any connection, lock acquisition, ledger access, or index operation.
+  const { dbName: configuredDbName } = resolveStrictMongoConfig();
 
-  if (process.env.NODE_ENV === 'production' && !dryRun) {
-    const connectedDbName = mongoose.connection.name;
-    if (!connectedDbName || connectedDbName !== expectedDb) {
-      throw new Error(
-        `Production migration aborted: connected database "${connectedDbName || '(unknown)'}" does not match --expected-db="${expectedDb}".`
-      );
-    }
+  // If --expected-db is provided (including during --dry-run), verify it matches the
+  // configured database name before opening any database connection.
+  if (expectedDb && expectedDb !== configuredDbName) {
+    throw new Error(
+      `Migration aborted: configured MONGODB_DB_NAME "${configuredDbName}" does not match --expected-db="${expectedDb}".`
+    );
+  }
+
+  const conn = await connectToDatabase({ autoIndex: false, requireExplicitConfig: true });
+  if (!conn || mongoose.connection.readyState !== 1) {
+    throw new Error(
+      'Migration aborted: database connection could not be established (fail-closed).'
+    );
+  }
+
+  // Verify the connected database name matches MONGODB_DB_NAME (and --expected-db when set)
+  // in both dry-run and apply modes.
+  const connectedDbName = mongoose.connection.name;
+  if (expectedDb && (!connectedDbName || connectedDbName !== expectedDb)) {
+    throw new Error(
+      `Migration aborted: connected database "${connectedDbName || '(unknown)'}" does not match --expected-db="${expectedDb}".`
+    );
+  }
+  if (!connectedDbName || connectedDbName !== configuredDbName) {
+    throw new Error(
+      `Migration aborted: connected database "${connectedDbName || '(unknown)'}" does not match configured MONGODB_DB_NAME "${configuredDbName}".`
+    );
   }
 
   if (dryRun) {

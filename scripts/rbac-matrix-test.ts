@@ -3674,7 +3674,19 @@ async function runMatrix() {
       .filter((s) => s.name !== step006Name)
       .map((s) => ({ step: s, origUp: s.up }));
 
+    const origSuite8ReadyState = simulatedReadyState;
+    const origSuite8Uri = process.env.MONGODB_URI;
+    const origSuite8DbName = process.env.MONGODB_DB_NAME;
+    const origConnNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+
     try {
+      simulatedReadyState = 1;
+      process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/oxshoes_suite8_test';
+      process.env.MONGODB_DB_NAME = 'oxshoes_suite8_test';
+      Object.defineProperty(mongoose.connection, 'name', {
+        get: () => 'oxshoes_suite8_test',
+        configurable: true,
+      });
       let priorStepsCalled = 0;
       for (const item of origPriorUps) {
         item.step.up = async () => {
@@ -3906,6 +3918,13 @@ async function runMatrix() {
       MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
       MigrationLockModel.findOne = origLockFindOne;
       MigrationLockModel.updateOne = origLockUpdateOne;
+      simulatedReadyState = origSuite8ReadyState;
+      if (origSuite8Uri === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = origSuite8Uri;
+      if (origSuite8DbName === undefined) delete process.env.MONGODB_DB_NAME;
+      else process.env.MONGODB_DB_NAME = origSuite8DbName;
+      if (origConnNameDesc) Object.defineProperty(mongoose.connection, 'name', origConnNameDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).name;
     }
 
     console.log('\n--- Suite 9: Product & Order Write Allowlists + Exact UI Payloads ---');

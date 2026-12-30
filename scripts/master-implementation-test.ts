@@ -304,6 +304,9 @@ async function run(): Promise<void> {
     const origCountDocs = CouponUsage.countDocuments;
     const origAggregate = CouponUsage.aggregate;
     const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    const origEnvUri = process.env.MONGODB_URI;
+    const origEnvDbName = process.env.MONGODB_DB_NAME;
     const origRecordFind = MigrationRecord.find;
     const origRecordCreate = MigrationRecord.create;
     const MigrationLockModel = mongoose.models.MigrationLock;
@@ -315,7 +318,13 @@ async function run(): Promise<void> {
     let lockWrites = 0;
     let ledgerWrites = 0;
 
+    process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/oxshoes_offline_test';
+    process.env.MONGODB_DB_NAME = 'oxshoes_offline_test';
     Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    Object.defineProperty(mongoose.connection, 'name', {
+      value: 'oxshoes_offline_test',
+      configurable: true,
+    });
     MigrationRecord.find = (() => ({
       sort: () => ({ lean: async () => [] }),
     })) as unknown as typeof MigrationRecord.find;
@@ -402,6 +411,231 @@ async function run(): Promise<void> {
       }
       if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
       else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+      if (origNameDesc) Object.defineProperty(mongoose.connection, 'name', origNameDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).name;
+      if (origEnvUri === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = origEnvUri;
+      if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
+      else process.env.MONGODB_DB_NAME = origEnvDbName;
+    }
+  });
+
+  await test('A10b: Step 010 dry-run and apply fail closed on missing URI, missing/swapped DB name, placeholder host, or mismatched --expected-db with zero writes', async () => {
+    const origEnvUri = process.env.MONGODB_URI;
+    const origEnvDbName = process.env.MONGODB_DB_NAME;
+    const origNodeEnv = process.env.NODE_ENV;
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    const origConnect = mongoose.connect;
+    const origRecordFind = MigrationRecord.find;
+    const origRecordCreate = MigrationRecord.create;
+    const MigrationLockModel = mongoose.models.MigrationLock;
+    const origLockFindOneAndUpdate = MigrationLockModel?.findOneAndUpdate;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origCreateIndexes = CouponUsage.createIndexes;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAgg = CouponUsage.aggregate;
+
+    let connectCalls = 0;
+    let recordReads = 0;
+    let ledgerWrites = 0;
+    let lockWrites = 0;
+    let indexWrites = 0;
+    let preflightCalls = 0;
+
+    (mongoose as unknown as { connect: unknown }).connect = async () => {
+      connectCalls++;
+      throw new Error('mongoose.connect must not be called when strict config validation fails');
+    };
+    MigrationRecord.find = (() => {
+      recordReads++;
+      return { sort: () => ({ lean: async () => [] }) };
+    }) as unknown as typeof MigrationRecord.find;
+    MigrationRecord.create = (async () => {
+      ledgerWrites++;
+      return [];
+    }) as unknown as typeof MigrationRecord.create;
+    if (MigrationLockModel) {
+      MigrationLockModel.findOneAndUpdate = (async () => {
+        lockWrites++;
+        return null;
+      }) as unknown as typeof MigrationLockModel.findOneAndUpdate;
+    }
+    CouponUsage.collection.createIndex = (async () => {
+      indexWrites++;
+      return '';
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.createIndexes = (async () => {
+      indexWrites++;
+      return [];
+    }) as unknown as typeof CouponUsage.createIndexes;
+    CouponUsage.countDocuments = (async () => {
+      preflightCalls++;
+      return 0;
+    }) as unknown as typeof CouponUsage.countDocuments;
+    CouponUsage.aggregate = (async () => {
+      preflightCalls++;
+      return [];
+    }) as unknown as typeof CouponUsage.aggregate;
+
+    const assertZeroSideEffects = (label: string) => {
+      assert.equal(connectCalls, 0, `${label}: connect must not be called`);
+      assert.equal(recordReads, 0, `${label}: ledger must not be read`);
+      assert.equal(ledgerWrites, 0, `${label}: ledger must not be written`);
+      assert.equal(lockWrites, 0, `${label}: lock must not be written`);
+      assert.equal(indexWrites, 0, `${label}: no index may be created`);
+      assert.equal(preflightCalls, 0, `${label}: preflight must not run`);
+    };
+
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    try {
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+      mutableEnv.NODE_ENV = 'production';
+
+      // 1. Missing MONGODB_URI (dry-run)
+      delete process.env.MONGODB_URI;
+      process.env.MONGODB_DB_NAME = 'oxshoes_prod_check';
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+            expectedDb: 'oxshoes_prod_check',
+          }),
+        /MONGODB_URI is required/i
+      );
+      assertZeroSideEffects('missing MONGODB_URI dry-run');
+
+      // 2. Placeholder MONGODB_URI (dry-run) — must not echo URI secret
+      process.env.MONGODB_URI = 'mongodb+srv://hidden-user:hidden-pass@cluster0.abcde.mongodb.net/oxshoes';
+      process.env.MONGODB_DB_NAME = 'oxshoes_prod_check';
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /placeholder host/i);
+          assert.equal(err.message.includes('hidden-user'), false);
+          assert.equal(err.message.includes('hidden-pass'), false);
+          return true;
+        }
+      );
+      assertZeroSideEffects('placeholder MONGODB_URI');
+
+      // 3. Missing MONGODB_DB_NAME (dry-run and apply) — must never fall back to shoes_app_db
+      process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017';
+      delete process.env.MONGODB_DB_NAME;
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+          }),
+        /MONGODB_DB_NAME is required/i
+      );
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: false,
+            confirmProduction: true,
+            expectedDb: 'shoes_app_db',
+          }),
+        /MONGODB_DB_NAME is required/i
+      );
+      assertZeroSideEffects('missing MONGODB_DB_NAME');
+
+      // 4. Connection URI accidentally placed in MONGODB_DB_NAME
+      process.env.MONGODB_DB_NAME = 'mongodb://offline-stub.invalid:27017/secret';
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+          }),
+        /must be a database name/i
+      );
+      assertZeroSideEffects('URI in MONGODB_DB_NAME');
+
+      // 5. Dry-run with mismatched --expected-db (before connect)
+      process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/actual_db';
+      process.env.MONGODB_DB_NAME = 'actual_db';
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+            expectedDb: 'other_db',
+          }),
+        /does not match --expected-db/i
+      );
+      assertZeroSideEffects('mismatched --expected-db dry-run');
+
+      // 6. Connected DB name mismatch during dry-run (even when env vars match each other)
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'name', {
+        value: 'unexpected_connected_db',
+        configurable: true,
+      });
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+            expectedDb: 'actual_db',
+          }),
+        /connected database.*does not match --expected-db/i
+      );
+      assertZeroSideEffects('connected DB mismatch dry-run');
+
+      // 7. Connected DB name matching configured MONGODB_DB_NAME and --expected-db succeeds in dry-run
+      Object.defineProperty(mongoose.connection, 'name', {
+        value: 'actual_db',
+        configurable: true,
+      });
+      const origIndexes = CouponUsage.collection.indexes;
+      CouponUsage.collection.indexes = (async () => [
+        { name: '_id_', key: { _id: 1 } },
+      ]) as unknown as typeof CouponUsage.collection.indexes;
+      try {
+        const okReport = await runMigrations({
+          onlyStep: '010_create_coupon_usage_slot_indexes',
+          dryRun: true,
+          expectedDb: 'actual_db',
+        });
+        assert.equal(okReport.success, true);
+        assert.equal(okReport.dryRun, true);
+        assert.deepEqual(okReport.pendingSteps, ['010_create_coupon_usage_slot_indexes']);
+        assert.equal(ledgerWrites, 0);
+        assert.equal(lockWrites, 0);
+        assert.equal(indexWrites, 0);
+      } finally {
+        CouponUsage.collection.indexes = origIndexes;
+      }
+    } finally {
+      (mongoose as unknown as { connect: unknown }).connect = origConnect;
+      MigrationRecord.find = origRecordFind;
+      MigrationRecord.create = origRecordCreate;
+      if (MigrationLockModel && origLockFindOneAndUpdate) {
+        MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
+      }
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.createIndexes = origCreateIndexes;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAgg;
+      if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+      if (origNameDesc) Object.defineProperty(mongoose.connection, 'name', origNameDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).name;
+      if (origEnvUri === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = origEnvUri;
+      if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
+      else process.env.MONGODB_DB_NAME = origEnvDbName;
+      if (origNodeEnv === undefined) delete mutableEnv.NODE_ENV;
+      else mutableEnv.NODE_ENV = origNodeEnv;
     }
   });
 

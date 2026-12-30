@@ -47,20 +47,14 @@ export function sanitizeMongoLogMessage(rawMessage: string): string {
 
       while (body.length > 0) {
         const last = body[body.length - 1];
-        if (last === '.' || last === ',' || last === ';') {
+        const openChar = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : '';
+        if (!openChar) break;
+        const opens = body.split(openChar).length - 1;
+        const closes = body.split(last).length - 1;
+        if (closes > opens) {
           trailing = last + trailing;
           body = body.slice(0, -1);
           continue;
-        }
-        const openChar = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : '';
-        if (openChar) {
-          const opens = body.split(openChar).length - 1;
-          const closes = body.split(last).length - 1;
-          if (closes > opens) {
-            trailing = last + trailing;
-            body = body.slice(0, -1);
-            continue;
-          }
         }
         break;
       }

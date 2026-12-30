@@ -650,13 +650,24 @@ async function run(): Promise<void> {
       assert.equal(stdRedacted.includes(secret), false, `Standard URI leaked: ${secret}`);
     }
 
-    // 2. mongodb+srv:// URI with credentials, host, path, query params, and fragment
+    // 2. mongodb+srv:// URI with credentials, host, path, query params, and fragment (including terminal '.')
     const srvUriMsg =
       'MongoServerSelectionError: mongodb+srv://srvUser:srv%21Secret@cluster0.fake.mongodb.net/ox_secret_db?retryWrites=true&w=majority&authMechanismProperties=AWS_SESSION_TOKEN:fakeAwsTok#section2.';
     const srvRedacted = sanitizeMongoLogMessage(srvUriMsg);
-    assert.equal(srvRedacted, 'MongoServerSelectionError: mongodb://[redacted].');
+    assert.equal(srvRedacted, 'MongoServerSelectionError: mongodb://[redacted]');
     for (const secret of ['srvUser', 'srv%21Secret', 'cluster0.fake.mongodb.net', 'ox_secret_db', 'retryWrites', 'AWS_SESSION_TOKEN', 'fakeAwsTok', 'section2']) {
       assert.equal(srvRedacted.includes(secret), false, `SRV URI leaked: ${secret}`);
+    }
+
+    // 2b. mongodb:// URIs ending in secret values followed by '.', ',', and ';' must redact terminal punctuation
+    for (const term of ['.', ',', ';'] as const) {
+      const termMsg = `Connect error mongodb://termUser:termPass@term-host.invalid/term_db?token=termSecret${term}`;
+      const termRedacted = sanitizeMongoLogMessage(termMsg);
+      assert.equal(termRedacted, 'Connect error mongodb://[redacted]', `Terminal '${term}' must be redacted`);
+      assert.equal(termRedacted.endsWith(term), false, `Terminal '${term}' must not survive redaction`);
+      for (const secret of ['termUser', 'termPass', 'term-host.invalid', 'term_db', 'termSecret']) {
+        assert.equal(termRedacted.includes(secret), false, `Terminal '${term}' URI leaked: ${secret}`);
+      }
     }
 
     // 3. URI containing sensitive query parameters inside quotes/parens

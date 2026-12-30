@@ -99,6 +99,107 @@ function makeLabeledError(message: string, labels: string[]): Error {
   return err;
 }
 
+async function runStepViaProtectedRunner(
+  onlyStep: string,
+  dryRun: boolean
+): Promise<void> {
+  const origEnvUri = process.env.MONGODB_URI;
+  const origEnvDbName = process.env.MONGODB_DB_NAME;
+  const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+  const origNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+  const origConnect = mongoose.connect;
+  const origRecordFind = MigrationRecord.find;
+  const origRecordCreate = MigrationRecord.create;
+  const MigrationLockModel = mongoose.models.MigrationLock as
+    | {
+        findOneAndUpdate: unknown;
+        findOne: unknown;
+        updateOne: unknown;
+      }
+    | undefined;
+  const origLockFindOneAndUpdate = MigrationLockModel?.findOneAndUpdate;
+  const origLockFindOne = MigrationLockModel?.findOne;
+  const origLockUpdateOne = MigrationLockModel?.updateOne;
+  const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+    .mongooseConnectionCache;
+  const prevConn = cache?.conn;
+  const prevPromise = cache?.promise;
+
+  let simReady = 0;
+  let heldOwnerId: string | null = null;
+
+  try {
+    if (cache) {
+      cache.conn = null;
+      cache.promise = null;
+    }
+    process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/oxshoes_offline_test';
+    process.env.MONGODB_DB_NAME = 'oxshoes_offline_test';
+    Object.defineProperty(mongoose.connection, 'readyState', {
+      get: () => simReady,
+      configurable: true,
+    });
+    Object.defineProperty(mongoose.connection, 'name', {
+      value: 'oxshoes_offline_test',
+      configurable: true,
+    });
+    (mongoose as unknown as { connect: unknown }).connect = async () => {
+      simReady = 1;
+      return mongoose;
+    };
+    MigrationRecord.find = (() => ({
+      sort: () => ({ lean: async () => [] }),
+    })) as unknown as typeof MigrationRecord.find;
+    MigrationRecord.create = (async () => []) as unknown as typeof MigrationRecord.create;
+    if (MigrationLockModel) {
+      MigrationLockModel.findOneAndUpdate = async (
+        _filter: unknown,
+        update: { $set?: { ownerId?: string } }
+      ) => {
+        heldOwnerId = update?.$set?.ownerId ?? null;
+        return { _id: 'migration_lock', isLocked: true, ownerId: heldOwnerId };
+      };
+      MigrationLockModel.findOne = async (filter: { ownerId?: string }) =>
+        heldOwnerId && filter?.ownerId === heldOwnerId
+          ? { _id: 'migration_lock', isLocked: true, ownerId: heldOwnerId }
+          : null;
+      MigrationLockModel.updateOne = async () => ({ modifiedCount: 1 });
+    }
+
+    const report = await runMigrations({
+      onlyStep,
+      dryRun,
+      ...(dryRun ? {} : { confirmProduction: true }),
+      expectedDb: 'oxshoes_offline_test',
+      expectedHost: 'offline-stub.invalid',
+    });
+    if (!report.success) {
+      throw new Error(report.errors?.join('\n') || `Migration ${onlyStep} failed`);
+    }
+  } finally {
+    (mongoose as unknown as { connect: unknown }).connect = origConnect;
+    MigrationRecord.find = origRecordFind;
+    MigrationRecord.create = origRecordCreate;
+    if (MigrationLockModel) {
+      MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
+      MigrationLockModel.findOne = origLockFindOne;
+      MigrationLockModel.updateOne = origLockUpdateOne;
+    }
+    if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+    else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+    if (origNameDesc) Object.defineProperty(mongoose.connection, 'name', origNameDesc);
+    else delete (mongoose.connection as unknown as Record<string, unknown>).name;
+    if (origEnvUri === undefined) delete process.env.MONGODB_URI;
+    else process.env.MONGODB_URI = origEnvUri;
+    if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
+    else process.env.MONGODB_DB_NAME = origEnvDbName;
+    if (cache) {
+      cache.conn = prevConn ?? null;
+      cache.promise = prevPromise ?? null;
+    }
+  }
+}
+
 async function run(): Promise<void> {
   console.log('=== Bajaur OX Shoes Master Implementation Offline Verification ===\n');
 
@@ -150,7 +251,7 @@ async function run(): Promise<void> {
     assert.equal(uniqueCount, 5);
   });
 
-  await test('A4: Migration registry includes steps 005, 007, 008, 009 with dryRun handlers', () => {
+  await test('A4: Migration registry includes immutable metadata for steps 005, 007, 008, 009 with hasDryRun', () => {
     for (const name of [
       '005_create_order_idempotency_index',
       '007_create_rider_ledger_indexes',
@@ -159,7 +260,10 @@ async function run(): Promise<void> {
     ]) {
       const step = migrationRegistry.find((s) => s.name === name);
       assert.ok(step, `Missing migration step ${name}`);
-      assert.equal(typeof step.dryRun, 'function', `Step ${name} must define dryRun`);
+      assert.equal(step.hasDryRun, true, `Step ${name} must report hasDryRun=true`);
+      assert.equal('up' in step, false, `Step ${name} must not expose executable up()`);
+      assert.equal('dryRun' in step, false, `Step ${name} must not expose executable dryRun()`);
+      assert.equal('down' in step, false, `Step ${name} must not expose executable down()`);
     }
   });
 
@@ -258,7 +362,6 @@ async function run(): Promise<void> {
   // WORKSTREAM A Step 005/008/009 dry-run preflight conflict/duplicate checks
   // -------------------------------------------------------------------------
   await test('A7: Step 005 fails closed on conflicting sparse index without dropping it', async () => {
-    const step005 = migrationRegistry.find((s) => s.name === '005_create_order_idempotency_index')!;
     let dropped = false;
     const origIndexes = Order.collection.indexes;
     const origDrop = Order.collection.dropIndex;
@@ -272,7 +375,10 @@ async function run(): Promise<void> {
     }) as unknown as typeof Order.collection.dropIndex;
 
     try {
-      await assert.rejects(() => step005.dryRun!(), /IndexOptionsConflict/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('005_create_order_idempotency_index', true),
+        /IndexOptionsConflict/i
+      );
       assert.equal(dropped, false, 'Must NEVER drop existing conflicting index');
     } finally {
       Order.collection.indexes = origIndexes;
@@ -281,9 +387,6 @@ async function run(): Promise<void> {
   });
 
   await test('A8: Step 009 fails closed on duplicate active/legacy orderId assignments', async () => {
-    const step009 = migrationRegistry.find(
-      (s) => s.name === '009_create_delivery_assignment_active_unique_index'
-    )!;
     const origIndexes = DeliveryAssignment.collection.indexes;
     const origCount = DeliveryAssignment.countDocuments;
     const origAgg = DeliveryAssignment.aggregate;
@@ -302,7 +405,10 @@ async function run(): Promise<void> {
     }) as unknown as typeof DeliveryAssignment.aggregate;
 
     try {
-      await assert.rejects(() => step009.dryRun!(), /multiple active\/legacy assignments/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('009_create_delivery_assignment_active_unique_index', true),
+        /multiple active\/legacy assignments/i
+      );
     } finally {
       DeliveryAssignment.collection.indexes = origIndexes;
       DeliveryAssignment.countDocuments = origCount;
@@ -310,12 +416,14 @@ async function run(): Promise<void> {
     }
   });
 
-  await test('A9: Step 010 exists in migrationRegistry with up/dryRun (no down) and production guard', () => {
+  await test('A9: Step 010 metadata exists in migrationRegistry (no down, no exposed handlers) and production guard', () => {
     const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes');
     assert.ok(step010, 'Missing migration step 010_create_coupon_usage_slot_indexes');
-    assert.equal(typeof step010.up, 'function');
-    assert.equal(typeof step010.dryRun, 'function');
-    assert.equal(step010.down, undefined, 'Additive Step 010 must not define destructive down()');
+    assert.equal(step010.hasDryRun, true);
+    assert.equal(step010.hasDown, false, 'Additive Step 010 must not define destructive down()');
+    assert.equal('up' in step010, false);
+    assert.equal('dryRun' in step010, false);
+    assert.equal('down' in step010, false);
 
     const prevEnv = process.env.NODE_ENV;
     const mutableEnv = process.env as Record<string, string | undefined>;
@@ -360,7 +468,6 @@ async function run(): Promise<void> {
   });
 
   await test('A10: Step 010 creates only the 3 usageSlot indexes (never createIndexes/dropIndex) and dryRun makes zero writes', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origCreateIndexes = CouponUsage.createIndexes;
@@ -377,6 +484,8 @@ async function run(): Promise<void> {
     const origRecordCreate = MigrationRecord.create;
     const MigrationLockModel = mongoose.models.MigrationLock;
     const origLockFindOneAndUpdate = MigrationLockModel?.findOneAndUpdate;
+    const origLockFindOne = MigrationLockModel?.findOne;
+    const origLockUpdateOne = MigrationLockModel?.updateOne;
 
     const createdCalls: Array<{ key: Record<string, unknown>; opts: Record<string, unknown> }> = [];
     let bulkCreateIndexesCalled = false;
@@ -412,11 +521,21 @@ async function run(): Promise<void> {
       ledgerWrites++;
       return [];
     }) as unknown as typeof MigrationRecord.create;
+    let heldOwnerId: string | null = null;
     if (MigrationLockModel) {
-      MigrationLockModel.findOneAndUpdate = (async () => {
+      MigrationLockModel.findOneAndUpdate = (async (
+        _filter: unknown,
+        update: { $set?: { ownerId?: string } }
+      ) => {
         lockWrites++;
-        return null;
+        heldOwnerId = update?.$set?.ownerId ?? null;
+        return { _id: 'migration_lock', isLocked: true, ownerId: heldOwnerId };
       }) as unknown as typeof MigrationLockModel.findOneAndUpdate;
+      MigrationLockModel.findOne = (async (filter: { ownerId?: string }) =>
+        heldOwnerId && filter?.ownerId === heldOwnerId
+          ? { _id: 'migration_lock', isLocked: true, ownerId: heldOwnerId }
+          : null) as unknown as typeof MigrationLockModel.findOne;
+      MigrationLockModel.updateOne = (async () => ({ modifiedCount: 1 })) as unknown as typeof MigrationLockModel.updateOne;
     }
 
     CouponUsage.collection.indexes = (async () => [
@@ -454,7 +573,24 @@ async function run(): Promise<void> {
       assert.equal(lockWrites, 0, 'Dry-run must not acquire migration lock');
       assert.equal(ledgerWrites, 0, 'Dry-run must not write migration ledger');
 
-      await step010.up();
+      simReady = 0;
+      const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache) {
+        cache.conn = null;
+        cache.promise = null;
+      }
+      const applyReport = await runMigrations({
+        onlyStep: '010_create_coupon_usage_slot_indexes',
+        dryRun: false,
+        confirmProduction: true,
+        expectedDb: 'oxshoes_offline_test',
+        expectedHost: 'offline-stub.invalid',
+      });
+      assert.equal(applyReport.success, true);
+      assert.deepEqual(applyReport.newlyApplied, ['010_create_coupon_usage_slot_indexes']);
+      assert.equal(lockWrites, 1, 'Protected apply must acquire migration lock');
+      assert.equal(ledgerWrites, 1, 'Protected apply must record migration ledger entry');
       assert.equal(bulkCreateIndexesCalled, false, 'Must NEVER call CouponUsage.createIndexes()');
       assert.equal(dropIndexCalled, false, 'Must NEVER drop existing indexes');
       assert.equal(createdCalls.length, 3);
@@ -491,8 +627,10 @@ async function run(): Promise<void> {
       CouponUsage.aggregate = origAggregate;
       MigrationRecord.find = origRecordFind;
       MigrationRecord.create = origRecordCreate;
-      if (MigrationLockModel && origLockFindOneAndUpdate) {
-        MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
+      if (MigrationLockModel) {
+        if (origLockFindOneAndUpdate) MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
+        if (origLockFindOne) MigrationLockModel.findOne = origLockFindOne;
+        if (origLockUpdateOne) MigrationLockModel.updateOne = origLockUpdateOne;
       }
       if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
       else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
@@ -916,7 +1054,6 @@ async function run(): Promise<void> {
   });
 
   await test('A11: Step 010 fails closed on conflicting indexes, duplicate slots, and null/empty identity anomalies without leaking PII', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origDropIndex = CouponUsage.collection.dropIndex;
@@ -955,7 +1092,10 @@ async function run(): Promise<void> {
         },
       ]) as unknown as typeof CouponUsage.collection.indexes;
 
-      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        /IndexOptionsConflict/i
+      );
       assert.equal(createCalled, false);
       assert.equal(dropCalled, false);
 
@@ -965,7 +1105,10 @@ async function run(): Promise<void> {
         const f = (filter ?? {}) as Record<string, unknown>;
         return 'guestEmail' in f && !('userId' in f) ? 2 : 0; // null/empty guestEmail with numeric usageSlot
       }) as unknown as typeof CouponUsage.countDocuments;
-      await assert.rejects(() => step010.up(), /null\/empty\/non-string\/array guestEmail/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /null\/empty\/non-string\/array guestEmail/i
+      );
       assert.equal(createCalled, false);
 
       // 3. Duplicate group preflight rejection (verify zero email/phone leaked)
@@ -989,7 +1132,7 @@ async function run(): Promise<void> {
       }) as unknown as typeof CouponUsage.aggregate;
 
       await assert.rejects(
-        () => step010.up(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /duplicate \(guestEmail\) group/i);
@@ -1010,7 +1153,6 @@ async function run(): Promise<void> {
   });
 
   await test('A12: Step 010 partial creation recovery creates only missing indexes and scrubs PII from E11000', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origCountDocs = CouponUsage.countDocuments;
@@ -1055,7 +1197,7 @@ async function run(): Promise<void> {
 
     try {
       await assert.rejects(
-        () => step010.up(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /Duplicate key error/i);
@@ -1066,7 +1208,7 @@ async function run(): Promise<void> {
       assert.equal(existingInDb.length, 2, 'First index remains created after partial failure');
 
       attempt = 1;
-      await step010.up();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false);
       assert.deepEqual(rerunCreatedNames, [
         'couponId_1_guestEmail_1_usageSlot_1',
         'couponId_1_guestPhone_1_usageSlot_1',
@@ -1074,7 +1216,7 @@ async function run(): Promise<void> {
 
       // Third run: already satisfied -> zero calls
       rerunCreatedNames.length = 0;
-      await step010.up();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false);
       assert.deepEqual(rerunCreatedNames, []);
     } finally {
       if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
@@ -1087,7 +1229,6 @@ async function run(): Promise<void> {
   });
 
   await test('A13: Step 010 preflight rejects zero, negative, fractional, and array-valued numeric usageSlot values before creating any index', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origDropIndex = CouponUsage.collection.dropIndex;
@@ -1174,7 +1315,7 @@ async function run(): Promise<void> {
       // Case 1: usageSlot = 0 -> rejected in both dryRun and up, before createIndex
       activeDocs = [{ guestEmail: piiEmail, guestPhone: piiPhone, usageSlot: 0 }];
       await assert.rejects(
-        () => step010.dryRun!(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /invalid numeric usageSlot/i);
@@ -1183,7 +1324,10 @@ async function run(): Promise<void> {
           return true;
         }
       );
-      await assert.rejects(() => step010.up(), /invalid numeric usageSlot/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /invalid numeric usageSlot/i
+      );
       assert.equal(createCalls, 0, 'Must fail before creating any index for usageSlot = 0');
 
       // Case 2: negative usageSlot (-1, -5) -> rejected before createIndex
@@ -1191,7 +1335,10 @@ async function run(): Promise<void> {
         { guestEmail: piiEmail, usageSlot: -1 },
         { guestPhone: piiPhone, usageSlot: -5 },
       ];
-      await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /found 2 record\(s\) with invalid numeric usageSlot/i
+      );
       assert.equal(createCalls, 0, 'Must fail before creating any index for negative usageSlot');
 
       // Case 3: fractional numeric usageSlot (1.5, 0.5) -> rejected before createIndex
@@ -1199,7 +1346,10 @@ async function run(): Promise<void> {
         { guestEmail: piiEmail, usageSlot: 1.5 },
         { guestPhone: piiPhone, usageSlot: 0.5 },
       ];
-      await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /found 2 record\(s\) with invalid numeric usageSlot/i
+      );
       assert.equal(createCalls, 0, 'Must fail before creating any index for fractional usageSlot');
 
       // Case 4: array-valued usageSlot ([1], [1.5]) -> rejected in both dryRun and up without leaking PII
@@ -1208,7 +1358,7 @@ async function run(): Promise<void> {
         { guestPhone: piiPhone, usageSlot: [1.5] },
       ];
       await assert.rejects(
-        () => step010.dryRun!(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /found 2 record\(s\) with invalid numeric usageSlot/i);
@@ -1217,7 +1367,10 @@ async function run(): Promise<void> {
           return true;
         }
       );
-      await assert.rejects(() => step010.up(), /found 2 record\(s\) with invalid numeric usageSlot/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /found 2 record\(s\) with invalid numeric usageSlot/i
+      );
       assert.equal(createCalls, 0, 'Must fail before creating any index for array usageSlot');
 
       // Verify exact AST shape sent to MongoDB countDocuments uses $cond + $isNumber guard
@@ -1241,7 +1394,6 @@ async function run(): Promise<void> {
   });
 
   await test('A14: Step 010 accepts positive integer usageSlot and historical non-numeric records while preserving identity checks', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origCountDocs = CouponUsage.countDocuments;
@@ -1306,7 +1458,7 @@ async function run(): Promise<void> {
     };
 
     try {
-      await step010.dryRun!();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true);
       assert.equal(createdIndexNames.length, 0, 'dryRun must not create indexes');
       const dryRunLine = loggedLines.find((l) => l.includes('[dry-run][010]'));
       assert.ok(dryRunLine, 'Expected dry-run summary log');
@@ -1316,7 +1468,7 @@ async function run(): Promise<void> {
       assert.equal(dryRunLine.includes('@ox.test'), false, 'Dry-run summary must never contain PII');
       assert.equal(dryRunLine.includes('+92300'), false, 'Dry-run summary must never contain PII');
 
-      await step010.up();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false);
       assert.deepEqual(createdIndexNames, [
         'couponId_1_userId_1_usageSlot_1',
         'couponId_1_guestEmail_1_usageSlot_1',
@@ -1334,7 +1486,6 @@ async function run(): Promise<void> {
   });
 
   await test('A15: Step 010 preflight emits scalar-only $expr identity checks, rejects array/invalid/missing identities before createIndex, and preserves legacy docs', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origDropIndex = CouponUsage.collection.dropIndex;
@@ -1423,7 +1574,10 @@ async function run(): Promise<void> {
       forbiddenPii: string[] = []
     ) => {
       activeDocs = docs;
-      for (const fn of [() => step010.dryRun!(), () => step010.up()]) {
+      for (const fn of [
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+      ]) {
         await assert.rejects(fn, (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, pattern);
@@ -1535,9 +1689,9 @@ async function run(): Promise<void> {
         { usageSlot: null }, // legacy null usageSlot with all identities missing
         { usageSlot: 'legacy-str', guestPhone: '' }, // legacy non-numeric usageSlot
       ];
-      await step010.dryRun!();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true);
       assert.equal(created.length, 0);
-      await step010.up();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false);
       assert.equal(created.length, 3);
     } finally {
       if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
@@ -1551,7 +1705,6 @@ async function run(): Promise<void> {
   });
 
   await test('A16 (G1): Step 010 blocks malformed couponId (missing/null/string/number/object/array), treats invalid orderId as warning-only, and hides malformed couponId in duplicate errors', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origCountDocs = CouponUsage.countDocuments;
@@ -1613,7 +1766,10 @@ async function run(): Promise<void> {
         { usageSlot: 1, couponId: [oid], userId: oid, orderId: oid },
         { usageSlot: 1, couponId: [oid, oid], userId: oid, orderId: oid },
       ];
-      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+      for (const exec of [
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+      ]) {
         await assert.rejects(exec, (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /found 7 record\(s\) with missing\/null\/non-ObjectId\/array couponId/i);
@@ -1649,12 +1805,12 @@ async function run(): Promise<void> {
         { usageSlot: 1, couponId: oid, userId: oid, orderId: 'bad-order-id-secret' },
         { orderId: null }, // legacy doc without usageSlot and missing couponId
       ];
-      await step010.dryRun!();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true);
       assert.ok(logs.some((l) => l.includes('invalidOrderIdCount=2')));
       assert.equal(logs.join('\n').includes('bad-order-id-secret'), false);
       assert.equal(createCalls, 0);
 
-      await step010.up();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false);
       assert.equal(createCalls, 3);
       assert.ok(warns.some((w) => w.includes('found 2 record(s)') && w.includes('warning only')));
       assert.equal(warns.join('\n').includes('bad-order-id-secret'), false);
@@ -1666,7 +1822,7 @@ async function run(): Promise<void> {
         { _id: { couponId: secretCouponStr, usageSlot: 1 }, count: 2 },
       ]) as unknown as typeof CouponUsage.aggregate;
       await assert.rejects(
-        () => step010.up(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /couponId=\(non-ObjectId\)/);
@@ -2031,7 +2187,6 @@ async function run(): Promise<void> {
   });
 
   await test('A18 (G3): Step 010 accepts default/simple collation, rejects non-simple index collation and non-simple collection default collation without dropping indexes', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origDropIndex = CouponUsage.collection.dropIndex;
@@ -2090,8 +2245,8 @@ async function run(): Promise<void> {
           collation: { locale: 'simple' },
         },
       ]) as unknown as typeof CouponUsage.collection.indexes;
-      await step010.dryRun!();
-      await step010.up();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true);
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false);
       assert.equal(createCalls, 0);
       assert.equal(dropCalls, 0);
 
@@ -2107,30 +2262,51 @@ async function run(): Promise<void> {
           collation: { locale: 'en', strength: 2 },
         },
       ]) as unknown as typeof CouponUsage.collection.indexes;
-      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*collation/i);
-      await assert.rejects(() => step010.up(), /IndexOptionsConflict[\s\S]*collation/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        /IndexOptionsConflict[\s\S]*collation/i
+      );
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /IndexOptionsConflict[\s\S]*collation/i
+      );
       assert.equal(createCalls, 0);
       assert.equal(dropCalls, 0);
 
       // 3. Non-simple collection default collation fails closed before index creation
       setCollectionCollation({ locale: 'en', strength: 2 });
       CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
-      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*default collation/i);
-      await assert.rejects(() => step010.up(), /IndexOptionsConflict[\s\S]*default collation/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        /IndexOptionsConflict[\s\S]*default collation/i
+      );
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /IndexOptionsConflict[\s\S]*default collation/i
+      );
       assert.equal(createCalls, 0);
       assert.equal(dropCalls, 0);
 
       // 4. { locale: 'simple', strength: 2 } must NOT silently collapse to simple
       setCollectionCollation({ locale: 'simple', strength: 2 });
-      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*strength/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        /IndexOptionsConflict[\s\S]*strength/i
+      );
 
       // 5. Missing db.listCollections on both collection.db and collection.conn?.db fails closed
       Object.defineProperty(CouponUsage.collection, 'db', { value: {}, configurable: true });
       Object.defineProperty(CouponUsage.collection, 'conn', { value: { db: {} }, configurable: true });
-      await assert.rejects(() => step010.dryRun!(), /listCollections unavailable/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        /listCollections unavailable/i
+      );
       Object.defineProperty(CouponUsage.collection, 'db', { value: undefined, configurable: true });
       Object.defineProperty(CouponUsage.collection, 'conn', { value: undefined, configurable: true });
-      await assert.rejects(() => step010.dryRun!(), /listCollections unavailable/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        /listCollections unavailable/i
+      );
 
       // 5b. Mongoose 9 shape: collection.db is undefined, resolved via collection.conn.db with correct `this` binding
       let connListThis: unknown = null;
@@ -2150,7 +2326,7 @@ async function run(): Promise<void> {
         configurable: true,
       });
       CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
-      await step010.dryRun!();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true);
       assert.equal(connListThis, connDbSimple, 'listCollections must be bound to collection.conn.db');
       assert.deepEqual(connListArgs, [{ name: 'couponusages' }, { nameOnly: false }]);
 
@@ -2165,8 +2341,14 @@ async function run(): Promise<void> {
         },
         configurable: true,
       });
-      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*default collation/i);
-      await assert.rejects(() => step010.up(), /IndexOptionsConflict[\s\S]*default collation/i);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        /IndexOptionsConflict[\s\S]*default collation/i
+      );
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
+        /IndexOptionsConflict[\s\S]*default collation/i
+      );
       assert.equal(createCalls, 0);
       assert.equal(dropCalls, 0);
 
@@ -2184,7 +2366,7 @@ async function run(): Promise<void> {
         configurable: true,
       });
       await assert.rejects(
-        () => step010.dryRun!(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.ok(err.message.includes('mongodb://[redacted]'));
@@ -2217,7 +2399,7 @@ async function run(): Promise<void> {
         },
         configurable: true,
       });
-      await step010.dryRun!();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true);
       assert.equal(preferredDbCalled, true);
       assert.equal(preferredDbThis, preferredDb);
       assert.equal(fallbackDbCalled, false);
@@ -2238,7 +2420,7 @@ async function run(): Promise<void> {
         configurable: true,
       });
       await assert.rejects(
-        () => step010.dryRun!(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.ok(err.message.includes('mongodb://[redacted]'));
@@ -2260,7 +2442,7 @@ async function run(): Promise<void> {
         },
         configurable: true,
       });
-      await step010.dryRun!();
+      await runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true);
       assert.equal(createCalls, 0);
       assert.equal(dropCalls, 0);
     } finally {
@@ -2277,7 +2459,6 @@ async function run(): Promise<void> {
   });
 
   await test('A19 (G4): Nested-brace & literal-} dup key redaction, non-E11000 URI redaction, and >240-char diagnostics preserved', async () => {
-    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
     const origIndexes = CouponUsage.collection.indexes;
     const origCreateIndex = CouponUsage.collection.createIndex;
     const origCountDocs = CouponUsage.countDocuments;
@@ -2312,7 +2493,7 @@ async function run(): Promise<void> {
         );
       }) as unknown as typeof CouponUsage.collection.createIndex;
       await assert.rejects(
-        () => step010.up(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.equal(err.message.includes('nested@ox.test'), false);
@@ -2330,7 +2511,7 @@ async function run(): Promise<void> {
         );
       }) as unknown as typeof CouponUsage.collection.createIndex;
       await assert.rejects(
-        () => step010.up(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.equal(err.message.includes('a}b@ox.test'), false);
@@ -2354,26 +2535,35 @@ async function run(): Promise<void> {
       CouponUsage.collection.indexes = (async () => {
         throw new Error(`Topology error ${leakedUri}`);
       }) as unknown as typeof CouponUsage.collection.indexes;
-      await assert.rejects(() => step010.dryRun!(), checkUriScrubbed);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        checkUriScrubbed
+      );
 
       CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
       CouponUsage.countDocuments = (async () => {
         throw new Error(`Count error ${leakedUri}`);
       }) as unknown as typeof CouponUsage.countDocuments;
-      await assert.rejects(() => step010.dryRun!(), checkUriScrubbed);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        checkUriScrubbed
+      );
 
       CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
       CouponUsage.aggregate = (async () => {
         throw new Error(`Aggregate error ${leakedUri}`);
       }) as unknown as typeof CouponUsage.aggregate;
-      await assert.rejects(() => step010.dryRun!(), checkUriScrubbed);
+      await assert.rejects(
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', true),
+        checkUriScrubbed
+      );
 
       CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
       CouponUsage.collection.createIndex = (async () => {
         throw new Error(`Create error ${leakedUri} ${longSuffix}`);
       }) as unknown as typeof CouponUsage.collection.createIndex;
       await assert.rejects(
-        () => step010.up(),
+        () => runStepViaProtectedRunner('010_create_coupon_usage_slot_indexes', false),
         (err: unknown) => {
           checkUriScrubbed(err);
           assert.ok((err as Error).message.length > 240, 'Useful migration error text >240 chars must be preserved');
@@ -2468,6 +2658,165 @@ async function run(): Promise<void> {
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.countDocuments = origCountDocs;
       CouponUsage.aggregate = origAggregate;
+    }
+  });
+
+  await test('A20: Public migrationRegistry is immutable metadata-only and direct handler bypass is blocked', async () => {
+    const migrateMod = (await import('../lib/db/migrate')) as Record<string, unknown>;
+    for (const privateSymbol of [
+      'internalMigrationRegistry',
+      'runMigrationsInternal',
+      'executeStep006',
+      'executeStep007',
+      'executeStep009',
+      'executeStep010',
+      'executeOrderStringPartialUniqueStep',
+    ]) {
+      assert.equal(privateSymbol in migrateMod, false, `Must not export private symbol ${privateSymbol}`);
+    }
+
+    assert.equal(Object.isFrozen(migrationRegistry), true, 'migrationRegistry array must be frozen');
+    assert.ok(migrationRegistry.length >= 10, 'Expected all registered migration metadata entries');
+    assert.throws(() => {
+      (migrationRegistry as unknown as Array<unknown>).push({ name: 'fake' });
+    }, TypeError);
+
+    for (const entry of migrationRegistry) {
+      assert.equal(Object.isFrozen(entry), true, `Metadata entry ${entry.name} must be frozen`);
+      const rec = entry as unknown as Record<string, unknown>;
+      assert.deepEqual(
+        Object.keys(rec).sort(),
+        ['description', 'hasDown', 'hasDryRun', 'name'],
+        `Unexpected properties on registry entry ${entry.name}`
+      );
+      assert.equal(typeof rec.up, 'undefined');
+      assert.equal(typeof rec.dryRun, 'undefined');
+      assert.equal(typeof rec.down, 'undefined');
+      assert.throws(() => {
+        rec.name = 'tampered';
+      }, TypeError);
+      assert.throws(() => {
+        rec.up = async () => undefined;
+      }, TypeError);
+    }
+
+    // Verify runMigrations() blocks missing expectedDb, expectedHost, and confirmProduction before connect/lock/ledger
+    const origEnvUri = process.env.MONGODB_URI;
+    const origEnvDbName = process.env.MONGODB_DB_NAME;
+    const origConnect = mongoose.connect;
+    const origRecordFind = MigrationRecord.find;
+    const origRecordCreate = MigrationRecord.create;
+    const MigrationLockModel = mongoose.models.MigrationLock as
+      | { findOneAndUpdate: unknown; findOne: unknown; updateOne: unknown }
+      | undefined;
+    const origLockFindOneAndUpdate = MigrationLockModel?.findOneAndUpdate;
+    const origLockFindOne = MigrationLockModel?.findOne;
+    const origLockUpdateOne = MigrationLockModel?.updateOne;
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    let connectCalls = 0;
+    let lockCalls = 0;
+    let ledgerReads = 0;
+    let ledgerWrites = 0;
+    let simReady = 0;
+
+    try {
+      process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/guard_db';
+      process.env.MONGODB_DB_NAME = 'guard_db';
+      Object.defineProperty(mongoose.connection, 'readyState', {
+        get: () => simReady,
+        configurable: true,
+      });
+      Object.defineProperty(mongoose.connection, 'name', {
+        value: 'guard_db',
+        configurable: true,
+      });
+      (mongoose as unknown as { connect: unknown }).connect = async () => {
+        connectCalls++;
+        simReady = 1;
+        return mongoose;
+      };
+      MigrationRecord.find = (() => {
+        ledgerReads++;
+        return { sort: () => ({ lean: async () => [] }) };
+      }) as unknown as typeof MigrationRecord.find;
+      MigrationRecord.create = (async () => {
+        ledgerWrites++;
+        return [];
+      }) as unknown as typeof MigrationRecord.create;
+      if (MigrationLockModel) {
+        MigrationLockModel.findOneAndUpdate = async () => {
+          lockCalls++;
+          return null;
+        };
+      }
+
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+            expectedHost: 'offline-stub.invalid',
+          }),
+        /expected-db=<dbName> and --expected-host=<host> are required/i
+      );
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+            expectedDb: 'guard_db',
+          }),
+        /expected-db=<dbName> and --expected-host=<host> are required/i
+      );
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: false,
+            expectedDb: 'guard_db',
+            expectedHost: 'offline-stub.invalid',
+          }),
+        /Migration apply blocked.*--confirm-production/i
+      );
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: false,
+            confirmProduction: 1 as unknown as boolean,
+            expectedDb: 'guard_db',
+            expectedHost: 'offline-stub.invalid',
+          }),
+        /Migration apply blocked.*--confirm-production/i
+      );
+      assert.equal(connectCalls, 0);
+      assert.equal(lockCalls, 0);
+      assert.equal(ledgerReads, 0);
+      assert.equal(ledgerWrites, 0);
+    } finally {
+      (mongoose as unknown as { connect: unknown }).connect = origConnect;
+      MigrationRecord.find = origRecordFind;
+      MigrationRecord.create = origRecordCreate;
+      if (MigrationLockModel) {
+        MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
+        MigrationLockModel.findOne = origLockFindOne;
+        MigrationLockModel.updateOne = origLockUpdateOne;
+      }
+      if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+      if (origNameDesc) Object.defineProperty(mongoose.connection, 'name', origNameDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).name;
+      if (origEnvUri === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = origEnvUri;
+      if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
+      else process.env.MONGODB_DB_NAME = origEnvDbName;
+      const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache) {
+        cache.conn = null;
+        cache.promise = null;
+      }
     }
   });
 

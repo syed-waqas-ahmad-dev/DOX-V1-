@@ -3670,9 +3670,23 @@ async function runMatrix() {
     const origCtCreateIdx = ConsumedToken.createIndexes.bind(ConsumedToken);
     const origRlCreateIdx = RateLimit.createIndexes.bind(RateLimit);
 
-    const origPriorUps = migrationRegistry
-      .filter((s) => s.name !== step006Name)
-      .map((s) => ({ step: s, origUp: s.up }));
+    const { TrackingAttempt } = await import('../models/TrackingAttempt');
+    const origPriorSpies = [
+      { target: Product as unknown as Record<string, unknown>, key: 'createIndexes', orig: Product.createIndexes },
+      { target: Order as unknown as Record<string, unknown>, key: 'createIndexes', orig: Order.createIndexes },
+      { target: User as unknown as Record<string, unknown>, key: 'find', orig: User.find },
+      { target: Product as unknown as Record<string, unknown>, key: 'find', orig: Product.find },
+      {
+        target: TrackingAttempt as unknown as Record<string, unknown>,
+        key: 'createIndexes',
+        orig: TrackingAttempt.createIndexes,
+      },
+      {
+        target: Order.collection as unknown as Record<string, unknown>,
+        key: 'createIndex',
+        orig: Order.collection.createIndex,
+      },
+    ];
 
     const origSuite8ReadyState = simulatedReadyState;
     const origSuite8Uri = process.env.MONGODB_URI;
@@ -3703,9 +3717,10 @@ async function runMatrix() {
         configurable: true,
       });
       let priorStepsCalled = 0;
-      for (const item of origPriorUps) {
-        item.step.up = async () => {
+      for (const spy of origPriorSpies) {
+        spy.target[spy.key] = async () => {
           priorStepsCalled++;
+          throw new Error(`Unexpected prior-step call: ${spy.key}`);
         };
       }
 
@@ -3949,8 +3964,8 @@ async function runMatrix() {
         'Step 006 surfaces clear E11000 and IndexOptionsConflict messages and rejects unknown --step names'
       );
     } finally {
-      for (const item of origPriorUps) {
-        item.step.up = item.origUp;
+      for (const spy of origPriorSpies) {
+        spy.target[spy.key] = spy.orig;
       }
       VerificationToken.collection.indexes = origVtIndexes;
       OtpVerification.collection.indexes = origOtpIndexes;

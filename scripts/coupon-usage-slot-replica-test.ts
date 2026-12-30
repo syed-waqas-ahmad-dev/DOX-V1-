@@ -29,7 +29,8 @@ import { Product } from '../models/Product';
 import { RateLimit } from '../models/RateLimit';
 import { User } from '../models/User';
 import { resetTransactionTopologyCache } from '../lib/services/wallet.service';
-import { migrationRegistry } from '../lib/db/migrate';
+import { MigrationRecord, migrationRegistry, runMigrations } from '../lib/db/migrate';
+import { disconnectFromDatabase, extractMongoHostInfo } from '../lib/db/connect';
 
 interface MongoMemoryReplSetLike {
   getUri(): string;
@@ -858,8 +859,52 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------------
     const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes');
     assert.ok(step010, 'Missing step 010_create_coupon_usage_slot_indexes');
+    assert.equal(step010.hasDryRun, true);
+    assert.equal('up' in step010, false);
+    assert.equal('dryRun' in step010, false);
+
+    const isolatedHostInfo = extractMongoHostInfo(envHandle.uri);
+    assert.ok(
+      isolatedHostInfo.hosts.length > 0 && isolatedHostInfo.hosts.every((h) => isLocalHostAddress(h)),
+      `Isolated replica-set host check failed: ${JSON.stringify(isolatedHostInfo.hosts)}`
+    );
+    const isolatedExpectedHost = isolatedHostInfo.hosts.join(',');
+
+    const runStep010Protected = async (dryRun: boolean): Promise<void> => {
+      await disconnectFromDatabase();
+      const prevUri = process.env.MONGODB_URI;
+      const prevDbName = process.env.MONGODB_DB_NAME;
+      process.env.MONGODB_URI = envHandle.uri;
+      process.env.MONGODB_DB_NAME = 'ox_shoes_isolated_test';
+      try {
+        const report = await runMigrations({
+          onlyStep: '010_create_coupon_usage_slot_indexes',
+          dryRun,
+          ...(dryRun ? {} : { confirmProduction: true }),
+          expectedDb: 'ox_shoes_isolated_test',
+          expectedHost: isolatedExpectedHost,
+        });
+        if (!report.success) {
+          throw new Error(report.errors?.join('\n') || 'Step 010 migration failed');
+        }
+      } finally {
+        if (prevUri === undefined) delete process.env.MONGODB_URI;
+        else process.env.MONGODB_URI = prevUri;
+        if (prevDbName === undefined) delete process.env.MONGODB_DB_NAME;
+        else process.env.MONGODB_DB_NAME = prevDbName;
+      }
+    };
 
     const resetRawCouponUsageCollection = async (docs: Array<Record<string, unknown>>) => {
+      if (mongoose.connection.readyState === 0) {
+        await mongoose.connect(envHandle.uri, {
+          dbName: 'ox_shoes_isolated_test',
+          maxPoolSize: 20,
+          serverSelectionTimeoutMS: 5000,
+        });
+      }
+      await MigrationRecord.deleteMany({ name: '010_create_coupon_usage_slot_indexes' }).catch(() => {});
+      await mongoose.connection.db!.collection('__migration_lock').deleteMany({}).catch(() => {});
       const col = CouponUsage.collection;
       await col.drop().catch(() => {});
       await mongoose.connection.db!.createCollection(col.collectionName);
@@ -876,7 +921,10 @@ async function main(): Promise<void> {
       await resetRawCouponUsageCollection(docs);
       assert.equal((await CouponUsage.collection.indexes()).length, 1, 'Expected only _id_ before preflight');
 
-      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+      for (const exec of [
+        () => runStep010Protected(true),
+        () => runStep010Protected(false),
+      ]) {
         await assert.rejects(exec, (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, expectedErrPattern);
@@ -970,10 +1018,10 @@ async function main(): Promise<void> {
         { couponId, orderId: new Types.ObjectId(), usageSlot: 'legacy-slot', guestPhone: '', discountApplied: 100 },
       ]);
 
-      await step010.dryRun!();
+      await runStep010Protected(true);
       assert.equal((await CouponUsage.collection.indexes()).length, 1, 'dryRun must create zero indexes');
 
-      await step010.up();
+      await runStep010Protected(false);
       const indexes = (await CouponUsage.collection.indexes()) as MongoIndexInfoLike[];
       assert.equal(indexes.length, 4, 'up() must create only the 3 usageSlot partial unique indexes');
       const createdNames = indexes.map((i) => i.name).filter((n) => n !== '_id_').sort();
@@ -1007,9 +1055,9 @@ async function main(): Promise<void> {
         { couponId: validOid, orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
         { orderId: new Types.ObjectId(), discountApplied: 100 },
       ]);
-      await step010.dryRun!();
+      await runStep010Protected(true);
       assert.equal((await CouponUsage.collection.indexes()).length, 1);
-      await step010.up();
+      await runStep010Protected(false);
       assert.equal((await CouponUsage.collection.indexes()).length, 4);
     });
 
@@ -1026,11 +1074,11 @@ async function main(): Promise<void> {
       console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
       console.warn = (...args: unknown[]) => warns.push(args.map(String).join(' '));
       try {
-        await step010.dryRun!();
+        await runStep010Protected(true);
         assert.equal((await CouponUsage.collection.indexes()).length, 1);
         assert.ok(logs.some((l) => l.includes('invalidOrderIdCount=2')));
         assert.equal(logs.join('\n').includes('invalid-order-ref'), false);
-        await step010.up();
+        await runStep010Protected(false);
         assert.equal((await CouponUsage.collection.indexes()).length, 4);
         assert.ok(warns.some((w) => w.includes('found 2 record(s)') && w.includes('warning only')));
         assert.equal(warns.join('\n').includes('invalid-order-ref'), false);
@@ -1053,7 +1101,10 @@ async function main(): Promise<void> {
         }
       );
 
-      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+      for (const exec of [
+        () => runStep010Protected(true),
+        () => runStep010Protected(false),
+      ]) {
         await assert.rejects(exec, /IndexOptionsConflict[\s\S]*collation/i);
         const idxs = (await col.indexes()) as MongoIndexInfoLike[];
         assert.equal(idxs.length, 2, 'Custom-collated existing index must never be dropped or replaced');
@@ -1065,7 +1116,10 @@ async function main(): Promise<void> {
       await mongoose.connection.db!.createCollection(col.collectionName, {
         collation: { locale: 'en', strength: 2 },
       });
-      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+      for (const exec of [
+        () => runStep010Protected(true),
+        () => runStep010Protected(false),
+      ]) {
         await assert.rejects(exec, /IndexOptionsConflict[\s\S]*default collation/i);
         assert.equal((await col.indexes()).length, 1, 'No index may be created under non-simple default collation');
       }

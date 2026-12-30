@@ -66,14 +66,25 @@ const MigrationLock: Model<IMigrationLock> =
   model<IMigrationLock>('MigrationLock', lockSchema);
 
 /**
- * Individual migration definition contract
+ * Internal migration definition contract (never exported with executable handlers).
  */
-export interface MigrationStep {
+interface InternalMigrationStep {
   name: string;
   description: string;
   up: () => Promise<void>;
   dryRun?: () => Promise<void>;
   down?: () => Promise<void>;
+}
+
+/**
+ * Public immutable metadata describing a registered migration step.
+ * Exposes zero executable handlers so callers cannot bypass runMigrations().
+ */
+export interface MigrationStepMetadata {
+  readonly name: string;
+  readonly description: string;
+  readonly hasDryRun: boolean;
+  readonly hasDown: boolean;
 }
 
 interface RawMongoIndexInfo {
@@ -327,9 +338,9 @@ async function executeStep006(dryRun: boolean): Promise<void> {
 }
 
 /**
- * Built-in migrations registry
+ * Internal built-in migrations registry (private — executable handlers must run via runMigrations()).
  */
-export const migrationRegistry: MigrationStep[] = [
+const internalMigrationRegistry: InternalMigrationStep[] = [
   {
     name: '001_create_compound_indexes',
     description: 'Ensure all compound and text indexes across Product, Order, and Review collections',
@@ -527,6 +538,22 @@ export const migrationRegistry: MigrationStep[] = [
     },
   },
 ];
+
+/**
+ * Public immutable, non-executable migration registry metadata.
+ * All execution must go through runMigrations() so targeting, confirmation,
+ * locking, heartbeat, and ledger protections cannot be bypassed.
+ */
+export const migrationRegistry: readonly MigrationStepMetadata[] = Object.freeze(
+  internalMigrationRegistry.map((step) =>
+    Object.freeze({
+      name: step.name,
+      description: step.description,
+      hasDryRun: typeof step.dryRun === 'function',
+      hasDown: typeof step.down === 'function',
+    })
+  )
+);
 
 function normalizeCollationSpec(collation: unknown): string {
   if (!collation || typeof collation !== 'object' || Array.isArray(collation)) {
@@ -1607,7 +1634,7 @@ async function runMigrationsInternal(
   const newlyApplied: string[] = [];
   const errors: string[] = [];
 
-  for (const step of migrationRegistry) {
+  for (const step of internalMigrationRegistry) {
     if (onlyStep && step.name !== onlyStep) {
       continue;
     }
@@ -1674,7 +1701,7 @@ async function runMigrationsInternal(
   }
 
   return {
-    totalRegistered: migrationRegistry.length,
+    totalRegistered: internalMigrationRegistry.length,
     alreadyApplied: executed.length,
     newlyApplied,
     currentBatch: newlyApplied.length > 0 ? nextBatch : maxBatch,
@@ -1711,7 +1738,7 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
   if (onlyStep && runAll) {
     throw new Error('Cannot combine --step=<name> and --all in the same invocation.');
   }
-  if (onlyStep && !migrationRegistry.some((step) => step.name === onlyStep)) {
+  if (onlyStep && !internalMigrationRegistry.some((step) => step.name === onlyStep)) {
     throw new Error(`Unknown migration step "${onlyStep}".`);
   }
   if (expectedHost) {
@@ -1800,7 +1827,7 @@ export async function runMigrations(options?: RunMigrationsOptions): Promise<Mig
     const pendingSteps: string[] = [];
     const errors: string[] = [];
 
-    for (const step of migrationRegistry) {
+    for (const step of internalMigrationRegistry) {
       if (onlyStep && step.name !== onlyStep) {
         continue;
       }
@@ -1822,7 +1849,7 @@ export async function runMigrations(options?: RunMigrationsOptions): Promise<Mig
     }
 
     return {
-      totalRegistered: migrationRegistry.length,
+      totalRegistered: internalMigrationRegistry.length,
       alreadyApplied: executed.length,
       newlyApplied: [],
       pendingSteps,

@@ -1685,7 +1685,7 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
   const onlyStep = options?.onlyStep?.trim() || undefined;
   const runAll = Boolean(options?.runAll);
   const dryRun = Boolean(options?.dryRun);
-  const confirmProduction = Boolean(options?.confirmProduction);
+  const confirmProduction = options?.confirmProduction === true;
   const expectedDb = options?.expectedDb?.trim() || undefined;
   const expectedHost = options?.expectedHost?.trim() || undefined;
 
@@ -1710,9 +1710,9 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
     );
   }
 
-  if (process.env.NODE_ENV === 'production' && !dryRun && !confirmProduction) {
+  if (!dryRun && !confirmProduction) {
     throw new Error(
-      'Production migration blocked (fail-closed): NODE_ENV=production without --dry-run requires --confirm-production, --expected-db=<dbName>, and --expected-host=<host>.'
+      'Migration apply blocked (fail-closed): non-dry-run migration execution requires --confirm-production (confirmProduction: true) regardless of NODE_ENV, in addition to --expected-db=<dbName> and --expected-host=<host>.'
     );
   }
 
@@ -1722,7 +1722,7 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
 /**
  * Executes pending database migrations sequentially with a distributed lock and supervised heartbeat.
  * Requires explicit `onlyStep` or `runAll: true`. Always connects with `autoIndex: false`.
- * Enforces fail-closed production guard (`confirmProduction` + `expectedDb` + `expectedHost`).
+ * Enforces fail-closed guard (`expectedDb` + `expectedHost`, plus `confirmProduction` for all non-dry-run applies) regardless of NODE_ENV.
  */
 export async function runMigrations(options?: RunMigrationsOptions): Promise<MigrationReport> {
   const { onlyStep, dryRun, expectedDb, expectedHost } = validateMigrationOptions(options);

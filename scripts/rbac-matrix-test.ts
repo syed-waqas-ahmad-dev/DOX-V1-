@@ -3832,6 +3832,7 @@ async function runMatrix() {
       resetSuite8FreshConnection();
       const applyReport = await runMigrations({
         onlyStep: step006Name,
+        confirmProduction: true,
         expectedDb: 'oxshoes_suite8_test',
         expectedHost: 'offline-stub.invalid',
       });
@@ -3867,6 +3868,7 @@ async function runMatrix() {
       resetSuite8FreshConnection();
       const dupReport = await runMigrations({
         onlyStep: step006Name,
+        confirmProduction: true,
         expectedDb: 'oxshoes_suite8_test',
         expectedHost: 'offline-stub.invalid',
       });
@@ -3887,6 +3889,7 @@ async function runMatrix() {
       resetSuite8FreshConnection();
       const conflictReport = await runMigrations({
         onlyStep: step006Name,
+        confirmProduction: true,
         expectedDb: 'oxshoes_suite8_test',
         expectedHost: 'offline-stub.invalid',
       });
@@ -3907,6 +3910,7 @@ async function runMatrix() {
       resetSuite8FreshConnection();
       const e11000Report = await runMigrations({
         onlyStep: step006Name,
+        confirmProduction: true,
         expectedDb: 'oxshoes_suite8_test',
         expectedHost: 'offline-stub.invalid',
       });
@@ -3921,6 +3925,7 @@ async function runMatrix() {
       resetSuite8FreshConnection();
       const mongoConflictReport = await runMigrations({
         onlyStep: step006Name,
+        confirmProduction: true,
         expectedDb: 'oxshoes_suite8_test',
         expectedHost: 'offline-stub.invalid',
       });

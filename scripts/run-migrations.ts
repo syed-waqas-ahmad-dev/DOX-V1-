@@ -10,7 +10,7 @@ import {
 } from '../lib/db/connect';
 
 const USAGE_TEXT =
-  'Usage: npx tsx scripts/run-migrations.ts (--step=<name> | --all) --expected-db=<dbName> --expected-host=<host> [--dry-run] [--confirm-production]';
+  'Usage: npx tsx scripts/run-migrations.ts (--step=<name> | --all) --expected-db=<dbName> --expected-host=<host> (--dry-run | --confirm-production)';
 
 export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
   const options: RunMigrationsOptions = {};
@@ -98,9 +98,9 @@ export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
       `Refusing to run migrations without --expected-db=<dbName> and --expected-host=<host> (required regardless of NODE_ENV). ${USAGE_TEXT}`
     );
   }
-  if (process.env.NODE_ENV === 'production' && !options.dryRun && !options.confirmProduction) {
+  if (!options.dryRun && options.confirmProduction !== true) {
     throw new Error(
-      `Refusing to apply migrations in production without --confirm-production, --expected-db=<dbName>, and --expected-host=<host>. ${USAGE_TEXT}`
+      `Refusing to apply migrations without --confirm-production (required for all non-dry-run applies regardless of NODE_ENV). ${USAGE_TEXT}`
     );
   }
 

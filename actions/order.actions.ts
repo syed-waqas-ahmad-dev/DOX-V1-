@@ -1930,6 +1930,18 @@ export async function updateOrderStatus(
       );
     }
 
+    if (
+      cleanUpdates.paymentStatus === PaymentStatus.REFUNDED ||
+      cleanUpdates.paymentStatus === PaymentStatus.PARTIALLY_REFUNDED
+    ) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return errorResponse(
+          'Unauthorized: Elevated administrator clearance required to mark orders as refunded or partially refunded.'
+        );
+      }
+    }
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {

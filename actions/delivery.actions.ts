@@ -447,12 +447,12 @@ export async function createDeliveryPartner(
   input: CreateDeliveryPartnerInput
 ): Promise<ActionResult<DeliveryPartnerClientRecord>> {
   try {
-    const adminAuth = await verifyDepartmentAuth({
-      requiredDepartment: Department.DELIVERY,
-      requiredPermission: 'delivery:partners',
-    });
+    // Creating a rider account sets an initial password; restrict to elevated admins (SUPER_ADMIN / ADMIN).
+    const adminAuth = await verifyElevatedAdminAuth();
     if (!adminAuth.authorized || !adminAuth.userId || !adminAuth.role) {
-      return errorResponse('Unauthorized: Administrative clearance with partner management permission required.');
+      return errorResponse(
+        'Unauthorized: Elevated administrator clearance required to create delivery partner accounts with an initial password.'
+      );
     }
 
     if (!input.name?.trim() || !input.phone?.trim() || !input.password?.trim()) {
@@ -585,10 +585,22 @@ export async function updateDeliveryPartner(
       );
     }
 
-    // Non-financial partner profile updates retain delivery:partners authorization
-    const adminAuth = await verifyDeliveryAdminAuth('delivery:partners');
+    const attemptsPasswordChange =
+      input.password !== undefined &&
+      input.password !== null &&
+      (typeof input.password !== 'string' || input.password.length > 0);
+
+    // Setting/resetting a rider password requires elevated admin (SUPER_ADMIN / ADMIN).
+    // Non-password partner profile updates retain delivery:partners authorization.
+    const adminAuth = attemptsPasswordChange
+      ? await verifyElevatedAdminAuth()
+      : await verifyDeliveryAdminAuth('delivery:partners');
     if (!adminAuth.authorized) {
-      return errorResponse('Unauthorized: Administrative clearance with partner management permission required.');
+      return errorResponse(
+        attemptsPasswordChange
+          ? 'Unauthorized: Elevated administrator clearance required to reset a rider password.'
+          : 'Unauthorized: Administrative clearance with partner management permission required.'
+      );
     }
 
     let trimmedNewPassword: string | undefined;

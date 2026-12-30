@@ -5,14 +5,14 @@ import { authOptions } from '@/lib/auth';
 import {
   isElevatedAdminRole,
   verifyDeliveryAdminAuth,
-  verifyDepartmentAuth,
+  verifyElevatedAdminAuth,
 } from '@/lib/auth-guard';
 import { apiErrorResponse } from '@/lib/api-error';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { DeliveryPartner } from '@/models/DeliveryPartner';
 import { MockDb } from '@/lib/db/mock-store';
 import { resolveCityCoordinates } from '@/lib/cities';
-import { DeliveryPartnerStatus, Department } from '@/types';
+import { DeliveryPartnerStatus } from '@/types';
 import {
   DEFAULT_DELIVERY_PARTNER_PHOTO,
   DELIVERY_PARTNER_PHOTO_MAX_SIZE_BYTES,
@@ -433,16 +433,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2. Enforce existing delivery partner management RBAC with live DB role resolution
-    const adminAuth = await verifyDepartmentAuth({
-      requiredDepartment: Department.DELIVERY,
-      requiredPermission: 'delivery:partners',
-    });
+    // 2. Enforce elevated admin RBAC (SUPER_ADMIN / ADMIN) for initial-password account creation
+    const adminAuth = await verifyElevatedAdminAuth();
     if (!adminAuth.authorized || !adminAuth.userId || !adminAuth.role) {
       return NextResponse.json(
         {
           success: false,
-          error: 'Unauthorized: Administrative clearance with partner management permission required.',
+          error:
+            'Unauthorized: Elevated administrator clearance required to create delivery partner accounts with an initial password.',
         },
         { status: 403 }
       );
@@ -807,6 +805,23 @@ export async function PATCH(req: NextRequest) {
     const area = getStringField(formData, 'area');
     const city = getStringField(formData, 'city');
     const status = getStringField(formData, 'status');
+    const rawPasswordEntry = formData.get('password');
+    const attemptsPasswordChange =
+      rawPasswordEntry !== null &&
+      (typeof rawPasswordEntry !== 'string' || rawPasswordEntry.length > 0);
+    if (attemptsPasswordChange) {
+      const elevatedAuth = await verifyElevatedAdminAuth();
+      if (!elevatedAuth.authorized) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Unauthorized: Elevated administrator clearance required to reset a rider password.',
+          },
+          { status: 403 }
+        );
+      }
+    }
+
     const password = getStringField(formData, 'password');
     const removePhoto = getStringField(formData, 'removePhoto') === 'true';
 
@@ -818,6 +833,7 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Invalid partner status.' }, { status: 400 });
     }
 
+    let trimmedNewPassword: string | undefined;
     if (password) {
       const passwordCheck = validateRiderPassword(password);
       if (!passwordCheck.valid) {
@@ -826,6 +842,7 @@ export async function PATCH(req: NextRequest) {
           { status: 400 }
         );
       }
+      trimmedNewPassword = passwordCheck.trimmed;
     }
 
     // 4. Validate optional replacement photo independently on server
@@ -900,7 +917,7 @@ export async function PATCH(req: NextRequest) {
       if (area) updates.area = area;
       if (city) updates.city = city;
       if (status) updates.status = status;
-      if (password) updates.password = password;
+      if (trimmedNewPassword !== undefined) updates.password = trimmedNewPassword;
       if (uploadedAsset) {
         updates.photo = uploadedAsset.secureUrl;
       } else if (removePhoto) {
@@ -1007,8 +1024,8 @@ export async function PATCH(req: NextRequest) {
     if (area) partner.area = area;
     if (city) partner.city = city;
     if (status) partner.status = status as DeliveryPartnerStatus;
-    if (password) {
-      partner.password = password;
+    if (trimmedNewPassword !== undefined) {
+      partner.password = trimmedNewPassword;
       partner.tokenVersion = (partner.tokenVersion ?? 0) + 1;
     }
 

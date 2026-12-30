@@ -648,10 +648,24 @@ async function checkCollectionDefaultCollation(
         options?: Record<string, unknown>
       ) => { toArray: () => Promise<Array<{ options?: { collation?: unknown } }>> };
     };
+    conn?: {
+      db?: {
+        listCollections?: (
+          filter?: Record<string, unknown>,
+          options?: Record<string, unknown>
+        ) => { toArray: () => Promise<Array<{ options?: { collation?: unknown } }>> };
+      };
+    };
   }
 ): Promise<void> {
-  const listCollections = collection.db?.listCollections;
-  if (typeof listCollections !== 'function') {
+  const dbHandle =
+    typeof collection.db?.listCollections === 'function'
+      ? collection.db
+      : typeof collection.conn?.db?.listCollections === 'function'
+        ? collection.conn.db
+        : undefined;
+  const listCollections = dbHandle?.listCollections;
+  if (!dbHandle || typeof listCollections !== 'function') {
     throw new Error(
       `[010] [${collectionName}] Failed to inspect collection metadata for default collation (db.listCollections unavailable). No documents or indexes were modified.`
     );
@@ -660,7 +674,7 @@ async function checkCollectionDefaultCollation(
   let collectionInfos: Array<{ options?: { collation?: unknown } }> = [];
   try {
     collectionInfos = await listCollections
-      .call(collection.db, { name: collectionName }, { nameOnly: false })
+      .call(dbHandle, { name: collectionName }, { nameOnly: false })
       .toArray();
   } catch (err: unknown) {
     const details = extractMongoErrorDetails(err);

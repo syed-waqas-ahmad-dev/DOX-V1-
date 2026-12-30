@@ -2038,6 +2038,7 @@ async function run(): Promise<void> {
     const origCountDocs = CouponUsage.countDocuments;
     const origAggregate = CouponUsage.aggregate;
     const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+    const origConnDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'conn');
 
     let createCalls = 0;
     let dropCalls = 0;
@@ -2123,9 +2124,103 @@ async function run(): Promise<void> {
       setCollectionCollation({ locale: 'simple', strength: 2 });
       await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*strength/i);
 
-      // 5. Missing db.listCollections fails closed
+      // 5. Missing db.listCollections on both collection.db and collection.conn?.db fails closed
       Object.defineProperty(CouponUsage.collection, 'db', { value: {}, configurable: true });
+      Object.defineProperty(CouponUsage.collection, 'conn', { value: { db: {} }, configurable: true });
       await assert.rejects(() => step010.dryRun!(), /listCollections unavailable/i);
+      Object.defineProperty(CouponUsage.collection, 'db', { value: undefined, configurable: true });
+      Object.defineProperty(CouponUsage.collection, 'conn', { value: undefined, configurable: true });
+      await assert.rejects(() => step010.dryRun!(), /listCollections unavailable/i);
+
+      // 5b. Mongoose 9 shape: collection.db is undefined, resolved via collection.conn.db with correct `this` binding
+      let connListThis: unknown = null;
+      let connListArgs: unknown[] = [];
+      const connDbSimple = {
+        listCollections(this: unknown, ...args: unknown[]) {
+          connListThis = this;
+          connListArgs = args;
+          return {
+            toArray: async () => [{ options: { collation: { locale: 'simple' } } }],
+          };
+        },
+      };
+      Object.defineProperty(CouponUsage.collection, 'db', { value: undefined, configurable: true });
+      Object.defineProperty(CouponUsage.collection, 'conn', {
+        value: { db: connDbSimple },
+        configurable: true,
+      });
+      CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+      await step010.dryRun!();
+      assert.equal(connListThis, connDbSimple, 'listCollections must be bound to collection.conn.db');
+      assert.deepEqual(connListArgs, [{ name: 'couponusages' }, { nameOnly: false }]);
+
+      // 5c. Non-simple default collation via collection.conn.db still fails closed
+      Object.defineProperty(CouponUsage.collection, 'conn', {
+        value: {
+          db: {
+            listCollections: () => ({
+              toArray: async () => [{ options: { collation: { locale: 'en', strength: 2 } } }],
+            }),
+          },
+        },
+        configurable: true,
+      });
+      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*default collation/i);
+      await assert.rejects(() => step010.up(), /IndexOptionsConflict[\s\S]*default collation/i);
+      assert.equal(createCalls, 0);
+      assert.equal(dropCalls, 0);
+
+      // 5d. listCollections error via collection.conn.db fails closed & redacts URI
+      Object.defineProperty(CouponUsage.collection, 'conn', {
+        value: {
+          db: {
+            listCollections: () => ({
+              toArray: async () => {
+                throw new Error('ConnMeta mongodb+srv://u:p@connmeta.invalid/db?tok=topsecret');
+              },
+            }),
+          },
+        },
+        configurable: true,
+      });
+      await assert.rejects(
+        () => step010.dryRun!(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.ok(err.message.includes('mongodb://[redacted]'));
+          assert.equal(err.message.includes('connmeta.invalid'), false);
+          assert.equal(err.message.includes('topsecret'), false);
+          return true;
+        }
+      );
+
+      // 5e. collection.db takes precedence over collection.conn.db when both expose listCollections()
+      let preferredDbCalled = false;
+      let fallbackDbCalled = false;
+      let preferredDbThis: unknown = null;
+      const preferredDb = {
+        listCollections(this: unknown) {
+          preferredDbCalled = true;
+          preferredDbThis = this;
+          return { toArray: async () => [{ options: {} }] };
+        },
+      };
+      Object.defineProperty(CouponUsage.collection, 'db', { value: preferredDb, configurable: true });
+      Object.defineProperty(CouponUsage.collection, 'conn', {
+        value: {
+          db: {
+            listCollections: () => {
+              fallbackDbCalled = true;
+              return { toArray: async () => [{ options: {} }] };
+            },
+          },
+        },
+        configurable: true,
+      });
+      await step010.dryRun!();
+      assert.equal(preferredDbCalled, true);
+      assert.equal(preferredDbThis, preferredDb);
+      assert.equal(fallbackDbCalled, false);
 
       // 6. listCollections non-NamespaceNotFound error fails closed & redacts URI; exact args verified
       let capturedListArgs: unknown[] = [];
@@ -2171,6 +2266,8 @@ async function run(): Promise<void> {
     } finally {
       if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
       else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
+      if (origConnDesc) Object.defineProperty(CouponUsage.collection, 'conn', origConnDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).conn;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.collection.dropIndex = origDropIndex;

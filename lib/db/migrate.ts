@@ -403,9 +403,9 @@ export const migrationRegistry: MigrationStep[] = [
      ==========================================================================
      (a) Exact commands to run safely (without running unrecorded steps 001-005):
          1. Dry-run (read-only conflict & duplicate checks; writes no lock/ledger):
-            npx tsx scripts/run-migrations.ts --step=006_create_security_token_and_rate_limit_indexes --dry-run
+            npx tsx scripts/run-migrations.ts --step=006_create_security_token_and_rate_limit_indexes --dry-run --expected-db=<dbName> --expected-host=<host>
          2. Apply Step 006 only:
-            npx tsx scripts/run-migrations.ts --step=006_create_security_token_and_rate_limit_indexes
+            npx tsx scripts/run-migrations.ts --step=006_create_security_token_and_rate_limit_indexes --confirm-production --expected-db=<dbName> --expected-host=<host>
 
      (b) Dev/Staging Cleanup Note (DO NOT automate in Step 006):
          Databases previously created with Mongoose `autoIndex: true` may already
@@ -440,9 +440,9 @@ export const migrationRegistry: MigrationStep[] = [
      Always pass NODE_ENV=production so lib/db/connect.ts keeps autoIndex: false
      during dry-runs and explicit migrations:
        1. Dry-run (read-only conflict & compound duplicate checks; no writes):
-          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=007_create_rider_ledger_indexes --dry-run
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=007_create_rider_ledger_indexes --dry-run --expected-db=<dbName> --expected-host=<host>
        2. Apply Step 007 only:
-          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=007_create_rider_ledger_indexes
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=007_create_rider_ledger_indexes --confirm-production --expected-db=<dbName> --expected-host=<host>
      ========================================================================== */
   {
     name: '007_create_rider_ledger_indexes',

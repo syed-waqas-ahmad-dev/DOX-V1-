@@ -3797,7 +3797,12 @@ async function runMatrix() {
 
       // 3a. Dry-run skips 001-005, writes no lock or ledger, runs no createIndexes()
       resetSuite8FreshConnection();
-      const dryRunReport = await runMigrations({ onlyStep: step006Name, dryRun: true });
+      const dryRunReport = await runMigrations({
+        onlyStep: step006Name,
+        dryRun: true,
+        expectedDb: 'oxshoes_suite8_test',
+        expectedHost: 'offline-stub.invalid',
+      });
       assert(
         dryRunReport.success &&
           dryRunReport.dryRun === true &&
@@ -3825,7 +3830,11 @@ async function runMatrix() {
       ledgerCreates = [];
       maxConcurrent = 0;
       resetSuite8FreshConnection();
-      const applyReport = await runMigrations({ onlyStep: step006Name });
+      const applyReport = await runMigrations({
+        onlyStep: step006Name,
+        expectedDb: 'oxshoes_suite8_test',
+        expectedHost: 'offline-stub.invalid',
+      });
       assert(
         applyReport.success &&
           priorStepsCalled === 0 &&
@@ -3856,7 +3865,11 @@ async function runMatrix() {
       ledgerCreates = [];
       duplicateTarget = 'consumedtokens';
       resetSuite8FreshConnection();
-      const dupReport = await runMigrations({ onlyStep: step006Name });
+      const dupReport = await runMigrations({
+        onlyStep: step006Name,
+        expectedDb: 'oxshoes_suite8_test',
+        expectedHost: 'offline-stub.invalid',
+      });
       duplicateTarget = null;
       assert(
         !dupReport.success &&
@@ -3872,7 +3885,11 @@ async function runMatrix() {
       callTrace.length = 0;
       conflictTarget = 'ratelimits';
       resetSuite8FreshConnection();
-      const conflictReport = await runMigrations({ onlyStep: step006Name });
+      const conflictReport = await runMigrations({
+        onlyStep: step006Name,
+        expectedDb: 'oxshoes_suite8_test',
+        expectedHost: 'offline-stub.invalid',
+      });
       conflictTarget = null;
       assert(
         !conflictReport.success &&
@@ -3888,7 +3905,11 @@ async function runMatrix() {
         error: { code: 11000, message: 'E11000 duplicate key error collection: otpverifications' },
       };
       resetSuite8FreshConnection();
-      const e11000Report = await runMigrations({ onlyStep: step006Name });
+      const e11000Report = await runMigrations({
+        onlyStep: step006Name,
+        expectedDb: 'oxshoes_suite8_test',
+        expectedHost: 'offline-stub.invalid',
+      });
       createErrorTarget = {
         target: 'verificationtokens',
         error: {
@@ -3898,7 +3919,11 @@ async function runMatrix() {
         },
       };
       resetSuite8FreshConnection();
-      const mongoConflictReport = await runMigrations({ onlyStep: step006Name });
+      const mongoConflictReport = await runMigrations({
+        onlyStep: step006Name,
+        expectedDb: 'oxshoes_suite8_test',
+        expectedHost: 'offline-stub.invalid',
+      });
       createErrorTarget = null;
 
       let unknownStepRejected = false;

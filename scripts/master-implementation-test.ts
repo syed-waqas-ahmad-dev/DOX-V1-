@@ -173,9 +173,13 @@ async function run(): Promise<void> {
     const parsedStep = parseMigrationCliArgs([
       '--step=008_create_order_verification_token_partial_index',
       '--dry-run',
+      '--expected-db=oxshoes_test',
+      '--expected-host=offline-stub.invalid',
     ]);
     assert.equal(parsedStep.onlyStep, '008_create_order_verification_token_partial_index');
     assert.equal(parsedStep.dryRun, true);
+    assert.equal(parsedStep.expectedDb, 'oxshoes_test');
+    assert.equal(parsedStep.expectedHost, 'offline-stub.invalid');
   });
 
   await test('A6: Production migration without --confirm-production, --expected-db, and --expected-host fails closed', () => {
@@ -189,7 +193,7 @@ async function run(): Promise<void> {
             onlyStep: '009_create_delivery_assignment_active_unique_index',
             dryRun: false,
           } as RunMigrationsOptions),
-        /Production migration blocked/i
+        /expected-db=<dbName> and --expected-host=<host> are required regardless of NODE_ENV/i
       );
       assert.throws(
         () =>
@@ -199,6 +203,16 @@ async function run(): Promise<void> {
             confirmProduction: true,
             expectedDb: 'oxshoes_prod',
           }),
+        /expected-db=<dbName> and --expected-host=<host> are required regardless of NODE_ENV/i
+      );
+      assert.throws(
+        () =>
+          validateMigrationOptions({
+            onlyStep: '009_create_delivery_assignment_active_unique_index',
+            dryRun: false,
+            expectedDb: 'oxshoes_prod',
+            expectedHost: 'cluster0.fake.mongodb.net',
+          }),
         /Production migration blocked/i
       );
       assert.throws(
@@ -207,7 +221,7 @@ async function run(): Promise<void> {
             onlyStep: '009_create_delivery_assignment_active_unique_index',
             dryRun: true,
           }),
-        /dry-run blocked/i
+        /expected-db=<dbName> and --expected-host=<host> are required regardless of NODE_ENV/i
       );
       assert.throws(
         () =>
@@ -216,7 +230,7 @@ async function run(): Promise<void> {
             dryRun: true,
             expectedDb: 'oxshoes_prod',
           }),
-        /dry-run blocked/i
+        /expected-db=<dbName> and --expected-host=<host> are required regardless of NODE_ENV/i
       );
       assert.doesNotThrow(() =>
         validateMigrationOptions({
@@ -313,7 +327,7 @@ async function run(): Promise<void> {
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: false,
           }),
-        /Production migration blocked/i
+        /expected-db=<dbName> and --expected-host=<host> are required regardless of NODE_ENV/i
       );
       assert.throws(
         () =>
@@ -321,7 +335,7 @@ async function run(): Promise<void> {
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
           }),
-        /dry-run blocked/i
+        /expected-db=<dbName> and --expected-host=<host> are required regardless of NODE_ENV/i
       );
       assert.doesNotThrow(() =>
         validateMigrationOptions({
@@ -868,7 +882,12 @@ async function run(): Promise<void> {
       };
 
       await assert.rejects(
-        () => connectToDatabase({ autoIndex: false, requireExplicitConfig: true }),
+        () =>
+          connectToDatabase({
+            autoIndex: false,
+            requireExplicitConfig: true,
+            expectedHost: 'strict-host.invalid',
+          }),
         (err: unknown) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, /Database connection failed: Authentication failed for mongodb:\/\/\[redacted\]/);
@@ -1761,50 +1780,126 @@ async function run(): Promise<void> {
     const origDisconnect = mongoose.disconnect;
     const mutableEnv = process.env as Record<string, string | undefined>;
     try {
-      mutableEnv.NODE_ENV = 'production';
-      assert.throws(
-        () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--dry-run', '--expected-db=ox']),
-        /without --expected-db=<dbName> and --expected-host=<host>/i
-      );
-      assert.throws(
-        () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--confirm-production', '--expected-db=ox']),
-        /without --confirm-production, --expected-db=<dbName>, and --expected-host=<host>/i
-      );
-      const okDry = parseMigrationCliArgs([
-        '--step=010_create_coupon_usage_slot_indexes',
-        '--dry-run',
-        '--expected-db=ox',
-        '--expected-host=cluster0.real.mongodb.net',
-      ]);
-      assert.equal(okDry.expectedHost, 'cluster0.real.mongodb.net');
-
-      // Wrong cluster with matching DB name rejected before connect
-      process.env.MONGODB_URI = 'mongodb+srv://u:p@wrong-cluster.invalid.mongodb.net/ox';
-      process.env.MONGODB_DB_NAME = 'ox';
-      Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
       let connectCalls = 0;
       (mongoose as unknown as { connect: unknown }).connect = async () => {
         connectCalls++;
         return mongoose;
       };
-      await assert.rejects(
-        () =>
-          runMigrations({
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+      process.env.MONGODB_DB_NAME = 'ox';
+
+      // NODE_ENV-independent matrix: unset, development, and production
+      for (const envMode of [undefined, 'development', 'production'] as const) {
+        if (envMode === undefined) delete mutableEnv.NODE_ENV;
+        else mutableEnv.NODE_ENV = envMode;
+        const envLabel = envMode ?? 'unset';
+
+        // 1. Missing expectedHost (CLI, validateMigrationOptions, runMigrations, connectToDatabase)
+        assert.throws(
+          () =>
+            parseMigrationCliArgs([
+              '--step=010_create_coupon_usage_slot_indexes',
+              '--dry-run',
+              '--expected-db=ox',
+            ]),
+          /required regardless of NODE_ENV/i,
+          `${envLabel}: CLI dry-run must require --expected-host`
+        );
+        assert.throws(
+          () =>
+            parseMigrationCliArgs([
+              '--step=010_create_coupon_usage_slot_indexes',
+              '--confirm-production',
+              '--expected-db=ox',
+            ]),
+          /required regardless of NODE_ENV/i,
+          `${envLabel}: CLI apply must require --expected-host`
+        );
+        process.env.MONGODB_URI = 'mongodb+srv://u:p@right-cluster.invalid.mongodb.net/ox';
+        await assert.rejects(
+          () =>
+            runMigrations({
+              onlyStep: '010_create_coupon_usage_slot_indexes',
+              dryRun: true,
+              expectedDb: 'ox',
+            }),
+          /required regardless of NODE_ENV/i,
+          `${envLabel}: runMigrations must require expectedHost`
+        );
+        await assert.rejects(
+          () => connectToDatabase({ autoIndex: false, requireExplicitConfig: true }),
+          /requires explicit expectedHost verification regardless of NODE_ENV/i,
+          `${envLabel}: strict connectToDatabase must require expectedHost`
+        );
+
+        // 2. Missing expectedDb (CLI, runMigrations)
+        assert.throws(
+          () =>
+            parseMigrationCliArgs([
+              '--step=010_create_coupon_usage_slot_indexes',
+              '--dry-run',
+              '--expected-host=right-cluster.invalid.mongodb.net',
+            ]),
+          /required regardless of NODE_ENV/i,
+          `${envLabel}: CLI dry-run must require --expected-db`
+        );
+        await assert.rejects(
+          () =>
+            runMigrations({
+              onlyStep: '010_create_coupon_usage_slot_indexes',
+              dryRun: true,
+              expectedHost: 'right-cluster.invalid.mongodb.net',
+            }),
+          /required regardless of NODE_ENV/i,
+          `${envLabel}: runMigrations must require expectedDb`
+        );
+
+        // 3. Wrong expectedHost rejected before connect
+        process.env.MONGODB_URI = 'mongodb+srv://u:p@wrong-cluster.invalid.mongodb.net/ox';
+        await assert.rejects(
+          () =>
+            runMigrations({
+              onlyStep: '010_create_coupon_usage_slot_indexes',
+              dryRun: true,
+              expectedDb: 'ox',
+              expectedHost: 'right-cluster.invalid.mongodb.net',
+            }),
+          /do not match --expected-host/i,
+          `${envLabel}: wrong expectedHost must fail closed`
+        );
+        assert.equal(connectCalls, 0, `${envLabel}: connect must not be called on guard failure`);
+
+        // 4. Valid expectedDb + expectedHost accepted by CLI and validateMigrationOptions
+        const okDry = parseMigrationCliArgs([
+          '--step=010_create_coupon_usage_slot_indexes',
+          '--dry-run',
+          '--expected-db=ox',
+          '--expected-host=cluster0.real.mongodb.net',
+        ]);
+        assert.equal(okDry.expectedDb, 'ox');
+        assert.equal(okDry.expectedHost, 'cluster0.real.mongodb.net');
+        assert.doesNotThrow(() =>
+          validateMigrationOptions({
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
             expectedDb: 'ox',
-            expectedHost: 'right-cluster.invalid.mongodb.net',
-          }),
-        /do not match --expected-host/i
-      );
-      assert.equal(connectCalls, 0);
+            expectedHost: 'cluster0.real.mongodb.net',
+          })
+        );
+      }
 
-      // Direct strict programmatic connectToDatabase() in production requires expectedHost
-      process.env.MONGODB_URI = 'mongodb+srv://u:p@right-cluster.invalid.mongodb.net/ox';
-      await assert.rejects(
-        () => connectToDatabase({ autoIndex: false, requireExplicitConfig: true }),
-        /requires explicit expectedHost verification/i
+      // Production apply still requires --confirm-production in addition to expectedDb/expectedHost
+      mutableEnv.NODE_ENV = 'production';
+      assert.throws(
+        () =>
+          parseMigrationCliArgs([
+            '--step=010_create_coupon_usage_slot_indexes',
+            '--expected-db=ox',
+            '--expected-host=cluster0.real.mongodb.net',
+          ]),
+        /without --confirm-production/i
       );
+      process.env.MONGODB_URI = 'mongodb+srv://u:p@right-cluster.invalid.mongodb.net/ox';
       assert.equal(connectCalls, 0);
 
       // Reject open (1), connecting (2), disconnecting (3), and in-flight cached.promise
@@ -2157,7 +2252,13 @@ async function run(): Promise<void> {
           }),
         })) as unknown as typeof MigrationRecord.find;
         await assert.rejects(
-          () => runMigrations({ onlyStep: '010_create_coupon_usage_slot_indexes', dryRun: true }),
+          () =>
+            runMigrations({
+              onlyStep: '010_create_coupon_usage_slot_indexes',
+              dryRun: true,
+              expectedDb: 'redact_db',
+              expectedHost: 'offline-stub.invalid',
+            }),
           checkUriScrubbed
         );
 
@@ -2172,7 +2273,13 @@ async function run(): Promise<void> {
             throw new Error(`Lock error ${leakedUri}`);
           }) as unknown as typeof MigrationLockModel.findOneAndUpdate;
           await assert.rejects(
-            () => runMigrations({ onlyStep: '010_create_coupon_usage_slot_indexes', dryRun: false }),
+            () =>
+              runMigrations({
+                onlyStep: '010_create_coupon_usage_slot_indexes',
+                dryRun: false,
+                expectedDb: 'redact_db',
+                expectedHost: 'offline-stub.invalid',
+              }),
             checkUriScrubbed
           );
         }

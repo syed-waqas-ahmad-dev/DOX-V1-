@@ -394,9 +394,9 @@ export interface ConnectDatabaseOptions {
 export async function connectToDatabase(options?: ConnectDatabaseOptions): Promise<Mongoose | null> {
   const strictConfig = options?.requireExplicitConfig ? resolveStrictMongoConfig() : null;
   const trimmedExpectedHost = options?.expectedHost?.trim() || undefined;
-  if (strictConfig && process.env.NODE_ENV === 'production' && !trimmedExpectedHost) {
+  if (strictConfig && !trimmedExpectedHost) {
     throw new Error(
-      'Database host validation error: strict migration mode in production requires explicit expectedHost verification.'
+      'Database host validation error: strict migration mode requires explicit expectedHost verification regardless of NODE_ENV.'
     );
   }
   if (strictConfig && trimmedExpectedHost) {

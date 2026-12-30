@@ -1704,18 +1704,16 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
     normalizeExpectedHostList(expectedHost);
   }
 
-  if (process.env.NODE_ENV === 'production') {
-    if (dryRun) {
-      if (!expectedDb || !expectedHost) {
-        throw new Error(
-          'Production migration dry-run blocked (fail-closed): NODE_ENV=production with --dry-run requires both --expected-db=<dbName> and --expected-host=<host>.'
-        );
-      }
-    } else if (!confirmProduction || !expectedDb || !expectedHost) {
-      throw new Error(
-        'Production migration blocked (fail-closed): NODE_ENV=production without --dry-run requires --confirm-production, --expected-db=<dbName>, and --expected-host=<host>.'
-      );
-    }
+  if (!expectedDb || !expectedHost) {
+    throw new Error(
+      'Strict migration execution blocked (fail-closed): both --expected-db=<dbName> and --expected-host=<host> are required regardless of NODE_ENV.'
+    );
+  }
+
+  if (process.env.NODE_ENV === 'production' && !dryRun && !confirmProduction) {
+    throw new Error(
+      'Production migration blocked (fail-closed): NODE_ENV=production without --dry-run requires --confirm-production, --expected-db=<dbName>, and --expected-host=<host>.'
+    );
   }
 
   return { onlyStep, runAll, dryRun, confirmProduction, expectedDb, expectedHost };

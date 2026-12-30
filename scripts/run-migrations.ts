@@ -10,7 +10,7 @@ import {
 } from '../lib/db/connect';
 
 const USAGE_TEXT =
-  'Usage: npx tsx scripts/run-migrations.ts (--step=<name> | --all) [--dry-run] [--confirm-production] [--expected-db=<dbName>] [--expected-host=<host>]';
+  'Usage: npx tsx scripts/run-migrations.ts (--step=<name> | --all) --expected-db=<dbName> --expected-host=<host> [--dry-run] [--confirm-production]';
 
 export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
   const options: RunMigrationsOptions = {};
@@ -93,18 +93,15 @@ export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
   if (options.onlyStep && options.runAll) {
     throw new Error(`Cannot combine --step=<name> and --all. ${USAGE_TEXT}`);
   }
-  if (process.env.NODE_ENV === 'production') {
-    if (options.dryRun) {
-      if (!options.expectedDb || !options.expectedHost) {
-        throw new Error(
-          `Refusing to run dry-run in production without --expected-db=<dbName> and --expected-host=<host>. ${USAGE_TEXT}`
-        );
-      }
-    } else if (!options.confirmProduction || !options.expectedDb || !options.expectedHost) {
-      throw new Error(
-        `Refusing to apply migrations in production without --confirm-production, --expected-db=<dbName>, and --expected-host=<host>. ${USAGE_TEXT}`
-      );
-    }
+  if (!options.expectedDb || !options.expectedHost) {
+    throw new Error(
+      `Refusing to run migrations without --expected-db=<dbName> and --expected-host=<host> (required regardless of NODE_ENV). ${USAGE_TEXT}`
+    );
+  }
+  if (process.env.NODE_ENV === 'production' && !options.dryRun && !options.confirmProduction) {
+    throw new Error(
+      `Refusing to apply migrations in production without --confirm-production, --expected-db=<dbName>, and --expected-host=<host>. ${USAGE_TEXT}`
+    );
   }
 
   return options;

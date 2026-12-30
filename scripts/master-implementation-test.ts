@@ -17,6 +17,7 @@ import {
   validateMigrationOptions,
   type RunMigrationsOptions,
 } from '../lib/db/migrate';
+import { connectToDatabase, sanitizeMongoLogMessage } from '../lib/db/connect';
 import { parseMigrationCliArgs } from './run-migrations';
 import {
   executeWithOptionalTransaction,
@@ -636,6 +637,122 @@ async function run(): Promise<void> {
       else process.env.MONGODB_DB_NAME = origEnvDbName;
       if (origNodeEnv === undefined) delete mutableEnv.NODE_ENV;
       else mutableEnv.NODE_ENV = origNodeEnv;
+    }
+  });
+
+  await test('A10c: sanitizeMongoLogMessage redacts full MongoDB URIs (credentials, host, path, query, fragment) and strict connect errors never leak secrets', async () => {
+    // 1. mongodb:// URI with credentials, host, port, path, query params, and fragment
+    const stdUriMsg =
+      'Failed to open mongodb://fakeUser:fakePass123@db-host.invalid:27017/fake_prod_db?authSource=admin&tlsCertificateKeyFilePassword=fakeKeyPass#fragOne';
+    const stdRedacted = sanitizeMongoLogMessage(stdUriMsg);
+    assert.equal(stdRedacted, 'Failed to open mongodb://[redacted]');
+    for (const secret of ['fakeUser', 'fakePass123', 'db-host.invalid', 'fake_prod_db', 'authSource', 'tlsCertificateKeyFilePassword', 'fakeKeyPass', 'fragOne']) {
+      assert.equal(stdRedacted.includes(secret), false, `Standard URI leaked: ${secret}`);
+    }
+
+    // 2. mongodb+srv:// URI with credentials, host, path, query params, and fragment
+    const srvUriMsg =
+      'MongoServerSelectionError: mongodb+srv://srvUser:srv%21Secret@cluster0.fake.mongodb.net/ox_secret_db?retryWrites=true&w=majority&authMechanismProperties=AWS_SESSION_TOKEN:fakeAwsTok#section2.';
+    const srvRedacted = sanitizeMongoLogMessage(srvUriMsg);
+    assert.equal(srvRedacted, 'MongoServerSelectionError: mongodb://[redacted].');
+    for (const secret of ['srvUser', 'srv%21Secret', 'cluster0.fake.mongodb.net', 'ox_secret_db', 'retryWrites', 'AWS_SESSION_TOKEN', 'fakeAwsTok', 'section2']) {
+      assert.equal(srvRedacted.includes(secret), false, `SRV URI leaked: ${secret}`);
+    }
+
+    // 3. URI containing sensitive query parameters inside quotes/parens
+    const sensitiveQueryMsg =
+      'Driver error ("mongodb+srv://qUser:qPass@qhost.invalid/qdb?token=tok_secret_99&password=qp_secret&ssl_key=key_data#qfrag"), retrying';
+    const sensitiveQueryRedacted = sanitizeMongoLogMessage(sensitiveQueryMsg);
+    assert.equal(sensitiveQueryRedacted, 'Driver error ("mongodb://[redacted]"), retrying');
+    for (const secret of ['qUser', 'qPass', 'qhost.invalid', 'qdb', 'tok_secret_99', 'qp_secret', 'key_data', 'qfrag']) {
+      assert.equal(sensitiveQueryRedacted.includes(secret), false, `Sensitive query URI leaked: ${secret}`);
+    }
+
+    // 4. URI without credentials but with path, query parameters, and fragment
+    const noCredUriMsg =
+      'Timeout reaching mongodb+srv://nocred.fake.invalid/private_db?replicaSet=rs0&tlsCAFile=/etc/secret/ca.pem&appName=ox#frag3';
+    const noCredRedacted = sanitizeMongoLogMessage(noCredUriMsg);
+    assert.equal(noCredRedacted, 'Timeout reaching mongodb://[redacted]');
+    for (const secret of ['nocred.fake.invalid', 'private_db', 'replicaSet', 'tlsCAFile', '/etc/secret/ca.pem', 'ox', 'frag3']) {
+      assert.equal(noCredRedacted.includes(secret), false, `No-credential URI leaked: ${secret}`);
+    }
+
+    // 5. Multiple MongoDB URIs in one error message (including wrapped brackets/punctuation)
+    const multiUriMsg =
+      'Primary (mongodb://u1:p1@h1.invalid:27017/db1?token=t1#f1) failed; fallback [mongodb+srv://u2:p2@h2.invalid/db2?secret=s2#f2] unreachable';
+    const multiRedacted = sanitizeMongoLogMessage(multiUriMsg);
+    assert.equal(
+      multiRedacted,
+      'Primary (mongodb://[redacted]) failed; fallback [mongodb://[redacted]] unreachable'
+    );
+    for (const secret of ['u1', 'p1', 'h1.invalid', 'db1', 't1', 'f1', 'u2', 'p2', 'h2.invalid', 'db2', 's2', 'f2']) {
+      assert.equal(multiRedacted.includes(secret), false, `Multi-URI message leaked: ${secret}`);
+    }
+
+    // 6. Ordinary diagnostic message without MongoDB URIs is preserved unchanged
+    const plainMsg = 'Server selection timed out after 5000 ms (ECONNREFUSED)';
+    assert.equal(sanitizeMongoLogMessage(plainMsg), plainMsg);
+
+    // 7. Empty / whitespace input returns safe default
+    assert.equal(sanitizeMongoLogMessage(''), 'Unknown database connection error');
+    assert.equal(sanitizeMongoLogMessage('   '), 'Unknown database connection error');
+
+    // 8. IPv6 host URI is fully redacted without leaking host/path/query
+    const ipv6Msg = 'Connect failed for mongodb://v6user:v6pass@[::1]:27017/v6db?token=v6tok#v6frag';
+    const ipv6Redacted = sanitizeMongoLogMessage(ipv6Msg);
+    assert.equal(ipv6Redacted, 'Connect failed for mongodb://[redacted]');
+    for (const secret of ['v6user', 'v6pass', '::1', 'v6db', 'v6tok', 'v6frag']) {
+      assert.equal(ipv6Redacted.includes(secret), false, `IPv6 URI leaked: ${secret}`);
+    }
+
+    // 9. Strict connectToDatabase() error and console.warn never leak full URI details
+    const origEnvUri = process.env.MONGODB_URI;
+    const origEnvDbName = process.env.MONGODB_DB_NAME;
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origConnect = mongoose.connect;
+    const origWarn = console.warn;
+    const warnOutputs: string[] = [];
+
+    try {
+      process.env.MONGODB_URI =
+        'mongodb+srv://strictUser:strictPass@strict-host.invalid/strict_db?token=strictTok#strictFrag';
+      process.env.MONGODB_DB_NAME = 'strict_db';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+      console.warn = (...args: unknown[]) => {
+        warnOutputs.push(args.map((a) => String(a)).join(' '));
+      };
+      (mongoose as unknown as { connect: unknown }).connect = async () => {
+        throw new Error(
+          'Authentication failed for mongodb+srv://strictUser:strictPass@strict-host.invalid/strict_db?token=strictTok#strictFrag'
+        );
+      };
+
+      await assert.rejects(
+        () => connectToDatabase({ autoIndex: false, requireExplicitConfig: true }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /Database connection failed: Authentication failed for mongodb:\/\/\[redacted\]/);
+          for (const secret of ['strictUser', 'strictPass', 'strict-host.invalid', 'strict_db', 'strictTok', 'strictFrag']) {
+            assert.equal(err.message.includes(secret), false, `Thrown strict error leaked: ${secret}`);
+          }
+          return true;
+        }
+      );
+
+      assert.ok(warnOutputs.length >= 2, 'Expected initial and retry warning logs');
+      const combinedLogs = warnOutputs.join('\n');
+      for (const secret of ['strictUser', 'strictPass', 'strict-host.invalid', 'strict_db', 'strictTok', 'strictFrag']) {
+        assert.equal(combinedLogs.includes(secret), false, `Warning log leaked: ${secret}`);
+      }
+    } finally {
+      console.warn = origWarn;
+      (mongoose as unknown as { connect: unknown }).connect = origConnect;
+      if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+      if (origEnvUri === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = origEnvUri;
+      if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
+      else process.env.MONGODB_DB_NAME = origEnvDbName;
     }
   });
 

@@ -31,14 +31,42 @@ if (!global.mongooseConnectionCache) {
 }
 
 /**
- * Strips credentials, connection URIs, and secret query tokens from MongoDB error strings
- * before logging to server console.
+ * Strips complete MongoDB connection URIs (scheme, credentials, hosts, database path,
+ * query parameters/values, and fragments) from error strings while preserving
+ * surrounding non-sensitive diagnostic text.
  */
 export function sanitizeMongoLogMessage(rawMessage: string): string {
-  if (!rawMessage) return 'Unknown database connection error';
+  if (typeof rawMessage !== 'string' || !rawMessage.trim()) {
+    return 'Unknown database connection error';
+  }
+
   return rawMessage
-    .replace(/mongodb(?:\+srv)?:\/\/[^\s@]+@[^\s/?]+/gi, 'mongodb://[redacted]')
-    .replace(/mongodb(?:\+srv)?:\/\/[^\s/?]+/gi, 'mongodb://[redacted]')
+    .replace(/mongodb(?:\+srv)?:\/\/[^\s"'<>`]+/gi, (match) => {
+      let body = match;
+      let trailing = '';
+
+      while (body.length > 0) {
+        const last = body[body.length - 1];
+        if (last === '.' || last === ',' || last === ';') {
+          trailing = last + trailing;
+          body = body.slice(0, -1);
+          continue;
+        }
+        const openChar = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : '';
+        if (openChar) {
+          const opens = body.split(openChar).length - 1;
+          const closes = body.split(last).length - 1;
+          if (closes > opens) {
+            trailing = last + trailing;
+            body = body.slice(0, -1);
+            continue;
+          }
+        }
+        break;
+      }
+
+      return `mongodb://[redacted]${trailing}`;
+    })
     .slice(0, 240);
 }
 

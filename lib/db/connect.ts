@@ -32,17 +32,23 @@ if (!global.mongooseConnectionCache) {
 
 /**
  * Strips complete MongoDB connection URIs (scheme, credentials, hosts, database path,
- * query parameters/values, and fragments) from error strings while preserving
- * surrounding non-sensitive diagnostic text.
+ * query parameters/values, and fragments) from error strings without truncation.
  */
-export function sanitizeMongoLogMessage(rawMessage: string): string {
+export function redactMongoUris(rawMessage: string): string {
   if (typeof rawMessage !== 'string' || !rawMessage.trim()) {
     return 'Unknown database connection error';
   }
 
-  return rawMessage
-    .replace(/mongodb(?:\+srv)?:\/\/[^\s"'<>`]+/gi, 'mongodb://[redacted]')
-    .slice(0, 240);
+  return rawMessage.replace(/mongodb(?:\+srv)?:\/\/[^\s"'<>`]+/gi, 'mongodb://[redacted]');
+}
+
+/**
+ * Strips complete MongoDB connection URIs (scheme, credentials, hosts, database path,
+ * query parameters/values, and fragments) from error strings while preserving
+ * surrounding non-sensitive diagnostic text (capped at 240 chars for logs).
+ */
+export function sanitizeMongoLogMessage(rawMessage: string): string {
+  return redactMongoUris(rawMessage).slice(0, 240);
 }
 
 /**
@@ -110,6 +116,131 @@ export function resolveStrictMongoConfig(): { uri: string; dbName: string } {
   }
 
   return { uri: rawUri, dbName: rawDbName };
+}
+
+function normalizeHostToken(rawHost: string): string {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) {
+    throw new Error('Database host validation error: host entry cannot be empty.');
+  }
+  if (
+    trimmed.includes('://') ||
+    trimmed.includes('@') ||
+    trimmed.includes('/') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    /\s/.test(trimmed)
+  ) {
+    throw new Error(
+      'Database host validation error: expected-host must be a hostname or comma-separated host list, not a URI.'
+    );
+  }
+
+  let hostOnly = trimmed;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx < 0) {
+      throw new Error('Database host validation error: malformed IPv6 host syntax.');
+    }
+    const suffix = trimmed.slice(closeIdx + 1);
+    if (suffix && !/^:\d+$/.test(suffix)) {
+      throw new Error('Database host validation error: malformed IPv6 host port syntax.');
+    }
+    hostOnly = trimmed.slice(0, closeIdx + 1);
+  } else {
+    const colonCount = (trimmed.match(/:/g) || []).length;
+    if (colonCount === 1) {
+      const [h, p] = trimmed.split(':');
+      if (!/^\d+$/.test(p)) {
+        throw new Error('Database host validation error: malformed host port syntax.');
+      }
+      hostOnly = h;
+    } else if (colonCount > 1) {
+      throw new Error('Database host validation error: IPv6 hosts must be wrapped in square brackets.');
+    }
+  }
+
+  const withoutTrailingDots = hostOnly.replace(/\.+$/, '');
+  if (!withoutTrailingDots) {
+    throw new Error('Database host validation error: host entry cannot be empty.');
+  }
+  return withoutTrailingDots;
+}
+
+/**
+ * Parses and normalizes hostname(s) from a MongoDB URI without exposing credentials,
+ * query parameters, database paths, or the full URI string.
+ */
+export function extractMongoHostInfo(rawUri: string): { hosts: string[]; isSrv: boolean } {
+  if (typeof rawUri !== 'string' || !rawUri.trim()) {
+    throw new Error('Database configuration error: MONGODB_URI is required for host validation.');
+  }
+  const match = rawUri.trim().match(/^(mongodb(?:\+srv)?):\/\/([^/?#]+)/i);
+  if (!match) {
+    throw new Error('Database configuration error: MONGODB_URI must be a valid MongoDB connection URI.');
+  }
+
+  const isSrv = match[1].toLowerCase() === 'mongodb+srv';
+  const authority = match[2];
+  const atIdx = authority.lastIndexOf('@');
+  const hostPortList = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  if (!hostPortList.trim()) {
+    throw new Error('Database configuration error: MONGODB_URI is missing host information.');
+  }
+
+  const rawEntries = hostPortList.split(',');
+  const hosts = rawEntries.map((entry) => normalizeHostToken(entry));
+  if (isSrv && hosts.length !== 1) {
+    throw new Error(
+      'Database configuration error: mongodb+srv:// URIs must specify exactly one SRV hostname.'
+    );
+  }
+  if (new Set(hosts).size !== hosts.length) {
+    throw new Error('Database configuration error: MONGODB_URI contains duplicate host entries.');
+  }
+
+  return { hosts: [...hosts].sort(), isSrv };
+}
+
+/**
+ * Parses and normalizes an expected-host CLI/option value (single host or comma-separated list).
+ */
+export function normalizeExpectedHostList(rawExpectedHost: string): string[] {
+  if (typeof rawExpectedHost !== 'string' || !rawExpectedHost.trim()) {
+    throw new Error('Database host validation error: expected-host cannot be empty.');
+  }
+  const entries = rawExpectedHost.split(',').map((entry) => normalizeHostToken(entry));
+  if (new Set(entries).size !== entries.length) {
+    throw new Error('Database host validation error: expected-host contains duplicate host entries.');
+  }
+  return [...entries].sort();
+}
+
+/**
+ * Verifies that the MongoDB URI's normalized host set matches expectedHost exactly.
+ * - For mongodb+srv://: requires exact normalized SRV hostname match (single host).
+ * - For mongodb:// (single or multi-host): requires complete normalized host-set equality.
+ * Never logs or echoes credentials, query parameters, or the full URI.
+ */
+export function verifyExpectedMongoHost(rawUri: string, expectedHost: string): void {
+  const { hosts: uriHosts, isSrv } = extractMongoHostInfo(rawUri);
+  const expectedHosts = normalizeExpectedHostList(expectedHost);
+
+  if (isSrv && expectedHosts.length !== 1) {
+    throw new Error(
+      'Migration aborted: mongodb+srv:// requires exactly one expected SRV hostname.'
+    );
+  }
+
+  const setsMatch =
+    uriHosts.length === expectedHosts.length &&
+    uriHosts.every((host, idx) => host === expectedHosts[idx]);
+
+  if (!setsMatch) {
+    throw new Error(
+      `Migration aborted: configured MONGODB_URI host(s) do not match --expected-host="${expectedHosts.join(',')}".`
+    );
+  }
 }
 
 /**
@@ -239,32 +370,54 @@ export function canUseMockDatabase(): boolean {
 export interface ConnectDatabaseOptions {
   autoIndex?: boolean;
   requireExplicitConfig?: boolean;
+  expectedHost?: string;
 }
 
 /**
  * Establishes or retrieves the cached singleton MongoDB connection.
  * Configured with enterprise connection pooling, fail-fast buffering, and graceful offline fallback.
  * When `requireExplicitConfig` is true (used by migrations), missing/invalid MONGODB_URI or
- * MONGODB_DB_NAME and connection failures throw safe errors instead of silently returning null.
+ * MONGODB_DB_NAME, host mismatches, pre-existing open/in-flight connections, and connection
+ * failures throw safe errors instead of silently returning null or reusing an unverified connection.
  *
  * @returns Promise resolving to active Mongoose instance or null if offline/mock mode
  */
 export async function connectToDatabase(options?: ConnectDatabaseOptions): Promise<Mongoose | null> {
   const strictConfig = options?.requireExplicitConfig ? resolveStrictMongoConfig() : null;
+  if (strictConfig && options?.expectedHost) {
+    verifyExpectedMongoHost(strictConfig.uri, options.expectedHost);
+  }
 
   // Fail fast, don't hang requests if disconnected
   mongoose.set('bufferCommands', false);
   mongoose.set('strictQuery', true);
 
-  // Sync cache if mongoose already holds an active connection (e.g. established by another module/worker)
-  if (mongoose.connection.readyState === 1) {
-    cached.conn = mongoose;
-    return cached.conn;
-  }
+  // For strict migration execution, refuse to blindly reuse an existing or in-flight connection.
+  if (options?.requireExplicitConfig) {
+    if (
+      mongoose.connection.readyState === 1 ||
+      (cached.conn && cached.conn.connection.readyState === 1)
+    ) {
+      throw new Error(
+        'Database connection error: strict migration mode requires a fresh verified connection and will not reuse an already-open Mongoose connection.'
+      );
+    }
+    if (cached.promise) {
+      throw new Error(
+        'Database connection error: strict migration mode cannot attach to an in-flight Mongoose connection attempt.'
+      );
+    }
+  } else {
+    // Sync cache if mongoose already holds an active connection (e.g. established by another module/worker)
+    if (mongoose.connection.readyState === 1) {
+      cached.conn = mongoose;
+      return cached.conn;
+    }
 
-  // Return active connection if already established and ready
-  if (cached.conn && cached.conn.connection.readyState === 1) {
-    return cached.conn;
+    // Return active connection if already established and ready
+    if (cached.conn && cached.conn.connection.readyState === 1) {
+      return cached.conn;
+    }
   }
 
   const { uri, dbName } = strictConfig ?? resolveMongoConfig();

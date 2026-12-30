@@ -7,7 +7,13 @@
  */
 
 import mongoose, { Schema, model, models, type Model, type PipelineStage } from 'mongoose';
-import { connectToDatabase, resolveStrictMongoConfig } from './connect';
+import {
+  connectToDatabase,
+  normalizeExpectedHostList,
+  redactMongoUris,
+  resolveStrictMongoConfig,
+  verifyExpectedMongoHost,
+} from './connect';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -76,6 +82,7 @@ interface RawMongoIndexInfo {
   sparse?: boolean;
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
+  collation?: Record<string, unknown>;
 }
 
 interface SecurityIndexTarget {
@@ -503,9 +510,9 @@ export const migrationRegistry: MigrationStep[] = [
      never drops/renames/rebuilds existing indexes, and never prints PII.
      Run only via explicit step selection:
        1. Dry-run:
-          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=010_create_coupon_usage_slot_indexes --dry-run
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=010_create_coupon_usage_slot_indexes --dry-run --expected-db=<dbName> --expected-host=<host>
        2. Apply:
-          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=010_create_coupon_usage_slot_indexes --confirm-production --expected-db=<dbName>
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=010_create_coupon_usage_slot_indexes --confirm-production --expected-db=<dbName> --expected-host=<host>
      ========================================================================== */
   {
     name: '010_create_coupon_usage_slot_indexes',
@@ -519,6 +526,18 @@ export const migrationRegistry: MigrationStep[] = [
     },
   },
 ];
+
+function normalizeCollationSpec(collation: unknown): string {
+  if (!collation || typeof collation !== 'object' || Array.isArray(collation)) {
+    return stableJson({ locale: 'simple' });
+  }
+  const normalized: Record<string, unknown> = { ...(collation as Record<string, unknown>) };
+  delete normalized.version;
+  if (Object.keys(normalized).length === 0 || normalized.locale === 'simple') {
+    return stableJson({ locale: 'simple' });
+  }
+  return stableJson(normalized);
+}
 
 function checkIndexSpecConflicts(
   collectionName: string,
@@ -566,6 +585,13 @@ function checkIndexSpecConflicts(
         ) {
           mismatchReasons.push('partialFilterExpression differs');
         }
+        const existingCollation = normalizeCollationSpec(existing.collation);
+        const expectedCollation = normalizeCollationSpec(expectedOpts.collation);
+        if (existingCollation !== expectedCollation) {
+          mismatchReasons.push(
+            `collation (existing=${existingCollation}, expected=${expectedCollation})`
+          );
+        }
         if (
           typeof expectedOpts.name === 'string' &&
           expectedOpts.name.trim() &&
@@ -604,10 +630,60 @@ async function listExistingIndexesSafe(
       details.message.includes('ns does not exist');
     if (!isNamespaceMissing) {
       throw new Error(
-        `[${collectionName}] Failed to inspect existing indexes: ${details.message}`
+        `[${collectionName}] Failed to inspect existing indexes: ${sanitizeMigrationErrorMessage(details.message)}`
       );
     }
     return [];
+  }
+}
+
+async function checkCollectionDefaultCollation(
+  collectionName: string,
+  collection: {
+    db?: {
+      listCollections?: (
+        filter?: Record<string, unknown>,
+        options?: Record<string, unknown>
+      ) => { toArray: () => Promise<Array<{ options?: { collation?: unknown } }>> };
+    };
+  }
+): Promise<void> {
+  const listCollections = collection.db?.listCollections;
+  if (typeof listCollections !== 'function') {
+    throw new Error(
+      `[010] [${collectionName}] Failed to inspect collection metadata for default collation (db.listCollections unavailable). No documents or indexes were modified.`
+    );
+  }
+
+  let collectionInfos: Array<{ options?: { collation?: unknown } }> = [];
+  try {
+    collectionInfos = await listCollections
+      .call(collection.db, { name: collectionName }, { nameOnly: false })
+      .toArray();
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    const isNamespaceMissing =
+      details.code === 26 ||
+      details.codeName === 'NamespaceNotFound' ||
+      details.message.includes('ns does not exist');
+    if (!isNamespaceMissing) {
+      throw new Error(
+        `[010] [${collectionName}] Failed to inspect collection default collation: ${sanitizeMigrationErrorMessage(details.message)}`
+      );
+    }
+    collectionInfos = [];
+  }
+
+  if (collectionInfos.length === 0) {
+    return;
+  }
+
+  const defaultCollation = normalizeCollationSpec(collectionInfos[0]?.options?.collation);
+  const simpleCollation = stableJson({ locale: 'simple' });
+  if (defaultCollation !== simpleCollation) {
+    throw new Error(
+      `[IndexOptionsConflict] [010] Collection "${collectionName}" has non-simple default collation ${defaultCollation} (expected ${simpleCollation}). Step 010 will not create usageSlot indexes under non-simple string collation semantics. Existing collection and indexes were NOT modified or dropped.`
+    );
   }
 }
 
@@ -867,7 +943,28 @@ async function executeStep009(dryRun: boolean): Promise<void> {
 }
 
 function redactMongoDuplicateKeyValue(rawMessage: string): string {
-  return rawMessage.replace(/dup key:\s*\{[^}]*\}/gi, 'dup key: [redacted]');
+  // MongoDB emits `dup key: { ... }` at the end of E11000 errors.
+  // Redact to end-of-message so nested braces, literal '}', or truncated payloads cannot leak PII.
+  return rawMessage.replace(/dup key:\s*\{[\s\S]*$/i, 'dup key: [redacted]');
+}
+
+function sanitizeMigrationErrorMessage(rawMessage: string): string {
+  return redactMongoUris(redactMongoDuplicateKeyValue(rawMessage));
+}
+
+function formatSafeObjectIdForLog(value: unknown): string {
+  if (
+    value &&
+    typeof value === 'object' &&
+    '_bsontype' in value &&
+    (value as { _bsontype?: unknown })._bsontype === 'ObjectId'
+  ) {
+    return String(value);
+  }
+  if (typeof value === 'string' && /^[a-f0-9]{24}$/i.test(value)) {
+    return value;
+  }
+  return '(non-ObjectId)';
 }
 
 async function executeStep010(dryRun: boolean): Promise<void> {
@@ -920,83 +1017,121 @@ async function executeStep010(dryRun: boolean): Promise<void> {
       },
     ]);
 
-  // 1. Inspect existing indexes and fail closed on any conflicting definition (never drop/rename)
+  // 1. Inspect collection default collation and existing indexes (never drop/rename)
+  await checkCollectionDefaultCollation(collectionName, CouponUsage.collection);
   const existingIndexes = await listExistingIndexesSafe(collectionName, CouponUsage.collection);
   checkIndexSpecConflicts(collectionName, existingIndexes, conflictCheckSpecs);
 
-  // 2. Read-only legacy & integrity counts (never prints emails, phones, or raw identity values)
+  // 2. Read-only legacy & integrity counts (never prints emails, phones, or raw identity/key values)
   type CouponUsageCountFilter = Parameters<typeof CouponUsage.countDocuments>[0];
   const numericUsageSlotCondition = { $type: 'number' };
-  const [
-    totalCount,
-    legacyWithoutSlotCount,
-    nullUserIdWithSlotCount,
-    nullOrEmptyEmailWithSlotCount,
-    nullOrEmptyPhoneWithSlotCount,
-    invalidNumericUsageSlotCount,
-    missingAllIdentitiesWithSlotCount,
-  ] = await Promise.all([
-    CouponUsage.countDocuments({}),
-    CouponUsage.countDocuments({
-      $or: [
-        { usageSlot: { $exists: false } },
-        { usageSlot: null },
-        { usageSlot: { $not: numericUsageSlotCondition } },
-      ],
-    } as unknown as CouponUsageCountFilter),
-    CouponUsage.countDocuments({
-      usageSlot: numericUsageSlotCondition,
-      userId: { $exists: true },
-      $expr: { $ne: [{ $type: '$userId' }, 'objectId'] },
-    } as unknown as CouponUsageCountFilter),
-    CouponUsage.countDocuments({
-      usageSlot: numericUsageSlotCondition,
-      guestEmail: { $exists: true },
-      $expr: {
-        $cond: {
-          if: { $eq: [{ $type: '$guestEmail' }, 'string'] },
-          then: { $regexMatch: { input: '$guestEmail', regex: /^\s*$/ } },
-          else: true,
-        },
-      },
-    } as unknown as CouponUsageCountFilter),
-    CouponUsage.countDocuments({
-      usageSlot: numericUsageSlotCondition,
-      guestPhone: { $exists: true },
-      $expr: {
-        $cond: {
-          if: { $eq: [{ $type: '$guestPhone' }, 'string'] },
-          then: { $regexMatch: { input: '$guestPhone', regex: /^\s*$/ } },
-          else: true,
-        },
-      },
-    } as unknown as CouponUsageCountFilter),
-    CouponUsage.countDocuments({
-      usageSlot: numericUsageSlotCondition,
-      $expr: {
-        $cond: {
-          if: { $isNumber: '$usageSlot' },
-          then: {
-            $not: {
-              $and: [
-                { $gte: ['$usageSlot', 1] },
-                { $lt: ['$usageSlot', Infinity] },
-                { $eq: [{ $trunc: ['$usageSlot', 0] }, '$usageSlot'] },
-              ],
-            },
-          },
-          else: true,
-        },
-      },
-    } as unknown as CouponUsageCountFilter),
-    CouponUsage.countDocuments({
-      usageSlot: numericUsageSlotCondition,
-      userId: { $exists: false },
-      guestEmail: { $exists: false },
-      guestPhone: { $exists: false },
-    } as unknown as CouponUsageCountFilter),
-  ]);
+  let totalCount = 0;
+  let legacyWithoutSlotCount = 0;
+  let invalidCouponIdWithSlotCount = 0;
+  let invalidOrderIdCount = 0;
+  let nullUserIdWithSlotCount = 0;
+  let nullOrEmptyEmailWithSlotCount = 0;
+  let nullOrEmptyPhoneWithSlotCount = 0;
+  let invalidNumericUsageSlotCount = 0;
+  let missingAllIdentitiesWithSlotCount = 0;
 
+  try {
+    [
+      totalCount,
+      legacyWithoutSlotCount,
+      invalidCouponIdWithSlotCount,
+      invalidOrderIdCount,
+      nullUserIdWithSlotCount,
+      nullOrEmptyEmailWithSlotCount,
+      nullOrEmptyPhoneWithSlotCount,
+      invalidNumericUsageSlotCount,
+      missingAllIdentitiesWithSlotCount,
+    ] = await Promise.all([
+      CouponUsage.countDocuments({}),
+      CouponUsage.countDocuments({
+        $or: [
+          { usageSlot: { $exists: false } },
+          { usageSlot: null },
+          { usageSlot: { $not: numericUsageSlotCondition } },
+        ],
+      } as unknown as CouponUsageCountFilter),
+      CouponUsage.countDocuments({
+        usageSlot: numericUsageSlotCondition,
+        $or: [
+          { couponId: { $exists: false } },
+          { $expr: { $ne: [{ $type: '$couponId' }, 'objectId'] } },
+        ],
+      } as unknown as CouponUsageCountFilter),
+      CouponUsage.countDocuments({
+        $or: [
+          { orderId: { $exists: false } },
+          { $expr: { $ne: [{ $type: '$orderId' }, 'objectId'] } },
+        ],
+      } as unknown as CouponUsageCountFilter),
+      CouponUsage.countDocuments({
+        usageSlot: numericUsageSlotCondition,
+        userId: { $exists: true },
+        $expr: { $ne: [{ $type: '$userId' }, 'objectId'] },
+      } as unknown as CouponUsageCountFilter),
+      CouponUsage.countDocuments({
+        usageSlot: numericUsageSlotCondition,
+        guestEmail: { $exists: true },
+        $expr: {
+          $cond: {
+            if: { $eq: [{ $type: '$guestEmail' }, 'string'] },
+            then: { $regexMatch: { input: '$guestEmail', regex: /^\s*$/ } },
+            else: true,
+          },
+        },
+      } as unknown as CouponUsageCountFilter),
+      CouponUsage.countDocuments({
+        usageSlot: numericUsageSlotCondition,
+        guestPhone: { $exists: true },
+        $expr: {
+          $cond: {
+            if: { $eq: [{ $type: '$guestPhone' }, 'string'] },
+            then: { $regexMatch: { input: '$guestPhone', regex: /^\s*$/ } },
+            else: true,
+          },
+        },
+      } as unknown as CouponUsageCountFilter),
+      CouponUsage.countDocuments({
+        usageSlot: numericUsageSlotCondition,
+        $expr: {
+          $cond: {
+            if: { $isNumber: '$usageSlot' },
+            then: {
+              $not: {
+                $and: [
+                  { $gte: ['$usageSlot', 1] },
+                  { $lt: ['$usageSlot', Infinity] },
+                  { $eq: [{ $trunc: ['$usageSlot', 0] }, '$usageSlot'] },
+                ],
+              },
+            },
+            else: true,
+          },
+        },
+      } as unknown as CouponUsageCountFilter),
+      CouponUsage.countDocuments({
+        usageSlot: numericUsageSlotCondition,
+        userId: { $exists: false },
+        guestEmail: { $exists: false },
+        guestPhone: { $exists: false },
+      } as unknown as CouponUsageCountFilter),
+    ]);
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    throw new Error(
+      `[010] [${collectionName}] Preflight integrity count failed: ${sanitizeMigrationErrorMessage(details.message)}`
+    );
+  }
+
+  if (invalidCouponIdWithSlotCount > 0) {
+    throw new Error(
+      `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${invalidCouponIdWithSlotCount} record(s) with missing/null/non-ObjectId/array couponId and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
+    );
+  }
   if (nullUserIdWithSlotCount > 0) {
     throw new Error(
       `[010] Cannot create usageSlot partial unique indexes on ${collectionName}: found ${nullUserIdWithSlotCount} record(s) with non-scalar/null/non-ObjectId userId and numeric usageSlot. Clean up manually before retrying; no documents or indexes were modified.`
@@ -1025,40 +1160,58 @@ async function executeStep010(dryRun: boolean): Promise<void> {
 
   // 3. Read-only duplicate preflight matching exact partialFilterExpression per index
   for (const spec of targetSpecs) {
-    const duplicates = await CouponUsage.aggregate<{
+    let duplicates: Array<{
       _id: { couponId?: unknown; usageSlot?: unknown };
       count: number;
-    }>([
-      { $match: spec.partialFilterExpression },
-      {
-        $group: {
-          _id: {
-            couponId: '$couponId',
-            identity: `$${spec.identityField}`,
-            usageSlot: '$usageSlot',
+    }> = [];
+    try {
+      duplicates = await CouponUsage.aggregate<{
+        _id: { couponId?: unknown; usageSlot?: unknown };
+        count: number;
+      }>([
+        { $match: spec.partialFilterExpression },
+        {
+          $group: {
+            _id: {
+              couponId: '$couponId',
+              identity: `$${spec.identityField}`,
+              usageSlot: '$usageSlot',
+            },
+            count: { $sum: 1 },
           },
-          count: { $sum: 1 },
         },
-      },
-      { $match: { count: { $gt: 1 } } },
-      {
-        $project: {
-          _id: {
-            couponId: '$_id.couponId',
-            usageSlot: '$_id.usageSlot',
+        { $match: { count: { $gt: 1 } } },
+        {
+          $project: {
+            _id: {
+              couponId: '$_id.couponId',
+              usageSlot: '$_id.usageSlot',
+            },
+            count: 1,
           },
-          count: 1,
         },
-      },
-      { $limit: 5 },
-    ]);
+        { $limit: 5 },
+      ]);
+    } catch (err: unknown) {
+      const details = extractMongoErrorDetails(err);
+      throw new Error(
+        `[010] [${collectionName}] Preflight duplicate check failed for "${spec.name}": ${sanitizeMigrationErrorMessage(details.message)}`
+      );
+    }
 
     if (duplicates.length > 0) {
       const sample = duplicates[0];
+      const safeCouponId = formatSafeObjectIdForLog(sample?._id?.couponId);
       throw new Error(
-        `[010] Cannot create "${spec.name}" on ${collectionName}: found ${duplicates.length}+ duplicate (${spec.identityField}) group(s) matching the partial filter (sample couponId=${String(sample?._id?.couponId ?? 'unknown')}, usageSlot=${String(sample?._id?.usageSlot ?? 'unknown')}, count=${sample?.count ?? 0}). Resolve duplicates manually before retrying; no documents or indexes were modified.`
+        `[010] Cannot create "${spec.name}" on ${collectionName}: found ${duplicates.length}+ duplicate (${spec.identityField}) group(s) matching the partial filter (sample couponId=${safeCouponId}, usageSlot=${String(sample?._id?.usageSlot ?? 'unknown')}, count=${sample?.count ?? 0}). Resolve duplicates manually before retrying; no documents or indexes were modified.`
       );
     }
+  }
+
+  if (invalidOrderIdCount > 0 && !dryRun) {
+    console.warn(
+      `[010][warning] ${collectionName}: found ${invalidOrderIdCount} record(s) with missing/null/non-ObjectId/array orderId (schema-integrity warning only; does not block usageSlot indexes).`
+    );
   }
 
   const existingTargetNames: string[] = [];
@@ -1075,7 +1228,7 @@ async function executeStep010(dryRun: boolean): Promise<void> {
   if (dryRun) {
     const pendingNames = missingSpecs.map((s) => s.name);
     console.log(
-      `[dry-run][010] ${collectionName}: total=${totalCount}, legacyWithoutNumericSlot=${legacyWithoutSlotCount}, duplicates=0, nullOrEmptyIdentityAnomalies=0, invalidNumericSlots=0, missingIdentityWithSlot=0, existingTargetIndexes=${existingTargetNames.length > 0 ? existingTargetNames.join(', ') : 'none'}, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
+      `[dry-run][010] ${collectionName}: total=${totalCount}, legacyWithoutNumericSlot=${legacyWithoutSlotCount}, duplicates=0, invalidCouponIdWithSlot=0, invalidOrderIdCount=${invalidOrderIdCount}, nullOrEmptyIdentityAnomalies=0, invalidNumericSlots=0, missingIdentityWithSlot=0, existingTargetIndexes=${existingTargetNames.length > 0 ? existingTargetNames.join(', ') : 'none'}, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
     );
     return;
   }
@@ -1094,7 +1247,7 @@ async function executeStep010(dryRun: boolean): Promise<void> {
       });
     } catch (err: unknown) {
       const details = extractMongoErrorDetails(err);
-      const safeMessage = redactMongoDuplicateKeyValue(details.message);
+      const safeMessage = sanitizeMigrationErrorMessage(details.message);
       if (details.code === 11000 || details.message.includes('E11000')) {
         throw new Error(
           `[010] Duplicate key error (E11000) creating "${spec.name}" on ${collectionName}: ${safeMessage}. Resolve duplicate documents manually before retrying; no documents were deleted.`
@@ -1318,6 +1471,7 @@ export interface RunMigrationsOptions {
   dryRun?: boolean;
   confirmProduction?: boolean;
   expectedDb?: string;
+  expectedHost?: string;
 }
 
 /**
@@ -1461,7 +1615,9 @@ async function runMigrationsInternal(
         });
         newlyApplied.push(step.name);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeMigrationErrorMessage(
+          err instanceof Error ? err.message : String(err)
+        );
         errors.push(`Failed in ${step.name}: ${msg}`);
         break; // Stop running further migrations on failure
       }
@@ -1489,12 +1645,14 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
   dryRun: boolean;
   confirmProduction: boolean;
   expectedDb?: string;
+  expectedHost?: string;
 } {
   const onlyStep = options?.onlyStep?.trim() || undefined;
   const runAll = Boolean(options?.runAll);
   const dryRun = Boolean(options?.dryRun);
   const confirmProduction = Boolean(options?.confirmProduction);
   const expectedDb = options?.expectedDb?.trim() || undefined;
+  const expectedHost = options?.expectedHost?.trim() || undefined;
 
   if (!onlyStep && !runAll) {
     throw new Error(
@@ -1507,29 +1665,38 @@ export function validateMigrationOptions(options?: RunMigrationsOptions): {
   if (onlyStep && !migrationRegistry.some((step) => step.name === onlyStep)) {
     throw new Error(`Unknown migration step "${onlyStep}".`);
   }
+  if (expectedHost) {
+    normalizeExpectedHostList(expectedHost);
+  }
 
-  if (process.env.NODE_ENV === 'production' && !dryRun) {
-    if (!confirmProduction || !expectedDb) {
+  if (process.env.NODE_ENV === 'production') {
+    if (dryRun) {
+      if (!expectedDb || !expectedHost) {
+        throw new Error(
+          'Production migration dry-run blocked (fail-closed): NODE_ENV=production with --dry-run requires both --expected-db=<dbName> and --expected-host=<host>.'
+        );
+      }
+    } else if (!confirmProduction || !expectedDb || !expectedHost) {
       throw new Error(
-        'Production migration blocked (fail-closed): NODE_ENV=production without --dry-run requires both --confirm-production and --expected-db=<dbName>.'
+        'Production migration blocked (fail-closed): NODE_ENV=production without --dry-run requires --confirm-production, --expected-db=<dbName>, and --expected-host=<host>.'
       );
     }
   }
 
-  return { onlyStep, runAll, dryRun, confirmProduction, expectedDb };
+  return { onlyStep, runAll, dryRun, confirmProduction, expectedDb, expectedHost };
 }
 
 /**
  * Executes pending database migrations sequentially with a distributed lock and supervised heartbeat.
  * Requires explicit `onlyStep` or `runAll: true`. Always connects with `autoIndex: false`.
- * Enforces fail-closed production guard (`confirmProduction` + `expectedDb` match).
+ * Enforces fail-closed production guard (`confirmProduction` + `expectedDb` + `expectedHost`).
  */
 export async function runMigrations(options?: RunMigrationsOptions): Promise<MigrationReport> {
-  const { onlyStep, dryRun, expectedDb } = validateMigrationOptions(options);
+  const { onlyStep, dryRun, expectedDb, expectedHost } = validateMigrationOptions(options);
 
   // Require explicit MONGODB_URI and MONGODB_DB_NAME (never fall back to shoes_app_db)
   // before attempting any connection, lock acquisition, ledger access, or index operation.
-  const { dbName: configuredDbName } = resolveStrictMongoConfig();
+  const { uri: configuredUri, dbName: configuredDbName } = resolveStrictMongoConfig();
 
   // If --expected-db is provided (including during --dry-run), verify it matches the
   // configured database name before opening any database connection.
@@ -1539,7 +1706,17 @@ export async function runMigrations(options?: RunMigrationsOptions): Promise<Mig
     );
   }
 
-  const conn = await connectToDatabase({ autoIndex: false, requireExplicitConfig: true });
+  // If --expected-host is provided (always required in production dry-run and apply),
+  // verify complete normalized host-set equality before opening any database connection.
+  if (expectedHost) {
+    verifyExpectedMongoHost(configuredUri, expectedHost);
+  }
+
+  const conn = await connectToDatabase({
+    autoIndex: false,
+    requireExplicitConfig: true,
+    expectedHost,
+  });
   if (!conn || mongoose.connection.readyState !== 1) {
     throw new Error(
       'Migration aborted: database connection could not be established (fail-closed).'
@@ -1580,7 +1757,9 @@ export async function runMigrations(options?: RunMigrationsOptions): Promise<Mig
         try {
           await step.dryRun();
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = sanitizeMigrationErrorMessage(
+            err instanceof Error ? err.message : String(err)
+          );
           errors.push(`Dry-run failed in ${step.name}: ${msg}`);
           break;
         }

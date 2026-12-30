@@ -17,7 +17,14 @@ import {
   validateMigrationOptions,
   type RunMigrationsOptions,
 } from '../lib/db/migrate';
-import { connectToDatabase, sanitizeMongoLogMessage } from '../lib/db/connect';
+import {
+  connectToDatabase,
+  extractMongoHostInfo,
+  normalizeExpectedHostList,
+  redactMongoUris,
+  sanitizeMongoLogMessage,
+  verifyExpectedMongoHost,
+} from '../lib/db/connect';
 import { parseMigrationCliArgs } from './run-migrations';
 import {
   executeWithOptionalTransaction,
@@ -170,7 +177,7 @@ async function run(): Promise<void> {
     assert.equal(parsedStep.dryRun, true);
   });
 
-  await test('A6: Production migration without --confirm-production and --expected-db fails closed', () => {
+  await test('A6: Production migration without --confirm-production, --expected-db, and --expected-host fails closed', () => {
     const prevEnv = process.env.NODE_ENV;
     const mutableEnv = process.env as Record<string, string | undefined>;
     try {
@@ -183,10 +190,39 @@ async function run(): Promise<void> {
           } as RunMigrationsOptions),
         /Production migration blocked/i
       );
+      assert.throws(
+        () =>
+          validateMigrationOptions({
+            onlyStep: '009_create_delivery_assignment_active_unique_index',
+            dryRun: false,
+            confirmProduction: true,
+            expectedDb: 'oxshoes_prod',
+          }),
+        /Production migration blocked/i
+      );
+      assert.throws(
+        () =>
+          validateMigrationOptions({
+            onlyStep: '009_create_delivery_assignment_active_unique_index',
+            dryRun: true,
+          }),
+        /dry-run blocked/i
+      );
+      assert.throws(
+        () =>
+          validateMigrationOptions({
+            onlyStep: '009_create_delivery_assignment_active_unique_index',
+            dryRun: true,
+            expectedDb: 'oxshoes_prod',
+          }),
+        /dry-run blocked/i
+      );
       assert.doesNotThrow(() =>
         validateMigrationOptions({
           onlyStep: '009_create_delivery_assignment_active_unique_index',
           dryRun: true,
+          expectedDb: 'oxshoes_prod',
+          expectedHost: 'cluster0.fake.mongodb.net',
         })
       );
       assert.doesNotThrow(() =>
@@ -195,6 +231,7 @@ async function run(): Promise<void> {
           dryRun: false,
           confirmProduction: true,
           expectedDb: 'oxshoes_prod',
+          expectedHost: 'cluster0.fake.mongodb.net',
         })
       );
     } finally {
@@ -277,10 +314,20 @@ async function run(): Promise<void> {
           }),
         /Production migration blocked/i
       );
+      assert.throws(
+        () =>
+          validateMigrationOptions({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+          }),
+        /dry-run blocked/i
+      );
       assert.doesNotThrow(() =>
         validateMigrationOptions({
           onlyStep: '010_create_coupon_usage_slot_indexes',
           dryRun: true,
+          expectedDb: 'oxshoes_prod',
+          expectedHost: 'cluster0.fake.mongodb.net',
         })
       );
       assert.doesNotThrow(() =>
@@ -289,6 +336,7 @@ async function run(): Promise<void> {
           dryRun: false,
           confirmProduction: true,
           expectedDb: 'oxshoes_prod',
+          expectedHost: 'cluster0.fake.mongodb.net',
         })
       );
     } finally {
@@ -304,8 +352,10 @@ async function run(): Promise<void> {
     const origDropIndex = CouponUsage.collection.dropIndex;
     const origCountDocs = CouponUsage.countDocuments;
     const origAggregate = CouponUsage.aggregate;
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
     const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     const origNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    const origConnect = mongoose.connect;
     const origEnvUri = process.env.MONGODB_URI;
     const origEnvDbName = process.env.MONGODB_DB_NAME;
     const origRecordFind = MigrationRecord.find;
@@ -318,12 +368,26 @@ async function run(): Promise<void> {
     let dropIndexCalled = false;
     let lockWrites = 0;
     let ledgerWrites = 0;
+    let simReady = 0;
 
     process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/oxshoes_offline_test';
     process.env.MONGODB_DB_NAME = 'oxshoes_offline_test';
-    Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+    Object.defineProperty(mongoose.connection, 'readyState', {
+      get: () => simReady,
+      configurable: true,
+    });
     Object.defineProperty(mongoose.connection, 'name', {
       value: 'oxshoes_offline_test',
+      configurable: true,
+    });
+    (mongoose as unknown as { connect: unknown }).connect = async () => {
+      simReady = 1;
+      return mongoose;
+    };
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
       configurable: true,
     });
     MigrationRecord.find = (() => ({
@@ -366,6 +430,8 @@ async function run(): Promise<void> {
       const dryReport = await runMigrations({
         onlyStep: '010_create_coupon_usage_slot_indexes',
         dryRun: true,
+        expectedDb: 'oxshoes_offline_test',
+        expectedHost: 'offline-stub.invalid',
       });
       assert.equal(dryReport.success, true);
       assert.deepEqual(dryReport.pendingSteps, ['010_create_coupon_usage_slot_indexes']);
@@ -399,6 +465,9 @@ async function run(): Promise<void> {
         usageSlot: { $type: 'number' },
       });
     } finally {
+      (mongoose as unknown as { connect: unknown }).connect = origConnect;
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.createIndexes = origCreateIndexes;
@@ -418,6 +487,12 @@ async function run(): Promise<void> {
       else process.env.MONGODB_URI = origEnvUri;
       if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
       else process.env.MONGODB_DB_NAME = origEnvDbName;
+      const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache) {
+        cache.conn = null;
+        cache.promise = null;
+      }
     }
   });
 
@@ -488,9 +563,22 @@ async function run(): Promise<void> {
       assert.equal(preflightCalls, 0, `${label}: preflight must not run`);
     };
 
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
     const mutableEnv = process.env as Record<string, string | undefined>;
     try {
+      const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache) {
+        cache.conn = null;
+        cache.promise = null;
+      }
       Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+      Object.defineProperty(CouponUsage.collection, 'db', {
+        value: {
+          listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+        },
+        configurable: true,
+      });
       mutableEnv.NODE_ENV = 'production';
 
       // 1. Missing MONGODB_URI (dry-run)
@@ -502,6 +590,7 @@ async function run(): Promise<void> {
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
             expectedDb: 'oxshoes_prod_check',
+            expectedHost: 'offline-stub.invalid',
           }),
         /MONGODB_URI is required/i
       );
@@ -515,6 +604,8 @@ async function run(): Promise<void> {
           runMigrations({
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
+            expectedDb: 'oxshoes_prod_check',
+            expectedHost: 'cluster0.abcde.mongodb.net',
           }),
         (err: unknown) => {
           assert.ok(err instanceof Error);
@@ -534,6 +625,8 @@ async function run(): Promise<void> {
           runMigrations({
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
+            expectedDb: 'shoes_app_db',
+            expectedHost: 'offline-stub.invalid',
           }),
         /MONGODB_DB_NAME is required/i
       );
@@ -544,6 +637,7 @@ async function run(): Promise<void> {
             dryRun: false,
             confirmProduction: true,
             expectedDb: 'shoes_app_db',
+            expectedHost: 'offline-stub.invalid',
           }),
         /MONGODB_DB_NAME is required/i
       );
@@ -556,6 +650,8 @@ async function run(): Promise<void> {
           runMigrations({
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
+            expectedDb: 'actual_db',
+            expectedHost: 'offline-stub.invalid',
           }),
         /must be a database name/i
       );
@@ -570,29 +666,48 @@ async function run(): Promise<void> {
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
             expectedDb: 'other_db',
+            expectedHost: 'offline-stub.invalid',
           }),
         /does not match --expected-db/i
       );
       assertZeroSideEffects('mismatched --expected-db dry-run');
 
-      // 6. Connected DB name mismatch during dry-run (even when env vars match each other)
-      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      // 6. Connected DB name mismatch during dry-run (fresh mock connect)
+      let simReadyState = 0;
+      Object.defineProperty(mongoose.connection, 'readyState', {
+        get: () => simReadyState,
+        configurable: true,
+      });
       Object.defineProperty(mongoose.connection, 'name', {
         value: 'unexpected_connected_db',
         configurable: true,
       });
+      (mongoose as unknown as { connect: unknown }).connect = async () => {
+        simReadyState = 1;
+        return mongoose;
+      };
       await assert.rejects(
         () =>
           runMigrations({
             onlyStep: '010_create_coupon_usage_slot_indexes',
             dryRun: true,
             expectedDb: 'actual_db',
+            expectedHost: 'offline-stub.invalid',
           }),
         /connected database.*does not match --expected-db/i
       );
-      assertZeroSideEffects('connected DB mismatch dry-run');
+      assert.equal(ledgerWrites, 0);
+      assert.equal(lockWrites, 0);
+      assert.equal(indexWrites, 0);
 
-      // 7. Connected DB name matching configured MONGODB_DB_NAME and --expected-db succeeds in dry-run
+      // 7. Connected DB name matching configured MONGODB_DB_NAME, --expected-db, and --expected-host succeeds in dry-run
+      simReadyState = 0;
+      const cache7 = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache7) {
+        cache7.conn = null;
+        cache7.promise = null;
+      }
       Object.defineProperty(mongoose.connection, 'name', {
         value: 'actual_db',
         configurable: true,
@@ -606,6 +721,7 @@ async function run(): Promise<void> {
           onlyStep: '010_create_coupon_usage_slot_indexes',
           dryRun: true,
           expectedDb: 'actual_db',
+          expectedHost: 'offline-stub.invalid',
         });
         assert.equal(okReport.success, true);
         assert.equal(okReport.dryRun, true);
@@ -618,6 +734,8 @@ async function run(): Promise<void> {
       }
     } finally {
       (mongoose as unknown as { connect: unknown }).connect = origConnect;
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
       MigrationRecord.find = origRecordFind;
       MigrationRecord.create = origRecordCreate;
       if (MigrationLockModel && origLockFindOneAndUpdate) {
@@ -637,6 +755,12 @@ async function run(): Promise<void> {
       else process.env.MONGODB_DB_NAME = origEnvDbName;
       if (origNodeEnv === undefined) delete mutableEnv.NODE_ENV;
       else mutableEnv.NODE_ENV = origNodeEnv;
+      const cacheEnd = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cacheEnd) {
+        cacheEnd.conn = null;
+        cacheEnd.promise = null;
+      }
     }
   });
 
@@ -778,9 +902,16 @@ async function run(): Promise<void> {
     const origDropIndex = CouponUsage.collection.dropIndex;
     const origCountDocs = CouponUsage.countDocuments;
     const origAggregate = CouponUsage.aggregate;
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
 
     let createCalled = false;
     let dropCalled = false;
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
+      configurable: true,
+    });
     CouponUsage.collection.createIndex = (async () => {
       createCalled = true;
       return '';
@@ -810,10 +941,9 @@ async function run(): Promise<void> {
 
       // 2. Null/empty identity anomaly
       CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
-      let countCall = 0;
-      CouponUsage.countDocuments = (async () => {
-        countCall++;
-        return countCall === 4 ? 2 : 0; // null/empty guestEmail with numeric usageSlot
+      CouponUsage.countDocuments = (async (filter?: unknown) => {
+        const f = (filter ?? {}) as Record<string, unknown>;
+        return 'guestEmail' in f && !('userId' in f) ? 2 : 0; // null/empty guestEmail with numeric usageSlot
       }) as unknown as typeof CouponUsage.countDocuments;
       await assert.rejects(() => step010.up(), /null\/empty\/non-string\/array guestEmail/i);
       assert.equal(createCalled, false);
@@ -849,6 +979,8 @@ async function run(): Promise<void> {
       );
       assert.equal(createCalled, false);
     } finally {
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.collection.dropIndex = origDropIndex;
@@ -868,6 +1000,13 @@ async function run(): Promise<void> {
     const rerunCreatedNames: string[] = [];
     let attempt = 0;
 
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
+      configurable: true,
+    });
     CouponUsage.collection.indexes = (async () => [...existingInDb]) as unknown as typeof CouponUsage.collection.indexes;
     CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
     CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
@@ -918,6 +1057,8 @@ async function run(): Promise<void> {
       await step010.up();
       assert.deepEqual(rerunCreatedNames, []);
     } finally {
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.countDocuments = origCountDocs;
@@ -952,7 +1093,12 @@ async function run(): Promise<void> {
       const isMqlNumber = matchesMqlTypeNumber(slot);
       if (Object.keys(filter).length === 0) return true;
       if (Array.isArray(filter.$or) && !('usageSlot' in filter)) {
+        const orText = JSON.stringify(filter.$or);
+        if (orText.includes('$orderId')) return false; // orderId integrity warning handled separately in A16
         return !isMqlNumber; // legacyWithoutSlotCount
+      }
+      if (Array.isArray(filter.$or) && 'usageSlot' in filter) {
+        return false; // couponId validity handled explicitly in A16
       }
       if ('userId' in filter && 'guestEmail' in filter && 'guestPhone' in filter) {
         return (
@@ -981,6 +1127,13 @@ async function run(): Promise<void> {
     const observedFilters: Array<Record<string, unknown>> = [];
     let createCalls = 0;
 
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
+      configurable: true,
+    });
     CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
     CouponUsage.collection.createIndex = (async () => {
       createCalls++;
@@ -1057,6 +1210,8 @@ async function run(): Promise<void> {
       assert.deepEqual(expr.$cond?.if, { $isNumber: '$usageSlot' });
       assert.equal(expr.$cond?.else, true);
     } finally {
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.collection.dropIndex = origDropIndex;
@@ -1092,6 +1247,13 @@ async function run(): Promise<void> {
     const createdIndexNames: string[] = [];
     const loggedLines: string[] = [];
 
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
+      configurable: true,
+    });
     CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
     CouponUsage.collection.createIndex = (async (_key: Record<string, unknown>, opts: Record<string, unknown>) => {
       const name = String(opts.name ?? '');
@@ -1105,7 +1267,11 @@ async function run(): Promise<void> {
         return docs.length;
       }
       if (Array.isArray(f.$or) && !('usageSlot' in f)) {
+        if (JSON.stringify(f.$or).includes('$orderId')) return 0;
         return docs.filter((d) => typeof d.usageSlot !== 'number').length;
+      }
+      if (Array.isArray(f.$or) && 'usageSlot' in f) {
+        return 0;
       }
       if ('userId' in f || 'guestEmail' in f || 'guestPhone' in f) {
         return 0;
@@ -1138,6 +1304,8 @@ async function run(): Promise<void> {
       ]);
     } finally {
       console.log = origLog;
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.countDocuments = origCountDocs;
@@ -1176,7 +1344,11 @@ async function run(): Promise<void> {
       const isMqlNumber = matchesMqlTypeNumber(slot);
       if (Object.keys(filter).length === 0) return true;
       if (Array.isArray(filter.$or) && !('usageSlot' in filter)) {
+        if (JSON.stringify(filter.$or).includes('$orderId')) return false;
         return !isMqlNumber;
+      }
+      if (Array.isArray(filter.$or) && 'usageSlot' in filter) {
+        return false;
       }
       if ('userId' in filter && 'guestEmail' in filter && 'guestPhone' in filter) {
         return (
@@ -1205,6 +1377,13 @@ async function run(): Promise<void> {
     const capturedFilters: Array<Record<string, unknown>> = [];
     let createCalls = 0;
 
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
+      configurable: true,
+    });
     CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
     CouponUsage.collection.createIndex = (async () => {
       createCalls++;
@@ -1341,9 +1520,469 @@ async function run(): Promise<void> {
       await step010.up();
       assert.equal(created.length, 3);
     } finally {
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
       CouponUsage.collection.indexes = origIndexes;
       CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.collection.dropIndex = origDropIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+    }
+  });
+
+  await test('A16 (G1): Step 010 blocks malformed couponId (missing/null/string/number/object/array), treats invalid orderId as warning-only, and hides malformed couponId in duplicate errors', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+    const origLog = console.log;
+    const origWarn = console.warn;
+
+    const isScalarObjectId = (value: unknown): boolean =>
+      !Array.isArray(value) && value instanceof mongoose.Types.ObjectId;
+    const matchesMqlTypeNumber = (value: unknown): boolean =>
+      typeof value === 'number' || (Array.isArray(value) && value.some((item) => typeof item === 'number'));
+
+    let docs: Array<Record<string, unknown>> = [];
+    let createCalls = 0;
+    const logs: string[] = [];
+    const warns: string[] = [];
+
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
+      configurable: true,
+    });
+    CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+    CouponUsage.collection.createIndex = (async (_k: unknown, opts: Record<string, unknown>) => {
+      createCalls++;
+      return String(opts.name ?? '');
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+    CouponUsage.countDocuments = (async (filter?: unknown) => {
+      const f = (filter ?? {}) as Record<string, unknown>;
+      if (Object.keys(f).length === 0) return docs.length;
+      const text = JSON.stringify(f);
+      if (Array.isArray(f.$or) && 'usageSlot' in f && text.includes('$couponId')) {
+        return docs.filter((d) => matchesMqlTypeNumber(d.usageSlot) && (!('couponId' in d) || !isScalarObjectId(d.couponId))).length;
+      }
+      if (Array.isArray(f.$or) && !('usageSlot' in f) && text.includes('$orderId')) {
+        return docs.filter((d) => !('orderId' in d) || !isScalarObjectId(d.orderId)).length;
+      }
+      return 0;
+    }) as unknown as typeof CouponUsage.countDocuments;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+    console.warn = (...args: unknown[]) => warns.push(args.map(String).join(' '));
+
+    try {
+      const oid = new mongoose.Types.ObjectId();
+      const secretCouponStr = 'leaked-coupon-token@ox.test';
+
+      // All malformed couponId variants rejected before createIndex
+      docs = [
+        { usageSlot: 1, userId: oid, orderId: oid }, // missing
+        { usageSlot: 1, couponId: null, userId: oid, orderId: oid },
+        { usageSlot: 1, couponId: secretCouponStr, userId: oid, orderId: oid },
+        { usageSlot: 1, couponId: 12345, userId: oid, orderId: oid },
+        { usageSlot: 1, couponId: { bad: true }, userId: oid, orderId: oid },
+        { usageSlot: 1, couponId: [oid], userId: oid, orderId: oid },
+        { usageSlot: 1, couponId: [oid, oid], userId: oid, orderId: oid },
+      ];
+      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+        await assert.rejects(exec, (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /found 7 record\(s\) with missing\/null\/non-ObjectId\/array couponId/i);
+          assert.equal(err.message.includes(secretCouponStr), false, 'Malformed couponId must not leak');
+          return true;
+        });
+      }
+      assert.equal(createCalls, 0);
+
+      // Invalid orderId is warning-only; legacy non-numeric usageSlot with missing couponId stays allowed
+      docs = [
+        { usageSlot: 1, couponId: oid, userId: oid, orderId: 'bad-order-id-secret' },
+        { orderId: null }, // legacy doc without usageSlot and missing couponId
+      ];
+      await step010.dryRun!();
+      assert.ok(logs.some((l) => l.includes('invalidOrderIdCount=2')));
+      assert.equal(logs.join('\n').includes('bad-order-id-secret'), false);
+      assert.equal(createCalls, 0);
+
+      await step010.up();
+      assert.equal(createCalls, 3);
+      assert.ok(warns.some((w) => w.includes('found 2 record(s)') && w.includes('warning only')));
+      assert.equal(warns.join('\n').includes('bad-order-id-secret'), false);
+
+      // Duplicate error formats non-ObjectId couponId as '(non-ObjectId)'
+      docs = [];
+      CouponUsage.aggregate = (async () => [
+        { _id: { couponId: secretCouponStr, usageSlot: 1 }, count: 2 },
+      ]) as unknown as typeof CouponUsage.aggregate;
+      await assert.rejects(
+        () => step010.up(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /couponId=\(non-ObjectId\)/);
+          assert.equal(err.message.includes(secretCouponStr), false);
+          assert.match(err.message, /Resolve duplicates manually before retrying/i);
+          return true;
+        }
+      );
+    } finally {
+      console.log = origLog;
+      console.warn = origWarn;
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+    }
+  });
+
+  await test('A17 (G2): Expected-host parsing, multi-host exact-set equality, SRV exact match, production guards, and cached-connection rejection', async () => {
+    // Host extraction & IPv6/multi-host/SRV normalization
+    assert.deepEqual(
+      extractMongoHostInfo('mongodb+srv://u:p%21@Cluster0.AbCdE.mongodb.net./ox?retryWrites=true#f'),
+      { hosts: ['cluster0.abcde.mongodb.net'], isSrv: true }
+    );
+    assert.deepEqual(
+      extractMongoHostInfo('mongodb://u:p@h2.internal:27017,H1.INTERNAL:27018/ox?replicaSet=rs0'),
+      { hosts: ['h1.internal', 'h2.internal'], isSrv: false }
+    );
+    assert.deepEqual(
+      extractMongoHostInfo('mongodb://[::1]:27017/ox'),
+      { hosts: ['[::1]'], isSrv: false }
+    );
+    assert.deepEqual(normalizeExpectedHostList('H2.INTERNAL., h1.internal'), ['h1.internal', 'h2.internal']);
+    assert.throws(() => extractMongoHostInfo('mongodb+srv://h1.net,h2.net/ox'), /exactly one SRV hostname/i);
+    assert.throws(() => normalizeExpectedHostList('mongodb+srv://u:p@h.net/ox'), /not a URI/i);
+    assert.throws(
+      () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--dry-run', '--expected-host=mongodb+srv://u:p@h.net/ox']),
+      /not a URI/i
+    );
+    assert.throws(
+      () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--dry-run', '--expected-host=']),
+      /Missing value/i
+    );
+
+    // Multi-host exact-set equality (partial match rejected; reordered full set accepted)
+    const multiUri = 'mongodb://secUser:secPass@h1.example.net:27017,h2.example.net:27017/ox?token=secTok';
+    verifyExpectedMongoHost(multiUri, 'h2.example.net.,H1.EXAMPLE.NET');
+    assert.throws(
+      () => verifyExpectedMongoHost(multiUri, 'h1.example.net'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /do not match --expected-host/i);
+        assert.equal(err.message.includes('secUser'), false);
+        assert.equal(err.message.includes('secPass'), false);
+        assert.equal(err.message.includes('secTok'), false);
+        return true;
+      }
+    );
+
+    // SRV exact hostname matching (shard host does not match SRV host)
+    const srvUri = 'mongodb+srv://srvU:srvP@cluster0.real.mongodb.net/ox?authSource=admin';
+    verifyExpectedMongoHost(srvUri, 'CLUSTER0.REAL.MONGODB.NET.');
+    assert.throws(
+      () => verifyExpectedMongoHost(srvUri, 'ac-1234-shard-00-00.real.mongodb.net'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes('srvU'), false);
+        assert.equal(err.message.includes('srvP'), false);
+        return true;
+      }
+    );
+
+    // Production CLI requires --expected-db and --expected-host in both dry-run and apply
+    const origNodeEnv = process.env.NODE_ENV;
+    const origEnvUri = process.env.MONGODB_URI;
+    const origEnvDbName = process.env.MONGODB_DB_NAME;
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origConnect = mongoose.connect;
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    try {
+      mutableEnv.NODE_ENV = 'production';
+      assert.throws(
+        () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--dry-run', '--expected-db=ox']),
+        /without --expected-db=<dbName> and --expected-host=<host>/i
+      );
+      assert.throws(
+        () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--confirm-production', '--expected-db=ox']),
+        /without --confirm-production, --expected-db=<dbName>, and --expected-host=<host>/i
+      );
+      const okDry = parseMigrationCliArgs([
+        '--step=010_create_coupon_usage_slot_indexes',
+        '--dry-run',
+        '--expected-db=ox',
+        '--expected-host=cluster0.real.mongodb.net',
+      ]);
+      assert.equal(okDry.expectedHost, 'cluster0.real.mongodb.net');
+
+      // Wrong cluster with matching DB name rejected before connect
+      process.env.MONGODB_URI = 'mongodb+srv://u:p@wrong-cluster.invalid.mongodb.net/ox';
+      process.env.MONGODB_DB_NAME = 'ox';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+      let connectCalls = 0;
+      (mongoose as unknown as { connect: unknown }).connect = async () => {
+        connectCalls++;
+        return mongoose;
+      };
+      await assert.rejects(
+        () =>
+          runMigrations({
+            onlyStep: '010_create_coupon_usage_slot_indexes',
+            dryRun: true,
+            expectedDb: 'ox',
+            expectedHost: 'right-cluster.invalid.mongodb.net',
+          }),
+        /do not match --expected-host/i
+      );
+      assert.equal(connectCalls, 0);
+
+      // Cached/open connection cannot bypass strict migration verification
+      process.env.MONGODB_URI = 'mongodb+srv://u:p@right-cluster.invalid.mongodb.net/ox';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      await assert.rejects(
+        () =>
+          connectToDatabase({
+            autoIndex: false,
+            requireExplicitConfig: true,
+            expectedHost: 'right-cluster.invalid.mongodb.net',
+          }),
+        /requires a fresh verified connection/i
+      );
+    } finally {
+      (mongoose as unknown as { connect: unknown }).connect = origConnect;
+      if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+      if (origNodeEnv === undefined) delete mutableEnv.NODE_ENV;
+      else mutableEnv.NODE_ENV = origNodeEnv;
+      if (origEnvUri === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = origEnvUri;
+      if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
+      else process.env.MONGODB_DB_NAME = origEnvDbName;
+      const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache) {
+        cache.conn = null;
+        cache.promise = null;
+      }
+    }
+  });
+
+  await test('A18 (G3): Step 010 accepts default/simple collation, rejects non-simple index collation and non-simple collection default collation without dropping indexes', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origDropIndex = CouponUsage.collection.dropIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+
+    let createCalls = 0;
+    let dropCalls = 0;
+    const setCollectionCollation = (collation?: Record<string, unknown>) => {
+      Object.defineProperty(CouponUsage.collection, 'db', {
+        value: {
+          listCollections: () => ({
+            toArray: async () => [{ options: collation ? { collation } : {} }],
+          }),
+        },
+        configurable: true,
+      });
+    };
+
+    CouponUsage.collection.createIndex = (async () => {
+      createCalls++;
+      return '';
+    }) as unknown as typeof CouponUsage.collection.createIndex;
+    CouponUsage.collection.dropIndex = (async () => {
+      dropCalls++;
+      return {};
+    }) as unknown as typeof CouponUsage.collection.dropIndex;
+    CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+
+    try {
+      // 1. Default (undefined) and { locale: 'simple', version: 57.1 } accepted as equivalent
+      setCollectionCollation({ locale: 'simple', version: 57.1 });
+      CouponUsage.collection.indexes = (async () => [
+        { name: '_id_', key: { _id: 1 } },
+        {
+          name: 'couponId_1_userId_1_usageSlot_1',
+          key: { couponId: 1, userId: 1, usageSlot: 1 },
+          unique: true,
+          partialFilterExpression: { userId: { $exists: true }, usageSlot: { $type: 'number' } },
+        },
+        {
+          name: 'couponId_1_guestEmail_1_usageSlot_1',
+          key: { couponId: 1, guestEmail: 1, usageSlot: 1 },
+          unique: true,
+          partialFilterExpression: { guestEmail: { $exists: true }, usageSlot: { $type: 'number' } },
+          collation: { locale: 'simple', version: 57.1 },
+        },
+        {
+          name: 'couponId_1_guestPhone_1_usageSlot_1',
+          key: { couponId: 1, guestPhone: 1, usageSlot: 1 },
+          unique: true,
+          partialFilterExpression: { guestPhone: { $exists: true }, usageSlot: { $type: 'number' } },
+          collation: { locale: 'simple' },
+        },
+      ]) as unknown as typeof CouponUsage.collection.indexes;
+      await step010.dryRun!();
+      await step010.up();
+      assert.equal(createCalls, 0);
+      assert.equal(dropCalls, 0);
+
+      // 2. Non-simple existing guestEmail index collation fails closed
+      setCollectionCollation(undefined);
+      CouponUsage.collection.indexes = (async () => [
+        { name: '_id_', key: { _id: 1 } },
+        {
+          name: 'couponId_1_guestEmail_1_usageSlot_1',
+          key: { couponId: 1, guestEmail: 1, usageSlot: 1 },
+          unique: true,
+          partialFilterExpression: { guestEmail: { $exists: true }, usageSlot: { $type: 'number' } },
+          collation: { locale: 'en', strength: 2 },
+        },
+      ]) as unknown as typeof CouponUsage.collection.indexes;
+      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*collation/i);
+      await assert.rejects(() => step010.up(), /IndexOptionsConflict[\s\S]*collation/i);
+      assert.equal(createCalls, 0);
+      assert.equal(dropCalls, 0);
+
+      // 3. Non-simple collection default collation fails closed before index creation
+      setCollectionCollation({ locale: 'en', strength: 2 });
+      CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*default collation/i);
+      await assert.rejects(() => step010.up(), /IndexOptionsConflict[\s\S]*default collation/i);
+      assert.equal(createCalls, 0);
+      assert.equal(dropCalls, 0);
+    } finally {
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
+      CouponUsage.collection.dropIndex = origDropIndex;
+      CouponUsage.countDocuments = origCountDocs;
+      CouponUsage.aggregate = origAggregate;
+    }
+  });
+
+  await test('A19 (G4): Nested-brace & literal-} dup key redaction, non-E11000 URI redaction, and >240-char diagnostics preserved', async () => {
+    const step010 = migrationRegistry.find((s) => s.name === '010_create_coupon_usage_slot_indexes')!;
+    const origIndexes = CouponUsage.collection.indexes;
+    const origCreateIndex = CouponUsage.collection.createIndex;
+    const origCountDocs = CouponUsage.countDocuments;
+    const origAggregate = CouponUsage.aggregate;
+    const origDbDesc = Object.getOwnPropertyDescriptor(CouponUsage.collection, 'db');
+
+    const longSuffix = 'A'.repeat(280);
+    const nonTruncated = redactMongoUris(`Error connecting to mongodb+srv://u:p@h.invalid/db?t=1 ${longSuffix}`);
+    assert.ok(nonTruncated.length > 240, 'redactMongoUris must not truncate to 240 chars');
+    assert.equal(nonTruncated.includes('p@h.invalid'), false);
+    assert.ok(nonTruncated.includes(longSuffix));
+
+    const capped = sanitizeMongoLogMessage(`Error connecting to mongodb+srv://u:p@h.invalid/db?t=1 ${longSuffix}`);
+    assert.equal(capped.length, 240, 'sanitizeMongoLogMessage must keep 240-char cap');
+
+    Object.defineProperty(CouponUsage.collection, 'db', {
+      value: {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      },
+      configurable: true,
+    });
+    CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+    CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+    CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+
+    try {
+      // 1. Nested-brace dup key E11000 redaction
+      CouponUsage.collection.createIndex = (async () => {
+        throw Object.assign(
+          new Error('E11000 duplicate key error dup key: { couponId: { inner: 1 }, guestEmail: "nested@ox.test", usageSlot: 1 }'),
+          { code: 11000 }
+        );
+      }) as unknown as typeof CouponUsage.collection.createIndex;
+      await assert.rejects(
+        () => step010.up(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes('nested@ox.test'), false);
+          assert.equal(err.message.includes('inner'), false);
+          assert.ok(err.message.includes('dup key: [redacted]'));
+          return true;
+        }
+      );
+
+      // 2. Literal '}' inside quoted dup key value
+      CouponUsage.collection.createIndex = (async () => {
+        throw Object.assign(
+          new Error('E11000 duplicate key error dup key: { guestEmail: "a}b@ox.test", usageSlot: 1 }'),
+          { code: 11000 }
+        );
+      }) as unknown as typeof CouponUsage.collection.createIndex;
+      await assert.rejects(
+        () => step010.up(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes('a}b@ox.test'), false);
+          assert.equal(err.message.includes('b@ox.test'), false);
+          assert.ok(err.message.includes('dup key: [redacted]'));
+          return true;
+        }
+      );
+
+      // 3. Non-E11000 URI redaction from indexes(), countDocuments(), aggregate(), and createIndex() with >240-char guidance
+      const leakedUri = 'mongodb+srv://badUser:badPass@secret-cluster.invalid/secret_db?token=badTok#badFrag';
+      const checkUriScrubbed = (err: unknown) => {
+        assert.ok(err instanceof Error);
+        for (const s of ['badUser', 'badPass', 'secret-cluster.invalid', 'secret_db', 'badTok', 'badFrag']) {
+          assert.equal(err.message.includes(s), false, `Error leaked ${s}`);
+        }
+        assert.ok(err.message.includes('mongodb://[redacted]'));
+        return true;
+      };
+
+      CouponUsage.collection.indexes = (async () => {
+        throw new Error(`Topology error ${leakedUri}`);
+      }) as unknown as typeof CouponUsage.collection.indexes;
+      await assert.rejects(() => step010.dryRun!(), checkUriScrubbed);
+
+      CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
+      CouponUsage.countDocuments = (async () => {
+        throw new Error(`Count error ${leakedUri}`);
+      }) as unknown as typeof CouponUsage.countDocuments;
+      await assert.rejects(() => step010.dryRun!(), checkUriScrubbed);
+
+      CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+      CouponUsage.aggregate = (async () => {
+        throw new Error(`Aggregate error ${leakedUri}`);
+      }) as unknown as typeof CouponUsage.aggregate;
+      await assert.rejects(() => step010.dryRun!(), checkUriScrubbed);
+
+      CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
+      CouponUsage.collection.createIndex = (async () => {
+        throw new Error(`Create error ${leakedUri} ${longSuffix}`);
+      }) as unknown as typeof CouponUsage.collection.createIndex;
+      await assert.rejects(
+        () => step010.up(),
+        (err: unknown) => {
+          checkUriScrubbed(err);
+          assert.ok((err as Error).message.length > 240, 'Useful migration error text >240 chars must be preserved');
+          assert.ok((err as Error).message.includes(longSuffix));
+          return true;
+        }
+      );
+    } finally {
+      if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
+      else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;
+      CouponUsage.collection.indexes = origIndexes;
+      CouponUsage.collection.createIndex = origCreateIndex;
       CouponUsage.countDocuments = origCountDocs;
       CouponUsage.aggregate = origAggregate;
     }

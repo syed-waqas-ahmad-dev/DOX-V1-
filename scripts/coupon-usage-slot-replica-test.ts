@@ -984,6 +984,78 @@ async function main(): Promise<void> {
       ]);
     });
 
+    await runTest('F4: Real MongoDB Step 010 rejects missing/null/wrong-type/array couponId before createIndex and preserves legacy non-numeric usageSlot docs', async () => {
+      const validOid = new Types.ObjectId();
+      const otherOid = new Types.ObjectId();
+      const secretCouponVal = 'secret-coupon-id-leak@ox.test';
+
+      await assertStep010FailsClosedBeforeIndexCreation(
+        [
+          { orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+          { couponId: null, orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+          { couponId: secretCouponVal, orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+          { couponId: 12345, orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+          { couponId: { bad: true }, orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+          { couponId: [validOid, otherOid], orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+        ],
+        /found 6 record\(s\) with missing\/null\/non-ObjectId\/array couponId/i,
+        [secretCouponVal]
+      );
+
+      // Legacy non-numeric usageSlot with missing couponId stays unaffected
+      await resetRawCouponUsageCollection([
+        { couponId: validOid, orderId: new Types.ObjectId(), userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+        { orderId: new Types.ObjectId(), discountApplied: 100 },
+      ]);
+      await step010.dryRun!();
+      assert.equal((await CouponUsage.collection.indexes()).length, 1);
+      await step010.up();
+      assert.equal((await CouponUsage.collection.indexes()).length, 4);
+    });
+
+    await runTest('F5: Real MongoDB Step 010 treats invalid orderId as warning-only without blocking index creation', async () => {
+      const couponId = new Types.ObjectId();
+      await resetRawCouponUsageCollection([
+        { couponId, orderId: 'invalid-order-ref', userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
+        { couponId, orderId: null, guestEmail: 'rs-order-warn@ox.test', usageSlot: 1, discountApplied: 100 },
+      ]);
+      await step010.dryRun!();
+      assert.equal((await CouponUsage.collection.indexes()).length, 1);
+      await step010.up();
+      assert.equal((await CouponUsage.collection.indexes()).length, 4);
+    });
+
+    await runTest('F6: Real MongoDB Step 010 fails closed on custom-collated existing index and non-simple collection default collation without dropping indexes', async () => {
+      const col = CouponUsage.collection;
+      await resetRawCouponUsageCollection([]);
+      await col.createIndex(
+        { couponId: 1, guestEmail: 1, usageSlot: 1 },
+        {
+          name: 'couponId_1_guestEmail_1_usageSlot_1',
+          unique: true,
+          partialFilterExpression: { guestEmail: { $exists: true }, usageSlot: { $type: 'number' } },
+          collation: { locale: 'en', strength: 2 },
+        }
+      );
+
+      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+        await assert.rejects(exec, /IndexOptionsConflict[\s\S]*collation/i);
+        const idxs = (await col.indexes()) as MongoIndexInfoLike[];
+        assert.equal(idxs.length, 2, 'Custom-collated existing index must never be dropped or replaced');
+        assert.ok(idxs.some((i) => i.name === 'couponId_1_guestEmail_1_usageSlot_1'));
+      }
+
+      // Recreate collection with non-simple default collation
+      await col.drop().catch(() => {});
+      await mongoose.connection.db!.createCollection(col.collectionName, {
+        collation: { locale: 'en', strength: 2 },
+      });
+      for (const exec of [() => step010.dryRun!(), () => step010.up()]) {
+        await assert.rejects(exec, /IndexOptionsConflict[\s\S]*default collation/i);
+        assert.equal((await col.indexes()).length, 1, 'No index may be created under non-simple default collation');
+      }
+    });
+
     console.log(`\nReal RS Summary: ${passed} passed, ${failed} failed.`);
     if (failed > 0) {
       process.exitCode = 1;

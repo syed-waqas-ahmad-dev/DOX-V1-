@@ -3,10 +3,14 @@
  * @description Standalone entry point for database migrations.
  */
 import { runMigrations, type RunMigrationsOptions } from '../lib/db/migrate';
-import { disconnectFromDatabase } from '../lib/db/connect';
+import {
+  disconnectFromDatabase,
+  normalizeExpectedHostList,
+  redactMongoUris,
+} from '../lib/db/connect';
 
 const USAGE_TEXT =
-  'Usage: npx tsx scripts/run-migrations.ts (--step=<name> | --all) [--dry-run] [--confirm-production --expected-db=<dbName>]';
+  'Usage: npx tsx scripts/run-migrations.ts (--step=<name> | --all) [--dry-run] [--confirm-production] [--expected-db=<dbName>] [--expected-host=<host>]';
 
 export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
   const options: RunMigrationsOptions = {};
@@ -31,6 +35,21 @@ export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
         throw new Error(`Missing database name after --expected-db. ${USAGE_TEXT}`);
       }
       options.expectedDb = next;
+      i++;
+    } else if (arg.startsWith('--expected-host=')) {
+      const value = arg.slice('--expected-host='.length).trim();
+      if (!value) {
+        throw new Error(`Missing value for --expected-host=<host>. ${USAGE_TEXT}`);
+      }
+      normalizeExpectedHostList(value);
+      options.expectedHost = value;
+    } else if (arg === '--expected-host') {
+      const next = argv[i + 1]?.trim();
+      if (!next || next.startsWith('--')) {
+        throw new Error(`Missing host name after --expected-host. ${USAGE_TEXT}`);
+      }
+      normalizeExpectedHostList(next);
+      options.expectedHost = next;
       i++;
     } else if (arg.startsWith('--step=')) {
       const value = arg.slice('--step='.length).trim();
@@ -58,10 +77,16 @@ export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
   if (options.onlyStep && options.runAll) {
     throw new Error(`Cannot combine --step=<name> and --all. ${USAGE_TEXT}`);
   }
-  if (process.env.NODE_ENV === 'production' && !options.dryRun) {
-    if (!options.confirmProduction || !options.expectedDb) {
+  if (process.env.NODE_ENV === 'production') {
+    if (options.dryRun) {
+      if (!options.expectedDb || !options.expectedHost) {
+        throw new Error(
+          `Refusing to run dry-run in production without --expected-db=<dbName> and --expected-host=<host>. ${USAGE_TEXT}`
+        );
+      }
+    } else if (!options.confirmProduction || !options.expectedDb || !options.expectedHost) {
       throw new Error(
-        `Refusing to apply migrations in production without --confirm-production and --expected-db=<dbName>. ${USAGE_TEXT}`
+        `Refusing to apply migrations in production without --confirm-production, --expected-db=<dbName>, and --expected-host=<host>. ${USAGE_TEXT}`
       );
     }
   }
@@ -104,12 +129,12 @@ async function main() {
       process.exitCode = 0;
     } else {
       console.error('\n❌ Migrations failed with errors:');
-      report.errors?.forEach((err) => console.error(` - ${err}`));
+      report.errors?.forEach((err) => console.error(` - ${redactMongoUris(err)}`));
       process.exitCode = 1;
     }
   } catch (error: unknown) {
     console.error('\n💥 Critical Migration Failure:');
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(redactMongoUris(error instanceof Error ? error.message : String(error)));
     process.exitCode = 1;
   } finally {
     try {

@@ -41,26 +41,7 @@ export function sanitizeMongoLogMessage(rawMessage: string): string {
   }
 
   return rawMessage
-    .replace(/mongodb(?:\+srv)?:\/\/[^\s"'<>`]+/gi, (match) => {
-      let body = match;
-      let trailing = '';
-
-      while (body.length > 0) {
-        const last = body[body.length - 1];
-        const openChar = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : '';
-        if (!openChar) break;
-        const opens = body.split(openChar).length - 1;
-        const closes = body.split(last).length - 1;
-        if (closes > opens) {
-          trailing = last + trailing;
-          body = body.slice(0, -1);
-          continue;
-        }
-        break;
-      }
-
-      return `mongodb://[redacted]${trailing}`;
-    })
+    .replace(/mongodb(?:\+srv)?:\/\/[^\s"'<>`]+/gi, 'mongodb://[redacted]')
     .slice(0, 240);
 }
 

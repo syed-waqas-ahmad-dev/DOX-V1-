@@ -659,12 +659,16 @@ async function run(): Promise<void> {
       assert.equal(srvRedacted.includes(secret), false, `SRV URI leaked: ${secret}`);
     }
 
-    // 2b. mongodb:// URIs ending in secret values followed by '.', ',', and ';' must redact terminal punctuation
-    for (const term of ['.', ',', ';'] as const) {
+    // 2b. mongodb:// URIs ending in secret values followed by '.', ',', ';', ')', ']', '}' must redact terminal chars completely
+    for (const term of ['.', ',', ';', ')', ']', '}'] as const) {
       const termMsg = `Connect error mongodb://termUser:termPass@term-host.invalid/term_db?token=termSecret${term}`;
       const termRedacted = sanitizeMongoLogMessage(termMsg);
       assert.equal(termRedacted, 'Connect error mongodb://[redacted]', `Terminal '${term}' must be redacted`);
-      assert.equal(termRedacted.endsWith(term), false, `Terminal '${term}' must not survive redaction`);
+      assert.equal(
+        termRedacted.endsWith(`[redacted]${term}`),
+        false,
+        `Terminal '${term}' must not survive redaction`
+      );
       for (const secret of ['termUser', 'termPass', 'term-host.invalid', 'term_db', 'termSecret']) {
         assert.equal(termRedacted.includes(secret), false, `Terminal '${term}' URI leaked: ${secret}`);
       }
@@ -688,13 +692,13 @@ async function run(): Promise<void> {
       assert.equal(noCredRedacted.includes(secret), false, `No-credential URI leaked: ${secret}`);
     }
 
-    // 5. Multiple MongoDB URIs in one error message (including wrapped brackets/punctuation)
+    // 5. Multiple MongoDB URIs in one error message (attached closing brackets are redacted as part of each URI token)
     const multiUriMsg =
       'Primary (mongodb://u1:p1@h1.invalid:27017/db1?token=t1#f1) failed; fallback [mongodb+srv://u2:p2@h2.invalid/db2?secret=s2#f2] unreachable';
     const multiRedacted = sanitizeMongoLogMessage(multiUriMsg);
     assert.equal(
       multiRedacted,
-      'Primary (mongodb://[redacted]) failed; fallback [mongodb://[redacted]] unreachable'
+      'Primary (mongodb://[redacted] failed; fallback [mongodb://[redacted] unreachable'
     );
     for (const secret of ['u1', 'p1', 'h1.invalid', 'db1', 't1', 'f1', 'u2', 'p2', 'h2.invalid', 'db2', 's2', 'f2']) {
       assert.equal(multiRedacted.includes(secret), false, `Multi-URI message leaked: ${secret}`);

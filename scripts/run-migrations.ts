@@ -14,22 +14,34 @@ const USAGE_TEXT =
 
 export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
   const options: RunMigrationsOptions = {};
+  const seenFlags = new Set<string>();
+  const markFlag = (flagName: string) => {
+    if (seenFlags.has(flagName)) {
+      throw new Error(`Duplicate CLI flag "${flagName}" is not allowed. ${USAGE_TEXT}`);
+    }
+    seenFlags.add(flagName);
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--dry-run') {
+      markFlag('--dry-run');
       options.dryRun = true;
     } else if (arg === '--all') {
+      markFlag('--all');
       options.runAll = true;
     } else if (arg === '--confirm-production') {
+      markFlag('--confirm-production');
       options.confirmProduction = true;
     } else if (arg.startsWith('--expected-db=')) {
+      markFlag('--expected-db');
       const value = arg.slice('--expected-db='.length).trim();
       if (!value) {
         throw new Error(`Missing value for --expected-db=<name>. ${USAGE_TEXT}`);
       }
       options.expectedDb = value;
     } else if (arg === '--expected-db') {
+      markFlag('--expected-db');
       const next = argv[i + 1]?.trim();
       if (!next || next.startsWith('--')) {
         throw new Error(`Missing database name after --expected-db. ${USAGE_TEXT}`);
@@ -37,6 +49,7 @@ export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
       options.expectedDb = next;
       i++;
     } else if (arg.startsWith('--expected-host=')) {
+      markFlag('--expected-host');
       const value = arg.slice('--expected-host='.length).trim();
       if (!value) {
         throw new Error(`Missing value for --expected-host=<host>. ${USAGE_TEXT}`);
@@ -44,6 +57,7 @@ export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
       normalizeExpectedHostList(value);
       options.expectedHost = value;
     } else if (arg === '--expected-host') {
+      markFlag('--expected-host');
       const next = argv[i + 1]?.trim();
       if (!next || next.startsWith('--')) {
         throw new Error(`Missing host name after --expected-host. ${USAGE_TEXT}`);
@@ -52,12 +66,14 @@ export function parseMigrationCliArgs(argv: string[]): RunMigrationsOptions {
       options.expectedHost = next;
       i++;
     } else if (arg.startsWith('--step=')) {
+      markFlag('--step');
       const value = arg.slice('--step='.length).trim();
       if (!value) {
         throw new Error(`Missing value for --step=<name>. ${USAGE_TEXT}`);
       }
       options.onlyStep = value;
     } else if (arg === '--step') {
+      markFlag('--step');
       const next = argv[i + 1]?.trim();
       if (!next || next.startsWith('--')) {
         throw new Error(`Missing step name after --step. ${USAGE_TEXT}`);
@@ -141,8 +157,11 @@ async function main() {
       console.log('🔌 Closing database connections...');
       await disconnectFromDatabase();
       console.log('👋 Teardown complete.');
-    } catch (cleanupErr) {
-      console.warn('⚠️  Cleanup error during teardown:', cleanupErr);
+    } catch (cleanupErr: unknown) {
+      console.warn(
+        '⚠️  Cleanup error during teardown:',
+        redactMongoUris(cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr))
+      );
     }
   }
 }
@@ -153,8 +172,11 @@ const isDirectExecution =
   process.argv[1]?.includes('run-migrations');
 
 if (isDirectExecution) {
-  main().catch((err) => {
-    console.error('Unhandled process error:', err);
+  main().catch((err: unknown) => {
+    console.error(
+      'Unhandled process error:',
+      redactMongoUris(err instanceof Error ? err.message : String(err))
+    );
     process.exit(1);
   });
 }

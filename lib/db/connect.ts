@@ -30,6 +30,9 @@ if (!global.mongooseConnectionCache) {
   global.mongooseConnectionCache = cached;
 }
 
+// Track active connect attempts across all calls (not just the first listener closure).
+let activeConnectAttempts = 0;
+
 /**
  * Strips complete MongoDB connection URIs (scheme, credentials, hosts, database path,
  * query parameters/values, and fragments) from error strings without truncation.
@@ -127,6 +130,7 @@ function normalizeHostToken(rawHost: string): string {
     trimmed.includes('://') ||
     trimmed.includes('@') ||
     trimmed.includes('/') ||
+    trimmed.includes('\\') ||
     trimmed.includes('?') ||
     trimmed.includes('#') ||
     /\s/.test(trimmed)
@@ -182,6 +186,11 @@ export function extractMongoHostInfo(rawUri: string): { hosts: string[]; isSrv: 
 
   const isSrv = match[1].toLowerCase() === 'mongodb+srv';
   const authority = match[2];
+  if (authority.includes('\\')) {
+    throw new Error(
+      'Database configuration error: MONGODB_URI authority must not contain backslash characters.'
+    );
+  }
   const atIdx = authority.lastIndexOf('@');
   const hostPortList = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
   if (!hostPortList.trim()) {
@@ -384,22 +393,37 @@ export interface ConnectDatabaseOptions {
  */
 export async function connectToDatabase(options?: ConnectDatabaseOptions): Promise<Mongoose | null> {
   const strictConfig = options?.requireExplicitConfig ? resolveStrictMongoConfig() : null;
-  if (strictConfig && options?.expectedHost) {
-    verifyExpectedMongoHost(strictConfig.uri, options.expectedHost);
+  const trimmedExpectedHost = options?.expectedHost?.trim() || undefined;
+  if (strictConfig && process.env.NODE_ENV === 'production' && !trimmedExpectedHost) {
+    throw new Error(
+      'Database host validation error: strict migration mode in production requires explicit expectedHost verification.'
+    );
+  }
+  if (strictConfig && trimmedExpectedHost) {
+    verifyExpectedMongoHost(strictConfig.uri, trimmedExpectedHost);
   }
 
   // Fail fast, don't hang requests if disconnected
   mongoose.set('bufferCommands', false);
   mongoose.set('strictQuery', true);
 
-  // For strict migration execution, refuse to blindly reuse an existing or in-flight connection.
+  // For strict migration execution, refuse to reuse or collide with any active, connecting,
+  // disconnecting, cached, or in-flight Mongoose connection.
   if (options?.requireExplicitConfig) {
-    if (
-      mongoose.connection.readyState === 1 ||
-      (cached.conn && cached.conn.connection.readyState === 1)
-    ) {
+    const sharedState: number = mongoose.connection.readyState;
+    const cachedState: number = cached.conn ? cached.conn.connection.readyState : 0;
+    if (sharedState !== 0 || cachedState !== 0) {
+      const effectiveState = sharedState !== 0 ? sharedState : cachedState;
+      const stateLabel =
+        effectiveState === 1
+          ? 'already-open'
+          : effectiveState === 2
+            ? 'connecting'
+            : effectiveState === 3
+              ? 'disconnecting'
+              : `non-idle (state=${effectiveState})`;
       throw new Error(
-        'Database connection error: strict migration mode requires a fresh verified connection and will not reuse an already-open Mongoose connection.'
+        `Database connection error: strict migration mode requires a fresh verified connection and will not reuse a ${stateLabel} Mongoose connection.`
       );
     }
     if (cached.promise) {
@@ -445,8 +469,6 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
       autoIndex: resolvedAutoIndex,
     };
 
-    let isAttemptingConnect = true;
-
     // Register connection listeners once
     if (mongoose.connection.listenerCount('connected') === 0) {
       mongoose.connection.on('connected', () => {
@@ -455,14 +477,14 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
 
       mongoose.connection.on('error', (err: Error) => {
         console.warn('[OX Shoes DB] Connection warning:', sanitizeMongoLogMessage(err.message));
-        if (mongoose.connection.readyState !== 1 && !isAttemptingConnect) {
+        if (mongoose.connection.readyState !== 1 && activeConnectAttempts === 0) {
           cached.conn = null;
           cached.promise = null;
         }
       });
 
       mongoose.connection.on('disconnected', () => {
-        if (!isAttemptingConnect) {
+        if (activeConnectAttempts === 0) {
           cached.conn = null;
           cached.promise = null;
         }
@@ -470,6 +492,7 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
     }
 
     const attemptConnect = async (): Promise<Mongoose | null> => {
+      activeConnectAttempts++;
       try {
         const instance = await mongoose.connect(uri, connectOptions);
         cached.conn = instance;
@@ -491,7 +514,7 @@ export async function connectToDatabase(options?: ConnectDatabaseOptions): Promi
           return null;
         }
       } finally {
-        isAttemptingConnect = false;
+        activeConnectAttempts = Math.max(0, activeConnectAttempts - 1);
       }
     };
 
@@ -555,8 +578,11 @@ export function getConnectionState(): {
  * Gracefully closes the database connection (useful for unit tests & serverless teardown).
  */
 export async function disconnectFromDatabase(): Promise<void> {
-  if (cached.conn) {
-    await mongoose.disconnect();
+  try {
+    if (cached.conn || mongoose.connection.readyState !== 0) {
+      await mongoose.disconnect();
+    }
+  } finally {
     cached.conn = null;
     cached.promise = null;
   }

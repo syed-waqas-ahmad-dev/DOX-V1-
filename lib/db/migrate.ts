@@ -9,6 +9,7 @@
 import mongoose, { Schema, model, models, type Model, type PipelineStage } from 'mongoose';
 import {
   connectToDatabase,
+  disconnectFromDatabase,
   normalizeExpectedHostList,
   redactMongoUris,
   resolveStrictMongoConfig,
@@ -533,7 +534,8 @@ function normalizeCollationSpec(collation: unknown): string {
   }
   const normalized: Record<string, unknown> = { ...(collation as Record<string, unknown>) };
   delete normalized.version;
-  if (Object.keys(normalized).length === 0 || normalized.locale === 'simple') {
+  const keys = Object.keys(normalized);
+  if (keys.length === 0 || (keys.length === 1 && normalized.locale === 'simple')) {
     return stableJson({ locale: 'simple' });
   }
   return stableJson(normalized);
@@ -678,7 +680,16 @@ async function checkCollectionDefaultCollation(
     return;
   }
 
-  const defaultCollation = normalizeCollationSpec(collectionInfos[0]?.options?.collation);
+  const rawOptions = collectionInfos[0]?.options;
+  if (
+    rawOptions !== undefined &&
+    (rawOptions === null || typeof rawOptions !== 'object' || Array.isArray(rawOptions))
+  ) {
+    throw new Error(
+      `[IndexOptionsConflict] [010] Collection "${collectionName}" returned malformed options metadata while checking default collation. Existing collection and indexes were NOT modified or dropped.`
+    );
+  }
+  const defaultCollation = normalizeCollationSpec(rawOptions?.collation);
   const simpleCollation = stableJson({ locale: 'simple' });
   if (defaultCollation !== simpleCollation) {
     throw new Error(
@@ -1546,7 +1557,10 @@ export class HeartbeatSupervisor {
         throw new Error('Lock lease renewal failed: Ownership lost or lock released externally.');
       }
     } catch (err: unknown) {
-      this.failure = err instanceof Error ? err : new Error(String(err));
+      const safeMsg = sanitizeMigrationErrorMessage(
+        err instanceof Error ? err.message : String(err)
+      );
+      this.failure = new Error(safeMsg);
       if (this.timer) {
         clearInterval(this.timer);
         this.timer = null;
@@ -1564,7 +1578,13 @@ async function runMigrationsInternal(
   supervisor: HeartbeatSupervisor,
   onlyStep?: string
 ): Promise<MigrationReport> {
-  const executed = await MigrationRecord.find().sort({ appliedAt: 1 }).lean();
+  let executed: IMigrationRecord[];
+  try {
+    executed = await MigrationRecord.find().sort({ appliedAt: 1 }).lean();
+  } catch (err: unknown) {
+    const safeMsg = sanitizeMigrationErrorMessage(err instanceof Error ? err.message : String(err));
+    throw new Error(`Failed to read migration ledger: ${safeMsg}`);
+  }
   const executedNames = new Set(executed.map((m) => m.name));
 
   const maxBatch = executed.reduce((max, m) => Math.max(max, m.batch), 0);
@@ -1582,10 +1602,17 @@ async function runMigrationsInternal(
       // 1. Verify health and ownership before starting step
       const status = supervisor.health;
       if (!status.ok) {
-        throw new Error(`Migration heartbeat failed before ${step.name}: ${status.error?.message}`);
+        const safeErr = sanitizeMigrationErrorMessage(status.error?.message ?? 'unknown heartbeat error');
+        throw new Error(`Migration heartbeat failed before ${step.name}: ${safeErr}`);
       }
 
-      const currentLock = await MigrationLock.findOne({ _id: 'migration_lock', ownerId });
+      let currentLock: IMigrationLock | null;
+      try {
+        currentLock = await MigrationLock.findOne({ _id: 'migration_lock', ownerId });
+      } catch (err: unknown) {
+        const safeMsg = sanitizeMigrationErrorMessage(err instanceof Error ? err.message : String(err));
+        throw new Error(`Failed to verify migration lock before ${step.name}: ${safeMsg}`);
+      }
       if (!currentLock || !currentLock.isLocked) {
         throw new Error(`Migration ownership lost for ${ownerId} before ${step.name}. Aborting.`);
       }
@@ -1602,9 +1629,17 @@ async function runMigrationsInternal(
           throw new Error(`Heartbeat failure during ${step.name}. Halting to prevent integrity risk.`);
         }
 
-        const finalCheck = await MigrationLock.findOne({ _id: 'migration_lock', ownerId });
+        let finalCheck: IMigrationLock | null;
+        try {
+          finalCheck = await MigrationLock.findOne({ _id: 'migration_lock', ownerId });
+        } catch (err: unknown) {
+          const safeMsg = sanitizeMigrationErrorMessage(
+            err instanceof Error ? err.message : String(err)
+          );
+          throw new Error(`Failed to verify migration lock after ${step.name}: ${safeMsg}`);
+        }
         if (!finalCheck || !finalCheck.isLocked) {
-           throw new Error(`Lock lost during ${step.name}. Migration record for this step will not be written.`);
+          throw new Error(`Lock lost during ${step.name}. Migration record for this step will not be written.`);
         }
 
         const durationMs = Date.now() - startTime;
@@ -1727,18 +1762,26 @@ export async function runMigrations(options?: RunMigrationsOptions): Promise<Mig
   // in both dry-run and apply modes.
   const connectedDbName = mongoose.connection.name;
   if (expectedDb && (!connectedDbName || connectedDbName !== expectedDb)) {
+    await disconnectFromDatabase().catch(() => undefined);
     throw new Error(
       `Migration aborted: connected database "${connectedDbName || '(unknown)'}" does not match --expected-db="${expectedDb}".`
     );
   }
   if (!connectedDbName || connectedDbName !== configuredDbName) {
+    await disconnectFromDatabase().catch(() => undefined);
     throw new Error(
       `Migration aborted: connected database "${connectedDbName || '(unknown)'}" does not match configured MONGODB_DB_NAME "${configuredDbName}".`
     );
   }
 
   if (dryRun) {
-    const executed = await MigrationRecord.find().sort({ appliedAt: 1 }).lean();
+    let executed: IMigrationRecord[];
+    try {
+      executed = await MigrationRecord.find().sort({ appliedAt: 1 }).lean();
+    } catch (err: unknown) {
+      const safeMsg = sanitizeMigrationErrorMessage(err instanceof Error ? err.message : String(err));
+      throw new Error(`Failed to read migration ledger during dry-run: ${safeMsg}`);
+    }
     const executedNames = new Set(executed.map((m) => m.name));
     const maxBatch = executed.reduce((max, m) => Math.max(max, m.batch), 0);
 
@@ -1784,23 +1827,29 @@ export async function runMigrations(options?: RunMigrationsOptions): Promise<Mig
   const heartbeatInterval = 2 * 60 * 1000; // 2 minutes (renewal frequency)
 
   // Attempt to acquire lock
-  const lock = await MigrationLock.findOneAndUpdate(
-    {
-      _id: 'migration_lock',
-      $or: [
-        { isLocked: false },
-        { lockedAt: { $lt: new Date(Date.now() - lockTimeout) } }
-      ]
-    },
-    {
-      $set: {
-        isLocked: true,
-        lockedAt: new Date(),
-        ownerId
-      }
-    },
-    { upsert: true, new: true }
-  );
+  let lock: IMigrationLock | null;
+  try {
+    lock = await MigrationLock.findOneAndUpdate(
+      {
+        _id: 'migration_lock',
+        $or: [
+          { isLocked: false },
+          { lockedAt: { $lt: new Date(Date.now() - lockTimeout) } }
+        ]
+      },
+      {
+        $set: {
+          isLocked: true,
+          lockedAt: new Date(),
+          ownerId
+        }
+      },
+      { upsert: true, new: true }
+    );
+  } catch (err: unknown) {
+    const safeMsg = sanitizeMigrationErrorMessage(err instanceof Error ? err.message : String(err));
+    throw new Error(`Failed to acquire migration lock: ${safeMsg}`);
+  }
 
   if (!lock || lock.ownerId !== ownerId) {
     throw new Error('Migration in progress by another instance or lock could not be acquired.');
@@ -1816,9 +1865,14 @@ export async function runMigrations(options?: RunMigrationsOptions): Promise<Mig
     await supervisor.stop();
     
     // 2. Release lock only if we still own it (prevents release-race)
-    await MigrationLock.updateOne(
-      { _id: 'migration_lock', ownerId },
-      { $set: { isLocked: false } }
-    );
+    try {
+      await MigrationLock.updateOne(
+        { _id: 'migration_lock', ownerId },
+        { $set: { isLocked: false } }
+      );
+    } catch (err: unknown) {
+      const safeMsg = sanitizeMigrationErrorMessage(err instanceof Error ? err.message : String(err));
+      throw new Error(`Failed to release migration lock: ${safeMsg}`);
+    }
   }
 }

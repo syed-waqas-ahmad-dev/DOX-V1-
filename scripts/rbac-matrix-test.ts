@@ -3678,9 +3678,24 @@ async function runMatrix() {
     const origSuite8Uri = process.env.MONGODB_URI;
     const origSuite8DbName = process.env.MONGODB_DB_NAME;
     const origConnNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+    const origSuite8Connect = mongoose.connect;
+
+    const resetSuite8FreshConnection = () => {
+      simulatedReadyState = 0;
+      const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache) {
+        cache.conn = null;
+        cache.promise = null;
+      }
+    };
 
     try {
-      simulatedReadyState = 1;
+      (mongoose as unknown as { connect: unknown }).connect = async () => {
+        simulatedReadyState = 1;
+        return mongoose;
+      };
+      resetSuite8FreshConnection();
       process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/oxshoes_suite8_test';
       process.env.MONGODB_DB_NAME = 'oxshoes_suite8_test';
       Object.defineProperty(mongoose.connection, 'name', {
@@ -3781,6 +3796,7 @@ async function runMatrix() {
       RateLimit.createIndexes = makeCreateIdxMock('ratelimits');
 
       // 3a. Dry-run skips 001-005, writes no lock or ledger, runs no createIndexes()
+      resetSuite8FreshConnection();
       const dryRunReport = await runMigrations({ onlyStep: step006Name, dryRun: true });
       assert(
         dryRunReport.success &&
@@ -3808,6 +3824,7 @@ async function runMatrix() {
       lockMutations = 0;
       ledgerCreates = [];
       maxConcurrent = 0;
+      resetSuite8FreshConnection();
       const applyReport = await runMigrations({ onlyStep: step006Name });
       assert(
         applyReport.success &&
@@ -3838,6 +3855,7 @@ async function runMatrix() {
       callTrace.length = 0;
       ledgerCreates = [];
       duplicateTarget = 'consumedtokens';
+      resetSuite8FreshConnection();
       const dupReport = await runMigrations({ onlyStep: step006Name });
       duplicateTarget = null;
       assert(
@@ -3853,6 +3871,7 @@ async function runMatrix() {
       // 3d. Conflict inspection catches IndexOptionsConflict before createIndexes()
       callTrace.length = 0;
       conflictTarget = 'ratelimits';
+      resetSuite8FreshConnection();
       const conflictReport = await runMigrations({ onlyStep: step006Name });
       conflictTarget = null;
       assert(
@@ -3868,6 +3887,7 @@ async function runMatrix() {
         target: 'otpverifications',
         error: { code: 11000, message: 'E11000 duplicate key error collection: otpverifications' },
       };
+      resetSuite8FreshConnection();
       const e11000Report = await runMigrations({ onlyStep: step006Name });
       createErrorTarget = {
         target: 'verificationtokens',
@@ -3877,6 +3897,7 @@ async function runMatrix() {
           message: 'Index already exists with different options',
         },
       };
+      resetSuite8FreshConnection();
       const mongoConflictReport = await runMigrations({ onlyStep: step006Name });
       createErrorTarget = null;
 
@@ -3918,6 +3939,8 @@ async function runMatrix() {
       MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
       MigrationLockModel.findOne = origLockFindOne;
       MigrationLockModel.updateOne = origLockUpdateOne;
+      (mongoose as unknown as { connect: unknown }).connect = origSuite8Connect;
+      resetSuite8FreshConnection();
       simulatedReadyState = origSuite8ReadyState;
       if (origSuite8Uri === undefined) delete process.env.MONGODB_URI;
       else process.env.MONGODB_URI = origSuite8Uri;

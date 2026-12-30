@@ -19,6 +19,7 @@ import {
 } from '../lib/db/migrate';
 import {
   connectToDatabase,
+  disconnectFromDatabase,
   extractMongoHostInfo,
   normalizeExpectedHostList,
   redactMongoUris,
@@ -1546,6 +1547,7 @@ async function run(): Promise<void> {
       typeof value === 'number' || (Array.isArray(value) && value.some((item) => typeof item === 'number'));
 
     let docs: Array<Record<string, unknown>> = [];
+    const capturedFilters: Array<Record<string, unknown>> = [];
     let createCalls = 0;
     const logs: string[] = [];
     const warns: string[] = [];
@@ -1564,6 +1566,7 @@ async function run(): Promise<void> {
     CouponUsage.aggregate = (async () => []) as unknown as typeof CouponUsage.aggregate;
     CouponUsage.countDocuments = (async (filter?: unknown) => {
       const f = (filter ?? {}) as Record<string, unknown>;
+      capturedFilters.push(f);
       if (Object.keys(f).length === 0) return docs.length;
       const text = JSON.stringify(f);
       if (Array.isArray(f.$or) && 'usageSlot' in f && text.includes('$couponId')) {
@@ -1601,6 +1604,27 @@ async function run(): Promise<void> {
       }
       assert.equal(createCalls, 0);
 
+      // Assert exact emitted ASTs for couponId and orderId countDocuments queries
+      const couponIdFilter = capturedFilters.find(
+        (f) => Array.isArray(f.$or) && 'usageSlot' in f && JSON.stringify(f.$or).includes('$couponId')
+      );
+      assert.deepEqual(couponIdFilter, {
+        usageSlot: { $type: 'number' },
+        $or: [
+          { couponId: { $exists: false } },
+          { $expr: { $ne: [{ $type: '$couponId' }, 'objectId'] } },
+        ],
+      });
+      const orderIdFilter = capturedFilters.find(
+        (f) => Array.isArray(f.$or) && !('usageSlot' in f) && JSON.stringify(f.$or).includes('$orderId')
+      );
+      assert.deepEqual(orderIdFilter, {
+        $or: [
+          { orderId: { $exists: false } },
+          { $expr: { $ne: [{ $type: '$orderId' }, 'objectId'] } },
+        ],
+      });
+
       // Invalid orderId is warning-only; legacy non-numeric usageSlot with missing couponId stays allowed
       docs = [
         { usageSlot: 1, couponId: oid, userId: oid, orderId: 'bad-order-id-secret' },
@@ -1616,8 +1640,9 @@ async function run(): Promise<void> {
       assert.ok(warns.some((w) => w.includes('found 2 record(s)') && w.includes('warning only')));
       assert.equal(warns.join('\n').includes('bad-order-id-secret'), false);
 
-      // Duplicate error formats non-ObjectId couponId as '(non-ObjectId)'
+      // Duplicate error formats non-ObjectId couponId as '(non-ObjectId)' and performs zero createIndex calls
       docs = [];
+      createCalls = 0;
       CouponUsage.aggregate = (async () => [
         { _id: { couponId: secretCouponStr, usageSlot: 1 }, count: 2 },
       ]) as unknown as typeof CouponUsage.aggregate;
@@ -1631,6 +1656,7 @@ async function run(): Promise<void> {
           return true;
         }
       );
+      assert.equal(createCalls, 0, 'Must not call createIndex when duplicate check fails');
     } finally {
       console.log = origLog;
       console.warn = origWarn;
@@ -1659,6 +1685,8 @@ async function run(): Promise<void> {
     );
     assert.deepEqual(normalizeExpectedHostList('H2.INTERNAL., h1.internal'), ['h1.internal', 'h2.internal']);
     assert.throws(() => extractMongoHostInfo('mongodb+srv://h1.net,h2.net/ox'), /exactly one SRV hostname/i);
+    assert.throws(() => extractMongoHostInfo('mongodb://evil.com\\@expected.com/ox'), /backslash/i);
+    assert.throws(() => normalizeExpectedHostList('expected\\host.invalid'), /not a URI/i);
     assert.throws(() => normalizeExpectedHostList('mongodb+srv://u:p@h.net/ox'), /not a URI/i);
     assert.throws(
       () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--dry-run', '--expected-host=mongodb+srv://u:p@h.net/ox']),
@@ -1667,6 +1695,33 @@ async function run(): Promise<void> {
     assert.throws(
       () => parseMigrationCliArgs(['--step=010_create_coupon_usage_slot_indexes', '--dry-run', '--expected-host=']),
       /Missing value/i
+    );
+    assert.throws(
+      () =>
+        parseMigrationCliArgs([
+          '--step=010_create_coupon_usage_slot_indexes',
+          '--expected-host=right.invalid',
+          '--expected-host=wrong.invalid',
+        ]),
+      /Duplicate CLI flag "--expected-host"/i
+    );
+    assert.throws(
+      () =>
+        parseMigrationCliArgs([
+          '--step=010_create_coupon_usage_slot_indexes',
+          '--expected-db=ox_a',
+          '--expected-db',
+          'ox_b',
+        ]),
+      /Duplicate CLI flag "--expected-db"/i
+    );
+    assert.throws(
+      () =>
+        parseMigrationCliArgs([
+          '--step=010_create_coupon_usage_slot_indexes',
+          '--step=009_create_delivery_assignment_active_unique_index',
+        ]),
+      /Duplicate CLI flag "--step"/i
     );
 
     // Multi-host exact-set equality (partial match rejected; reordered full set accepted)
@@ -1703,6 +1758,7 @@ async function run(): Promise<void> {
     const origEnvDbName = process.env.MONGODB_DB_NAME;
     const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
     const origConnect = mongoose.connect;
+    const origDisconnect = mongoose.disconnect;
     const mutableEnv = process.env as Record<string, string | undefined>;
     try {
       mutableEnv.NODE_ENV = 'production';
@@ -1743,9 +1799,40 @@ async function run(): Promise<void> {
       );
       assert.equal(connectCalls, 0);
 
-      // Cached/open connection cannot bypass strict migration verification
+      // Direct strict programmatic connectToDatabase() in production requires expectedHost
       process.env.MONGODB_URI = 'mongodb+srv://u:p@right-cluster.invalid.mongodb.net/ox';
-      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      await assert.rejects(
+        () => connectToDatabase({ autoIndex: false, requireExplicitConfig: true }),
+        /requires explicit expectedHost verification/i
+      );
+      assert.equal(connectCalls, 0);
+
+      // Reject open (1), connecting (2), disconnecting (3), and in-flight cached.promise
+      for (const [state, pattern] of [
+        [1, /already-open/i],
+        [2, /connecting/i],
+        [3, /disconnecting/i],
+      ] as const) {
+        Object.defineProperty(mongoose.connection, 'readyState', { value: state, configurable: true });
+        await assert.rejects(
+          () =>
+            connectToDatabase({
+              autoIndex: false,
+              requireExplicitConfig: true,
+              expectedHost: 'right-cluster.invalid.mongodb.net',
+            }),
+          pattern
+        );
+      }
+
+      // In-flight cached.promise rejected even when readyState is 0
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+      const cache = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } })
+        .mongooseConnectionCache;
+      if (cache) {
+        cache.conn = null;
+        cache.promise = Promise.resolve(null);
+      }
       await assert.rejects(
         () =>
           connectToDatabase({
@@ -1753,10 +1840,24 @@ async function run(): Promise<void> {
             requireExplicitConfig: true,
             expectedHost: 'right-cluster.invalid.mongodb.net',
           }),
-        /requires a fresh verified connection/i
+        /in-flight Mongoose connection attempt/i
       );
+      if (cache) {
+        cache.conn = null;
+        cache.promise = null;
+      }
+
+      // disconnectFromDatabase() disconnects when cached.conn is null and readyState !== 0
+      let disconnectCalls = 0;
+      (mongoose as unknown as { disconnect: unknown }).disconnect = async () => {
+        disconnectCalls++;
+      };
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 2, configurable: true });
+      await disconnectFromDatabase();
+      assert.equal(disconnectCalls, 1, 'disconnectFromDatabase must disconnect when readyState !== 0 even if cached.conn is null');
     } finally {
       (mongoose as unknown as { connect: unknown }).connect = origConnect;
+      (mongoose as unknown as { disconnect: unknown }).disconnect = origDisconnect;
       if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
       else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
       if (origNodeEnv === undefined) delete mutableEnv.NODE_ENV;
@@ -1860,6 +1961,56 @@ async function run(): Promise<void> {
       CouponUsage.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof CouponUsage.collection.indexes;
       await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*default collation/i);
       await assert.rejects(() => step010.up(), /IndexOptionsConflict[\s\S]*default collation/i);
+      assert.equal(createCalls, 0);
+      assert.equal(dropCalls, 0);
+
+      // 4. { locale: 'simple', strength: 2 } must NOT silently collapse to simple
+      setCollectionCollation({ locale: 'simple', strength: 2 });
+      await assert.rejects(() => step010.dryRun!(), /IndexOptionsConflict[\s\S]*strength/i);
+
+      // 5. Missing db.listCollections fails closed
+      Object.defineProperty(CouponUsage.collection, 'db', { value: {}, configurable: true });
+      await assert.rejects(() => step010.dryRun!(), /listCollections unavailable/i);
+
+      // 6. listCollections non-NamespaceNotFound error fails closed & redacts URI; exact args verified
+      let capturedListArgs: unknown[] = [];
+      Object.defineProperty(CouponUsage.collection, 'db', {
+        value: {
+          listCollections: (...args: unknown[]) => {
+            capturedListArgs = args;
+            return {
+              toArray: async () => {
+                throw new Error('Unauthorized mongodb+srv://u:p@meta.invalid/db?tok=secret');
+              },
+            };
+          },
+        },
+        configurable: true,
+      });
+      await assert.rejects(
+        () => step010.dryRun!(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.ok(err.message.includes('mongodb://[redacted]'));
+          assert.equal(err.message.includes('meta.invalid'), false);
+          assert.equal(err.message.includes('secret'), false);
+          return true;
+        }
+      );
+      assert.deepEqual(capturedListArgs, [{ name: 'couponusages' }, { nameOnly: false }]);
+
+      // 7. NamespaceNotFound (code 26) from listCollections is allowed (new collection)
+      Object.defineProperty(CouponUsage.collection, 'db', {
+        value: {
+          listCollections: () => ({
+            toArray: async () => {
+              throw Object.assign(new Error('ns does not exist'), { code: 26, codeName: 'NamespaceNotFound' });
+            },
+          }),
+        },
+        configurable: true,
+      });
+      await step010.dryRun!();
       assert.equal(createCalls, 0);
       assert.equal(dropCalls, 0);
     } finally {
@@ -1978,6 +2129,73 @@ async function run(): Promise<void> {
           return true;
         }
       );
+
+      // 4. MigrationRecord.find() and MigrationLock.findOneAndUpdate() redact URIs in programmatic callers
+      const origEnvUri = process.env.MONGODB_URI;
+      const origEnvDbName = process.env.MONGODB_DB_NAME;
+      const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origNameDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'name');
+      const origConnect = mongoose.connect;
+      const origRecordFind = MigrationRecord.find;
+      const MigrationLockModel = mongoose.models.MigrationLock;
+      const origLockFindOneAndUpdate = MigrationLockModel?.findOneAndUpdate;
+      let simReady = 0;
+      try {
+        process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/redact_db';
+        process.env.MONGODB_DB_NAME = 'redact_db';
+        Object.defineProperty(mongoose.connection, 'readyState', { get: () => simReady, configurable: true });
+        Object.defineProperty(mongoose.connection, 'name', { value: 'redact_db', configurable: true });
+        (mongoose as unknown as { connect: unknown }).connect = async () => {
+          simReady = 1;
+          return mongoose;
+        };
+        MigrationRecord.find = (() => ({
+          sort: () => ({
+            lean: async () => {
+              throw new Error(`Ledger error ${leakedUri}`);
+            },
+          }),
+        })) as unknown as typeof MigrationRecord.find;
+        await assert.rejects(
+          () => runMigrations({ onlyStep: '010_create_coupon_usage_slot_indexes', dryRun: true }),
+          checkUriScrubbed
+        );
+
+        simReady = 0;
+        const c1 = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } }).mongooseConnectionCache;
+        if (c1) {
+          c1.conn = null;
+          c1.promise = null;
+        }
+        if (MigrationLockModel) {
+          MigrationLockModel.findOneAndUpdate = (async () => {
+            throw new Error(`Lock error ${leakedUri}`);
+          }) as unknown as typeof MigrationLockModel.findOneAndUpdate;
+          await assert.rejects(
+            () => runMigrations({ onlyStep: '010_create_coupon_usage_slot_indexes', dryRun: false }),
+            checkUriScrubbed
+          );
+        }
+      } finally {
+        (mongoose as unknown as { connect: unknown }).connect = origConnect;
+        MigrationRecord.find = origRecordFind;
+        if (MigrationLockModel && origLockFindOneAndUpdate) {
+          MigrationLockModel.findOneAndUpdate = origLockFindOneAndUpdate;
+        }
+        if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origNameDesc) Object.defineProperty(mongoose.connection, 'name', origNameDesc);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).name;
+        if (origEnvUri === undefined) delete process.env.MONGODB_URI;
+        else process.env.MONGODB_URI = origEnvUri;
+        if (origEnvDbName === undefined) delete process.env.MONGODB_DB_NAME;
+        else process.env.MONGODB_DB_NAME = origEnvDbName;
+        const cEnd = (global as { mongooseConnectionCache?: { conn: unknown; promise: unknown } }).mongooseConnectionCache;
+        if (cEnd) {
+          cEnd.conn = null;
+          cEnd.promise = null;
+        }
+      }
     } finally {
       if (origDbDesc) Object.defineProperty(CouponUsage.collection, 'db', origDbDesc);
       else delete (CouponUsage.collection as unknown as Record<string, unknown>).db;

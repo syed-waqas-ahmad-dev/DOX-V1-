@@ -1019,10 +1019,25 @@ async function main(): Promise<void> {
         { couponId, orderId: 'invalid-order-ref', userId: new Types.ObjectId(), usageSlot: 1, discountApplied: 100 },
         { couponId, orderId: null, guestEmail: 'rs-order-warn@ox.test', usageSlot: 1, discountApplied: 100 },
       ]);
-      await step010.dryRun!();
-      assert.equal((await CouponUsage.collection.indexes()).length, 1);
-      await step010.up();
-      assert.equal((await CouponUsage.collection.indexes()).length, 4);
+      const origLog = console.log;
+      const origWarn = console.warn;
+      const logs: string[] = [];
+      const warns: string[] = [];
+      console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+      console.warn = (...args: unknown[]) => warns.push(args.map(String).join(' '));
+      try {
+        await step010.dryRun!();
+        assert.equal((await CouponUsage.collection.indexes()).length, 1);
+        assert.ok(logs.some((l) => l.includes('invalidOrderIdCount=2')));
+        assert.equal(logs.join('\n').includes('invalid-order-ref'), false);
+        await step010.up();
+        assert.equal((await CouponUsage.collection.indexes()).length, 4);
+        assert.ok(warns.some((w) => w.includes('found 2 record(s)') && w.includes('warning only')));
+        assert.equal(warns.join('\n').includes('invalid-order-ref'), false);
+      } finally {
+        console.log = origLog;
+        console.warn = origWarn;
+      }
     });
 
     await runTest('F6: Real MongoDB Step 010 fails closed on custom-collated existing index and non-simple collection default collation without dropping indexes', async () => {

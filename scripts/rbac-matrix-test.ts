@@ -848,6 +848,7 @@ async function runMatrix() {
   const origPartnerUpdate = DeliveryPartner.findByIdAndUpdate;
   const origAssignFind = DeliveryAssignment.find;
   const origAssignFindById = DeliveryAssignment.findById;
+  const origAssignFindOneAndUpdate = DeliveryAssignment.findOneAndUpdate;
   const origLogCreate = DeliveryLog.create;
   const origLedgerFindOne = RiderLedgerEntry.findOne;
   const origLedgerCreate = RiderLedgerEntry.create;
@@ -1381,6 +1382,34 @@ async function runMatrix() {
     (DeliveryAssignment as unknown as Record<string, unknown>).find = () => makeChainQuery([mockAssignmentDoc]);
     (DeliveryAssignment as unknown as Record<string, unknown>).findById = (id: string) =>
       makeChainQuery(String(id) === IDS.assignmentId ? { ...mockAssignmentDoc } : null);
+    (DeliveryAssignment as unknown as Record<string, unknown>).findOneAndUpdate = (
+      filter: Record<string, unknown> = {},
+      update: Record<string, unknown> = {}
+    ) => {
+      if (filter._id !== undefined && String(filter._id) !== IDS.assignmentId) {
+        return makeChainQuery(null);
+      }
+      if (filter.partnerId !== undefined && String(filter.partnerId) !== IDS.partnerId) {
+        return makeChainQuery(null);
+      }
+      const setPayload =
+        update && typeof update.$set === 'object' && update.$set !== null
+          ? (update.$set as Record<string, unknown>)
+          : {};
+      const updatedDoc = {
+        ...mockAssignmentDoc,
+        ...setPayload,
+        toObject: function toObjUpdatedMock() {
+          return {
+            _id: this._id,
+            orderId: this.orderId,
+            partnerId: this.partnerId,
+            status: this.status,
+          };
+        },
+      };
+      return makeChainQuery(updatedDoc);
+    };
     (DeliveryLog as unknown as Record<string, unknown>).create = async (d: Record<string, unknown>) => d;
 
     (Product as unknown as Record<string, unknown>).countDocuments = async () => 22;
@@ -4611,6 +4640,7 @@ async function runMatrix() {
     (DeliveryPartner as unknown as Record<string, unknown>).findByIdAndUpdate = origPartnerUpdate;
     (DeliveryAssignment as unknown as Record<string, unknown>).find = origAssignFind;
     (DeliveryAssignment as unknown as Record<string, unknown>).findById = origAssignFindById;
+    (DeliveryAssignment as unknown as Record<string, unknown>).findOneAndUpdate = origAssignFindOneAndUpdate;
     (DeliveryLog as unknown as Record<string, unknown>).create = origLogCreate;
     (RiderLedgerEntry as unknown as Record<string, unknown>).findOne = origLedgerFindOne;
     (RiderLedgerEntry as unknown as Record<string, unknown>).create = origLedgerCreate;

@@ -462,6 +462,124 @@ export async function executeWithOptionalTransaction<T>(
   throw new Error('Transaction exceeded maximum retry attempts.');
 }
 
+const WALLET_ARITHMETIC_EPSILON = 1e-6;
+const WALLET_IDEMPOTENCY_MISMATCH_MESSAGE =
+  'Idempotency key conflict: this referenceId was already used for a different wallet transaction amount.';
+
+class WalletIdempotencyDuplicateError extends Error {
+  public readonly originalError: unknown;
+
+  constructor(originalError: unknown) {
+    super('Duplicate wallet transaction idempotency key conflict.');
+    this.name = 'WalletIdempotencyDuplicateError';
+    this.originalError = originalError;
+  }
+}
+
+interface WalletDuplicateKeyErrorLike {
+  code?: unknown;
+  message?: unknown;
+  keyPattern?: unknown;
+  keyValue?: unknown;
+  cause?: {
+    code?: unknown;
+    message?: unknown;
+    keyPattern?: unknown;
+    keyValue?: unknown;
+  };
+}
+
+function hasExactWalletIdempotencyKeyPattern(keyPattern: unknown): boolean {
+  if (!keyPattern || typeof keyPattern !== 'object' || Array.isArray(keyPattern)) {
+    return false;
+  }
+  const keys = Object.keys(keyPattern as Record<string, unknown>);
+  if (keys.length !== 3) return false;
+  const kp = keyPattern as Record<string, unknown>;
+  return kp.userId === 1 && kp.referenceId === 1 && kp.type === 1;
+}
+
+function isWalletTransactionIdempotencyDuplicateError(
+  error: unknown,
+  expectedUserId: string,
+  expectedReferenceId: string,
+  expectedType: 'credit' | 'debit'
+): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as WalletDuplicateKeyErrorLike;
+  const code = typeof candidate.code === 'number' ? candidate.code : candidate.cause?.code;
+  const msg =
+    typeof candidate.message === 'string'
+      ? candidate.message
+      : typeof candidate.cause?.message === 'string'
+        ? candidate.cause.message
+        : '';
+
+  if (code !== 11000 && !msg.includes('E11000')) {
+    return false;
+  }
+
+  const keyPattern = candidate.keyPattern ?? candidate.cause?.keyPattern;
+  const matchesPattern =
+    keyPattern !== undefined
+      ? hasExactWalletIdempotencyKeyPattern(keyPattern)
+      : /wallet_transactions[\s\S]*userId_1_referenceId_1_type_1/.test(msg);
+
+  if (!matchesPattern) {
+    return false;
+  }
+
+  const keyValue = candidate.keyValue ?? candidate.cause?.keyValue;
+  if (keyValue && typeof keyValue === 'object' && !Array.isArray(keyValue)) {
+    const kv = keyValue as Record<string, unknown>;
+    if (kv.referenceId !== undefined && kv.referenceId !== expectedReferenceId) {
+      return false;
+    }
+    if (kv.type !== undefined && kv.type !== expectedType) {
+      return false;
+    }
+    if (kv.userId !== undefined && String(kv.userId) !== expectedUserId) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+async function resolveWalletIdempotencyReplay(
+  existingTx: IWalletTransaction,
+  cleanUserId: string,
+  expectedType: 'credit' | 'debit',
+  expectedAbsAmount: number,
+  activeSession?: mongoose.ClientSession | null
+): Promise<ActionResult<{ balance: number; balanceBefore: number; transaction: IWalletTransaction }>> {
+  if (
+    existingTx.type !== expectedType ||
+    typeof existingTx.amount !== 'number' ||
+    !Number.isFinite(existingTx.amount) ||
+    Math.abs(existingTx.amount - expectedAbsAmount) > WALLET_ARITHMETIC_EPSILON
+  ) {
+    return errorResponse(WALLET_IDEMPOTENCY_MISMATCH_MESSAGE);
+  }
+
+  const user = await User.findById(cleanUserId)
+    .select('walletBalance')
+    .session(activeSession || null)
+    .lean();
+  const currentBal = user?.walletBalance || 0;
+  const balanceAfterTx =
+    typeof existingTx.balanceAfter === 'number' ? existingTx.balanceAfter : currentBal;
+  const signedDelta =
+    existingTx.type === 'debit' ? -(existingTx.amount || 0) : (existingTx.amount || 0);
+  const balanceBefore = Math.max(0, balanceAfterTx - signedDelta);
+
+  return successResponse({
+    balance: currentBal,
+    balanceBefore,
+    transaction: JSON.parse(JSON.stringify(existingTx)),
+  });
+}
+
 function assertValidLegacyWalletBalance(rawBalance: unknown, userId: string): number {
   if (rawBalance === undefined || rawBalance === null) {
     return 0;
@@ -486,15 +604,24 @@ export async function addCreditInternal(
   status: TransactionStatus = TransactionStatus.COMPLETED,
   session?: mongoose.ClientSession
 ): Promise<ActionResult<{ balance: number; balanceBefore: number; transaction: IWalletTransaction }>> {
+  let cleanUserId = '';
+  let absAmount = 0;
+  let expectedType: 'credit' | 'debit' = 'credit';
+  let cleanReferenceId: string | undefined;
+
   try {
     if (!userId || typeof userId !== 'string' || !userId.trim()) {
       return errorResponse('Invalid user ID: identifier is required.');
     }
-    const cleanUserId = userId.trim();
+    cleanUserId = userId.trim();
 
     if (typeof amount !== 'number' || isNaN(amount) || !isFinite(amount)) {
       return errorResponse('Invalid credit amount: amount must be a valid number.');
     }
+
+    absAmount = Math.abs(amount);
+    expectedType = amount >= 0 ? 'credit' : 'debit';
+    cleanReferenceId = typeof referenceId === 'string' ? referenceId.trim() || undefined : undefined;
 
     await connectToDatabase();
 
@@ -505,7 +632,13 @@ export async function addCreditInternal(
         return errorResponse('Database connection unavailable. Cannot adjust wallet balance.');
       }
       const balanceBefore = MockDb.getWalletBalance(cleanUserId);
-      const res = MockDb.adjustWallet(cleanUserId, Math.abs(amount), amount >= 0 ? 'credit' : 'debit', description, referenceId);
+      const res = MockDb.adjustWallet(
+        cleanUserId,
+        absAmount,
+        expectedType,
+        description,
+        cleanReferenceId
+      );
       try {
         revalidatePath('/dashboard/referrals');
         revalidatePath('/admin');
@@ -527,30 +660,24 @@ export async function addCreditInternal(
       async (activeSession) => {
         const currentSession = session || activeSession;
 
-        // Idempotency check: if referenceId is provided, check for existing ledger entry
-        if (referenceId) {
+        // Idempotency check: if referenceId is provided, check for existing ledger entry and verify amount matches
+        if (cleanReferenceId) {
           const existingTx = await WalletTransaction.findOne({
             userId: new Types.ObjectId(cleanUserId),
-            referenceId,
-            type: amount >= 0 ? 'credit' : 'debit',
+            referenceId: cleanReferenceId,
+            type: expectedType,
           }).session(currentSession || null);
           if (existingTx) {
-            const user = await User.findById(cleanUserId).select('walletBalance').session(currentSession || null).lean();
-            const currentBal = user?.walletBalance || 0;
-            const balanceAfterTx =
-              typeof existingTx.balanceAfter === 'number' ? existingTx.balanceAfter : currentBal;
-            const signedDelta =
-              existingTx.type === 'debit' ? -(existingTx.amount || 0) : (existingTx.amount || 0);
-            const balanceBefore = Math.max(0, balanceAfterTx - signedDelta);
-            return successResponse({
-              balance: currentBal,
-              balanceBefore,
-              transaction: JSON.parse(JSON.stringify(existingTx)),
-            });
+            return await resolveWalletIdempotencyReplay(
+              existingTx,
+              cleanUserId,
+              expectedType,
+              absAmount,
+              currentSession
+            );
           }
         }
 
-        const absAmount = Math.abs(amount);
         const userFilter =
           amount < 0
             ? { _id: new Types.ObjectId(cleanUserId), walletBalance: { $gte: absAmount } }
@@ -590,10 +717,10 @@ export async function addCreditInternal(
             [
               {
                 userId: new Types.ObjectId(cleanUserId),
-                amount: Math.abs(amount),
-                type: amount >= 0 ? 'credit' : 'debit',
+                amount: absAmount,
+                type: expectedType,
                 description,
-                referenceId: referenceId || undefined,
+                referenceId: cleanReferenceId,
                 balanceAfter: newBalance,
                 status,
               },
@@ -602,9 +729,24 @@ export async function addCreditInternal(
           );
           transaction = createdDocs[0];
         } catch (txErr) {
-          // Compensating rollback if ledger transaction creation fails in explicit non-production standalone mode
+          // Compensating rollback ONLY in explicit non-production standalone mode (never inside an active transaction)
           if (!currentSession) {
             await User.findByIdAndUpdate(cleanUserId, { $inc: { walletBalance: -amount } });
+          }
+          // Let transaction abort cleanly first; recover post-abort ONLY for owned calls & exact idempotency index E11000
+          if (
+            !session &&
+            cleanReferenceId &&
+            !isTransientTransactionError(txErr) &&
+            !isUnknownCommitResultError(txErr) &&
+            isWalletTransactionIdempotencyDuplicateError(
+              txErr,
+              cleanUserId,
+              cleanReferenceId,
+              expectedType
+            )
+          ) {
+            throw new WalletIdempotencyDuplicateError(txErr);
           }
           throw txErr;
         }
@@ -628,6 +770,27 @@ export async function addCreditInternal(
       }
     );
   } catch (error: unknown) {
+    if (error instanceof WalletIdempotencyDuplicateError && cleanReferenceId && !session) {
+      try {
+        const existingTx = await WalletTransaction.findOne({
+          userId: new Types.ObjectId(cleanUserId),
+          referenceId: cleanReferenceId,
+          type: expectedType,
+        }).lean();
+        if (existingTx) {
+          return await resolveWalletIdempotencyReplay(
+            existingTx,
+            cleanUserId,
+            expectedType,
+            absAmount,
+            null
+          );
+        }
+        return handleActionError(error.originalError);
+      } catch (recoveryErr: unknown) {
+        return handleActionError(recoveryErr);
+      }
+    }
     if (session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
       throw error;
     }
@@ -646,15 +809,20 @@ export async function deductCreditInternal(
   referenceId?: string,
   session?: mongoose.ClientSession
 ): Promise<ActionResult<{ balance: number; balanceBefore: number; transaction: IWalletTransaction }>> {
+  let cleanUserId = '';
+  let cleanReferenceId: string | undefined;
+
   try {
     if (!userId || typeof userId !== 'string' || !userId.trim()) {
       return errorResponse('Invalid user ID: identifier is required.');
     }
-    const cleanUserId = userId.trim();
+    cleanUserId = userId.trim();
 
     if (typeof amount !== 'number' || isNaN(amount) || !isFinite(amount) || amount <= 0) {
       return errorResponse('Deduct amount must be greater than zero.');
     }
+
+    cleanReferenceId = typeof referenceId === 'string' ? referenceId.trim() || undefined : undefined;
 
     await connectToDatabase();
 
@@ -668,7 +836,7 @@ export async function deductCreditInternal(
       if (balanceBefore < amount) {
         return errorResponse(`Insufficient wallet balance. Available: PKR ${balanceBefore}`);
       }
-      const res = MockDb.adjustWallet(cleanUserId, amount, 'debit', description, referenceId);
+      const res = MockDb.adjustWallet(cleanUserId, amount, 'debit', description, cleanReferenceId);
       try {
         revalidatePath('/dashboard/referrals');
         revalidatePath('/admin');
@@ -690,24 +858,21 @@ export async function deductCreditInternal(
       async (activeSession) => {
         const currentSession = session || activeSession;
 
-        // Debit Idempotency: prevent double-deduction on retries/concurrent requests with same referenceId
-        if (referenceId) {
+        // Debit Idempotency: prevent double-deduction on retries/concurrent requests with same referenceId and verify amount matches
+        if (cleanReferenceId) {
           const existingTx = await WalletTransaction.findOne({
             userId: new Types.ObjectId(cleanUserId),
-            referenceId,
+            referenceId: cleanReferenceId,
             type: 'debit',
           }).session(currentSession || null);
           if (existingTx) {
-            const user = await User.findById(cleanUserId).select('walletBalance').session(currentSession || null).lean();
-            const currentBal = user?.walletBalance || 0;
-            const balanceAfterTx =
-              typeof existingTx.balanceAfter === 'number' ? existingTx.balanceAfter : currentBal;
-            const balanceBefore = Math.max(0, balanceAfterTx + (existingTx.amount || 0));
-            return successResponse({
-              balance: currentBal,
-              balanceBefore,
-              transaction: JSON.parse(JSON.stringify(existingTx)),
-            });
+            return await resolveWalletIdempotencyReplay(
+              existingTx,
+              cleanUserId,
+              'debit',
+              amount,
+              currentSession
+            );
           }
         }
 
@@ -744,7 +909,7 @@ export async function deductCreditInternal(
                 amount,
                 type: 'debit',
                 description,
-                referenceId: referenceId || undefined,
+                referenceId: cleanReferenceId,
                 balanceAfter: newBalance,
               },
             ],
@@ -752,9 +917,24 @@ export async function deductCreditInternal(
           );
           transaction = createdDocs[0];
         } catch (txErr) {
-          // Compensating rollback if ledger transaction creation fails in explicit non-production standalone mode
+          // Compensating rollback ONLY in explicit non-production standalone mode (never inside an active transaction)
           if (!currentSession) {
             await User.findByIdAndUpdate(cleanUserId, { $inc: { walletBalance: amount } });
+          }
+          // Let transaction abort cleanly first; recover post-abort ONLY for owned calls & exact idempotency index E11000
+          if (
+            !session &&
+            cleanReferenceId &&
+            !isTransientTransactionError(txErr) &&
+            !isUnknownCommitResultError(txErr) &&
+            isWalletTransactionIdempotencyDuplicateError(
+              txErr,
+              cleanUserId,
+              cleanReferenceId,
+              'debit'
+            )
+          ) {
+            throw new WalletIdempotencyDuplicateError(txErr);
           }
           throw txErr;
         }
@@ -778,6 +958,27 @@ export async function deductCreditInternal(
       }
     );
   } catch (error: unknown) {
+    if (error instanceof WalletIdempotencyDuplicateError && cleanReferenceId && !session) {
+      try {
+        const existingTx = await WalletTransaction.findOne({
+          userId: new Types.ObjectId(cleanUserId),
+          referenceId: cleanReferenceId,
+          type: 'debit',
+        }).lean();
+        if (existingTx) {
+          return await resolveWalletIdempotencyReplay(
+            existingTx,
+            cleanUserId,
+            'debit',
+            amount,
+            null
+          );
+        }
+        return handleActionError(error.originalError);
+      } catch (recoveryErr: unknown) {
+        return handleActionError(recoveryErr);
+      }
+    }
     if (session && (isTransientTransactionError(error) || isUnknownCommitResultError(error))) {
       throw error;
     }

@@ -638,68 +638,356 @@ async function main(): Promise<void> {
     );
 
     await runTest(
-      'A4 [Real RS]: Document current behavior — same referenceId with DIFFERENT amount returns existing tx without error',
+      'A4 [Real RS]: Credit idempotency — identical amount replays safely; different amount is rejected without mutating balance',
       async () => {
         const cust = await seedCustomer(1000);
-        const creditRef = `DIFF-AMT-CR-${nextSeq()}`;
+        const creditRef = `IDEM-CR-${nextSeq()}`;
         const c1 = await addCreditInternal(cust._id.toHexString(), 500, 'First credit', creditRef);
-        const c2 = await addCreditInternal(cust._id.toHexString(), 999, 'Mismatched credit', creditRef);
         assert.equal(c1.success, true);
-        assert.equal(c2.success, true, 'Current behavior: wallet.service pre-check does NOT verify amount match');
-        assert.equal(c2.data?.balance, 1500, 'Balance must reflect only the first credit (500)');
-        assert.equal(c2.data?.transaction.amount, 500, 'Returned transaction is the original 500-PKR record');
+        assert.equal(c1.data?.balance, 1500);
+        assert.equal(c1.data?.transaction.amount, 500);
 
-        const debitRef = `DIFF-AMT-DB-${nextSeq()}`;
-        const d1 = await deductCreditInternal(cust._id.toHexString(), 200, 'First debit', debitRef);
-        const d2 = await deductCreditInternal(cust._id.toHexString(), 777, 'Mismatched debit', debitRef);
+        // Identical amount replay (including trimmed referenceId equivalence)
+        const cReplay = await addCreditInternal(
+          cust._id.toHexString(),
+          500,
+          'Replay credit',
+          `  ${creditRef}  `
+        );
+        assert.equal(cReplay.success, true, 'Identical credit replay must succeed');
+        assert.equal(cReplay.data?.balance, 1500, 'Balance must not double-credit on replay');
+        assert.equal(cReplay.data?.balanceBefore, 1000);
+        assert.equal(cReplay.data?.transaction._id, c1.data?.transaction._id);
+
+        // Different amount with same referenceId must be rejected
+        const cMismatch = await addCreditInternal(
+          cust._id.toHexString(),
+          999,
+          'Mismatched credit',
+          creditRef
+        );
+        assert.equal(cMismatch.success, false, 'Credit replay with different amount must fail');
+        assert.match(cMismatch.error ?? '', /different wallet transaction amount/i);
+
+        const afterUser = await User.findById(cust._id).select('walletBalance').lean();
+        assert.equal(afterUser?.walletBalance, 1500);
+        assert.equal(await WalletTransaction.countDocuments({ userId: cust._id }), 1);
+      }
+    );
+
+    await runTest(
+      'A5 [Real RS]: Debit idempotency — identical amount replays safely; different amount is rejected without mutating balance',
+      async () => {
+        const cust = await seedCustomer(1000);
+        const debitRef = `IDEM-DB-${nextSeq()}`;
+        const d1 = await deductCreditInternal(cust._id.toHexString(), 250, 'First debit', debitRef);
         assert.equal(d1.success, true);
-        assert.equal(d2.success, true, 'Current behavior: deductCreditInternal pre-check does NOT verify amount match');
-        assert.equal(d2.data?.balance, 1300, 'Balance must reflect only the first debit (200)');
-        assert.equal(d2.data?.transaction.amount, 200, 'Returned transaction is the original 200-PKR record');
+        assert.equal(d1.data?.balance, 750);
+        assert.equal(d1.data?.transaction.amount, 250);
 
-        const totalTxs = await WalletTransaction.countDocuments({ userId: cust._id });
-        assert.equal(totalTxs, 2, 'Only 2 ledger entries should exist (1 credit, 1 debit)');
+        // Identical amount replay
+        const dReplay = await deductCreditInternal(
+          cust._id.toHexString(),
+          250,
+          'Replay debit',
+          ` ${debitRef} `
+        );
+        assert.equal(dReplay.success, true, 'Identical debit replay must succeed');
+        assert.equal(dReplay.data?.balance, 750, 'Balance must not double-debit on replay');
+        assert.equal(dReplay.data?.balanceBefore, 1000);
+        assert.equal(dReplay.data?.transaction._id, d1.data?.transaction._id);
+
+        // Different amount with same referenceId must be rejected
+        const dMismatch = await deductCreditInternal(
+          cust._id.toHexString(),
+          600,
+          'Mismatched debit',
+          debitRef
+        );
+        assert.equal(dMismatch.success, false, 'Debit replay with different amount must fail');
+        assert.match(dMismatch.error ?? '', /different wallet transaction amount/i);
+
+        const afterUser = await User.findById(cust._id).select('walletBalance').lean();
+        assert.equal(afterUser?.walletBalance, 750);
+        assert.equal(await WalletTransaction.countDocuments({ userId: cust._id }), 1);
+      }
+    );
+
+    await runTest(
+      'A6 [Real RS]: Concurrent duplicate credit requests with same referenceId and amount credit exactly once',
+      async () => {
+        const cust = await seedCustomer(1000);
+        const refId = `CONC-CR-SAME-${nextSeq()}`;
+        const results = await Promise.all(
+          Array.from({ length: 5 }, (_, i) =>
+            addCreditInternal(cust._id.toHexString(), 300, `Concurrent credit ${i}`, refId)
+          )
+        );
+        const afterUser = await User.findById(cust._id).select('walletBalance').lean();
+        const txs = await WalletTransaction.find({ userId: cust._id, referenceId: refId }).lean();
+        assert.equal(afterUser?.walletBalance, 1300, 'Wallet must be credited exactly once');
+        assert.equal(txs.length, 1, 'Exactly 1 WalletTransaction row must exist');
+        assert.equal(txs[0]?.amount, 300);
+
+        const succeeded = results.filter((r) => r.success);
+        assert.ok(succeeded.length >= 1, 'At least one request must succeed');
+        for (const r of succeeded) {
+          assert.equal(r.data?.transaction.amount, 300);
+          assert.equal(r.data?.balance, 1300);
+        }
         console.log(
-          '        Observed (A4): Both addCreditInternal and deductCreditInternal replay the existing tx when (userId, referenceId, type) matches even if amount differs.'
+          `        Note (A6): ${succeeded.length}/5 returned success (balance=1300, txCount=1)`
         );
       }
     );
 
     await runTest(
-      'A5 [Real RS + Controlled Pre-Check Miss]: Document current E11000 behavior — aborts tx & returns error (NOT idempotent replay)',
+      'A7 [Real RS]: Concurrent duplicate debit requests with same referenceId and amount deduct exactly once',
+      async () => {
+        const cust = await seedCustomer(1000);
+        const refId = `CONC-DB-SAME-${nextSeq()}`;
+        const results = await Promise.all(
+          Array.from({ length: 5 }, (_, i) =>
+            deductCreditInternal(cust._id.toHexString(), 350, `Concurrent debit ${i}`, refId)
+          )
+        );
+        const afterUser = await User.findById(cust._id).select('walletBalance').lean();
+        const txs = await WalletTransaction.find({ userId: cust._id, referenceId: refId }).lean();
+        assert.equal(afterUser?.walletBalance, 650, 'Wallet must be debited exactly once');
+        assert.equal(txs.length, 1, 'Exactly 1 WalletTransaction row must exist');
+        assert.equal(txs[0]?.amount, 350);
+
+        const succeeded = results.filter((r) => r.success);
+        assert.ok(succeeded.length >= 1, 'At least one request must succeed');
+        for (const r of succeeded) {
+          assert.equal(r.data?.transaction.amount, 350);
+          assert.equal(r.data?.balance, 650);
+        }
+        console.log(
+          `        Note (A7): ${succeeded.length}/5 returned success (balance=650, txCount=1)`
+        );
+      }
+    );
+
+    await runTest(
+      'A8 [Real RS]: Concurrent same-referenceId requests with DIFFERENT amounts allow one winner and reject mismatched competitors',
+      async () => {
+        // Credits
+        const cCust = await seedCustomer(1000);
+        const cRef = `CONC-CR-DIFF-${nextSeq()}`;
+        const cAmounts = [200, 450, 700, 900];
+        const cResults = await Promise.all(
+          cAmounts.map((amt) =>
+            addCreditInternal(cCust._id.toHexString(), amt, `Diff credit ${amt}`, cRef)
+          )
+        );
+        const cTxs = await WalletTransaction.find({ userId: cCust._id, referenceId: cRef }).lean();
+        const cUser = await User.findById(cCust._id).select('walletBalance').lean();
+        assert.equal(cTxs.length, 1, 'Exactly 1 credit doc must be persisted');
+        const cWinnerAmt = cTxs[0].amount;
+        assert.equal(cUser?.walletBalance, 1000 + cWinnerAmt);
+        const cWinnerIdx = cAmounts.indexOf(cWinnerAmt);
+        assert.equal(cResults[cWinnerIdx].success, true, 'Winning amount request must succeed');
+        cResults.forEach((r, idx) => {
+          if (idx !== cWinnerIdx) {
+            assert.equal(r.success, false, `Mismatched credit (${cAmounts[idx]} vs ${cWinnerAmt}) must fail`);
+          }
+        });
+
+        // Debits
+        const dCust = await seedCustomer(1000);
+        const dRef = `CONC-DB-DIFF-${nextSeq()}`;
+        const dAmounts = [150, 300, 500, 800];
+        const dResults = await Promise.all(
+          dAmounts.map((amt) =>
+            deductCreditInternal(dCust._id.toHexString(), amt, `Diff debit ${amt}`, dRef)
+          )
+        );
+        const dTxs = await WalletTransaction.find({ userId: dCust._id, referenceId: dRef }).lean();
+        const dUser = await User.findById(dCust._id).select('walletBalance').lean();
+        assert.equal(dTxs.length, 1, 'Exactly 1 debit doc must be persisted');
+        const dWinnerAmt = dTxs[0].amount;
+        assert.equal(dUser?.walletBalance, 1000 - dWinnerAmt);
+        const dWinnerIdx = dAmounts.indexOf(dWinnerAmt);
+        assert.equal(dResults[dWinnerIdx].success, true, 'Winning amount request must succeed');
+        dResults.forEach((r, idx) => {
+          if (idx !== dWinnerIdx) {
+            assert.equal(r.success, false, `Mismatched debit (${dAmounts[idx]} vs ${dWinnerAmt}) must fail`);
+          }
+        });
+      }
+    );
+
+    await runTest(
+      'A9 [Real RS + Controlled Pre-Check Miss]: E11000 duplicate-key recovery aborts tx first, replays matching amount, and rejects mismatched amount',
+      async () => {
+        // Credit matching & mismatching recovery
+        const cCust = await seedCustomer(500);
+        const cRef = `E11000-REC-CR-${nextSeq()}`;
+        const cFirst = await addCreditInternal(cCust._id.toHexString(), 200, 'Initial credit', cRef);
+        assert.equal(cFirst.success, true);
+        assert.equal(cFirst.data?.balance, 700);
+
+        const origFindOne = WalletTransaction.findOne.bind(WalletTransaction);
+        const runWithPrecheckMiss = async <T>(fn: () => Promise<T>): Promise<T> => {
+          let skippedOnce = false;
+          WalletTransaction.findOne = ((filter: unknown) => {
+            if (!skippedOnce) {
+              skippedOnce = true;
+              return { session: () => Promise.resolve(null) };
+            }
+            return origFindOne(filter as Record<string, unknown>);
+          }) as unknown as typeof WalletTransaction.findOne;
+          try {
+            return await fn();
+          } finally {
+            WalletTransaction.findOne = origFindOne;
+          }
+        };
+
+        const cRecMatch = await runWithPrecheckMiss(() =>
+          addCreditInternal(cCust._id.toHexString(), 200, 'Racing same credit', cRef)
+        );
+        assert.equal(cRecMatch.success, true, 'Post-abort E11000 recovery must replay identical credit');
+        assert.equal(cRecMatch.data?.balance, 700);
+        assert.equal(cRecMatch.data?.transaction._id, cFirst.data?.transaction._id);
+
+        const cRecMismatch = await runWithPrecheckMiss(() =>
+          addCreditInternal(cCust._id.toHexString(), 450, 'Racing diff credit', cRef)
+        );
+        assert.equal(cRecMismatch.success, false, 'Post-abort E11000 recovery must reject mismatched credit');
+        assert.match(cRecMismatch.error ?? '', /different wallet transaction amount/i);
+        assert.equal((await User.findById(cCust._id).select('walletBalance').lean())?.walletBalance, 700);
+        assert.equal(await WalletTransaction.countDocuments({ userId: cCust._id, referenceId: cRef }), 1);
+
+        // Debit matching & mismatching recovery
+        const dCust = await seedCustomer(1000);
+        const dRef = `E11000-REC-DB-${nextSeq()}`;
+        const dFirst = await deductCreditInternal(dCust._id.toHexString(), 300, 'Initial debit', dRef);
+        assert.equal(dFirst.success, true);
+        assert.equal(dFirst.data?.balance, 700);
+
+        const dRecMatch = await runWithPrecheckMiss(() =>
+          deductCreditInternal(dCust._id.toHexString(), 300, 'Racing same debit', dRef)
+        );
+        assert.equal(dRecMatch.success, true, 'Post-abort E11000 recovery must replay identical debit');
+        assert.equal(dRecMatch.data?.balance, 700);
+        assert.equal(dRecMatch.data?.transaction._id, dFirst.data?.transaction._id);
+
+        const dRecMismatch = await runWithPrecheckMiss(() =>
+          deductCreditInternal(dCust._id.toHexString(), 550, 'Racing diff debit', dRef)
+        );
+        assert.equal(dRecMismatch.success, false, 'Post-abort E11000 recovery must reject mismatched debit');
+        assert.match(dRecMismatch.error ?? '', /different wallet transaction amount/i);
+        assert.equal((await User.findById(dCust._id).select('walletBalance').lean())?.walletBalance, 700);
+        assert.equal(await WalletTransaction.countDocuments({ userId: dCust._id, referenceId: dRef }), 1);
+      }
+    );
+
+    await runTest(
+      'A10 [Real RS + Model Fault Injection]: Unrelated E11000 errors are NOT treated as idempotent replay and roll back balance',
+      async () => {
+        const cust = await seedCustomer(800);
+        const refId = `UNREL-E11000-${nextSeq()}`;
+        // Seed an existing valid tx so a buggy recovery handler would mistakenly replay it
+        const existing = await addCreditInternal(cust._id.toHexString(), 200, 'Existing credit', refId);
+        assert.equal(existing.success, true);
+        assert.equal(existing.data?.balance, 1000);
+
+        const origFindOne = WalletTransaction.findOne.bind(WalletTransaction);
+        const origCreate = WalletTransaction.create.bind(WalletTransaction);
+
+        const unrelatedErrors: Error[] = [
+          Object.assign(new Error('E11000 duplicate key error collection: db.users index: email_1 dup key'), {
+            code: 11000,
+            keyPattern: { email: 1 },
+            keyValue: { email: 'dup@isolated.local' },
+          }),
+          Object.assign(new Error('E11000 duplicate key error'), {
+            code: 11000,
+          }),
+          Object.assign(
+            new Error('E11000 duplicate key error collection: db.wallet_transactions index: userId_1_referenceId_1_type_1'),
+            {
+              code: 11000,
+              keyPattern: { userId: 1, referenceId: 1, type: 1 },
+              keyValue: { userId: cust._id, referenceId: 'SOME-OTHER-REF', type: 'credit' },
+            }
+          ),
+        ];
+
+        for (let i = 0; i < unrelatedErrors.length; i++) {
+          let skippedOnce = false;
+          WalletTransaction.findOne = ((filter: unknown) => {
+            if (!skippedOnce) {
+              skippedOnce = true;
+              return { session: () => Promise.resolve(null) };
+            }
+            return origFindOne(filter as Record<string, unknown>);
+          }) as unknown as typeof WalletTransaction.findOne;
+          WalletTransaction.create = (async () => {
+            throw unrelatedErrors[i];
+          }) as unknown as typeof WalletTransaction.create;
+
+          let res;
+          try {
+            res = await addCreditInternal(cust._id.toHexString(), 200, 'Should fail', refId);
+          } finally {
+            WalletTransaction.findOne = origFindOne;
+            WalletTransaction.create = origCreate;
+          }
+          assert.equal(res.success, false, `Unrelated E11000 case #${i + 1} must NOT replay`);
+          assert.equal(
+            (await User.findById(cust._id).select('walletBalance').lean())?.walletBalance,
+            1000
+          );
+          assert.equal(await WalletTransaction.countDocuments({ userId: cust._id, referenceId: refId }), 1);
+        }
+      }
+    );
+
+    await runTest(
+      'A11 [Real RS + Controlled Pre-Check Miss]: Nested caller-managed session does NOT mask E11000 as replay and aborts cleanly',
       async () => {
         const cust = await seedCustomer(500);
-        const refId = `E11000-WT-${nextSeq()}`;
-        const first = await addCreditInternal(cust._id.toHexString(), 200, 'Initial credit', refId);
+        const refId = `NESTED-E11000-${nextSeq()}`;
+        const first = await addCreditInternal(cust._id.toHexString(), 150, 'Initial credit', refId);
         assert.equal(first.success, true);
-        assert.equal(first.data?.balance, 700);
+        assert.equal(first.data?.balance, 650);
 
-        // Force the idempotency pre-check findOne to miss ONCE so the real MongoDB unique index throws E11000.
         const origFindOne = WalletTransaction.findOne.bind(WalletTransaction);
         let skippedOnce = false;
         WalletTransaction.findOne = ((filter: unknown) => {
           if (!skippedOnce) {
             skippedOnce = true;
-            return {
-              session: () => Promise.resolve(null),
-            };
+            return { session: () => Promise.resolve(null) };
           }
           return origFindOne(filter as Record<string, unknown>);
         }) as unknown as typeof WalletTransaction.findOne;
 
-        let second;
+        let nestedRes;
         try {
-          second = await addCreditInternal(cust._id.toHexString(), 200, 'Competing credit', refId);
+          nestedRes = await executeWithOptionalTransaction(async (session) => {
+            return await addCreditInternal(
+              cust._id.toHexString(),
+              150,
+              'Nested colliding credit',
+              refId,
+              undefined,
+              session
+            );
+          });
         } finally {
           WalletTransaction.findOne = origFindOne;
         }
 
-        const afterUser = await User.findById(cust._id).select('walletBalance').lean();
-        const txCount = await WalletTransaction.countDocuments({ userId: cust._id, referenceId: refId });
-        assert.equal(second.success, false, 'Current behavior: real E11000 returns error instead of idempotent replay');
-        assert.equal(afterUser?.walletBalance, 700, 'Real RS rollback must leave walletBalance at 700');
-        assert.equal(txCount, 1, 'Only 1 WalletTransaction doc must exist');
-        console.log(`        Observed (A5): Real E11000 inside addCreditInternal returned error="${second.error}"`);
+        assert.equal(nestedRes.success, false, 'Nested session E11000 must fail so outer tx aborts');
+        assert.equal(
+          (await User.findById(cust._id).select('walletBalance').lean())?.walletBalance,
+          650,
+          'Outer tx abort must preserve balance 650'
+        );
+        assert.equal(await WalletTransaction.countDocuments({ userId: cust._id, referenceId: refId }), 1);
       }
     );
 

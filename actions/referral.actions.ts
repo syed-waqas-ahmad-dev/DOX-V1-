@@ -13,15 +13,12 @@ import crypto from 'node:crypto';
 import { canUseMockDatabase, connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { User } from '@/models/User';
 import { Referral } from '@/models/Referral';
-import { WalletTransaction } from '@/models/WalletTransaction';
-import { Coupon } from '@/models/Coupon';
 import { Order } from '@/models/Order';
 import { getWalletBalance, getWalletTransactions } from './wallet.actions';
-import { addCreditInternal } from '@/lib/services/wallet.service';
 import { successResponse, errorResponse, type ActionResult } from '@/lib/response';
 import { handleActionError } from '@/lib/error-handler';
 import { MockDb } from '@/lib/db/mock-store';
-import { TransactionStatus, ReferralStatus, CouponType, UserRole, type IReferral, type IWalletTransaction, OrderStatus } from '@/types';
+import { ReferralStatus, type IReferral, type IWalletTransaction } from '@/types';
 import { Types } from 'mongoose';
 import { revalidatePath } from 'next/cache';
 import { getServerSession } from 'next-auth';
@@ -193,6 +190,9 @@ export async function completeReferral(
     rewardAmount: number;
     referrerId?: string;
     couponCode?: string;
+    alreadyRewarded?: boolean;
+    manualReviewRequired?: boolean;
+    reason?: string;
   }>
 > {
   try {
@@ -217,6 +217,9 @@ export async function completeReferral(
       rewardAmount: result.rewardAmount,
       referrerId: result.referrerId,
       couponCode: result.couponCode,
+      alreadyRewarded: result.alreadyRewarded,
+      manualReviewRequired: result.manualReviewRequired,
+      reason: result.reason,
     });
   } catch (error: unknown) {
     return handleActionError(error);
@@ -433,7 +436,8 @@ export async function getAllReferralsAdmin(): Promise<
 }
 
 /**
- * Approve referral - moves pending credit to active.
+ * Approve referral - delegates strictly to the authoritative referral reward completion engine.
+ * Never flips Referral.status to APPROVED independently or queries non-canonical wallet references.
  * Strictly limited to SUPER_ADMIN and ADMIN (live DB verified).
  */
 export async function approveReferral(referredOrderId: string): Promise<ActionResult<{ approved: boolean }>> {
@@ -443,46 +447,51 @@ export async function approveReferral(referredOrderId: string): Promise<ActionRe
       return errorResponse('Unauthorized: Administrative clearance required.');
     }
 
-    if (!referredOrderId || !referredOrderId.trim()) {
+    if (!referredOrderId || typeof referredOrderId !== 'string' || !referredOrderId.trim()) {
       return errorResponse('Invalid order identifier.');
     }
 
     await connectToDatabase();
 
-    if (!isDatabaseConnected()) {
-      return errorResponse('Database connection unavailable. Cannot approve referral.');
-    }
-
-    let referral = null;
     const cleanId = referredOrderId.trim();
+    let targetOrderId = '';
+    let targetUserId = '';
 
-    if (Types.ObjectId.isValid(cleanId)) {
-      referral = await Referral.findOne({ orderId: new Types.ObjectId(cleanId) });
-    }
-
-    if (!referral) {
-      // Try searching order by orderNumber
-      const order = await Order.findOne({
-        orderNumber: cleanId.toUpperCase(),
-      }).lean();
-
-      if (order?._id) {
-        referral = await Referral.findOne({ orderId: order._id });
+    if (!isDatabaseConnected()) {
+      if (process.env.NODE_ENV === 'production' || !canUseMockDatabase()) {
+        return errorResponse('Database connection unavailable. Cannot approve referral.');
       }
+      const mockOrder = MockDb.getOrderById(cleanId) || MockDb.trackOrder(cleanId);
+      if (!mockOrder) {
+        return errorResponse('Order not found.');
+      }
+      if (!mockOrder.userId) {
+        return errorResponse('Order does not belong to a registered customer account.');
+      }
+      targetOrderId = mockOrder._id.toString();
+      targetUserId = mockOrder.userId.toString();
+    } else {
+      let order: { _id?: Types.ObjectId | string; userId?: Types.ObjectId | string | null } | null = null;
+      if (Types.ObjectId.isValid(cleanId)) {
+        order = await Order.findById(cleanId).select('_id userId').lean();
+      }
+      if (!order) {
+        order = await Order.findOne({ orderNumber: cleanId.toUpperCase() }).select('_id userId').lean();
+      }
+      if (!order || !order._id) {
+        return errorResponse('Order not found.');
+      }
+      if (!order.userId) {
+        return errorResponse('Order does not belong to a registered customer account.');
+      }
+      targetOrderId = order._id.toString();
+      targetUserId = order.userId.toString();
     }
 
-    if (!referral || referral.status !== ReferralStatus.PENDING) {
-      return errorResponse('Referral not found or already processed.');
+    const result = await completeReferralInternal(targetUserId, targetOrderId);
+    if (!result.success) {
+      return errorResponse(result.reason || 'Referral is not eligible for approval.');
     }
-
-    referral.status = ReferralStatus.APPROVED;
-    await referral.save();
-
-    // Find the wallet transaction and update status
-    await WalletTransaction.findOneAndUpdate(
-      { referenceId: referral._id.toString() },
-      { status: TransactionStatus.COMPLETED }
-    );
 
     try {
       revalidatePath('/dashboard/referrals');

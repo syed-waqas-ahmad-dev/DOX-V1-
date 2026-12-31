@@ -1232,7 +1232,367 @@ async function run(): Promise<void> {
       console.log('PASS R8: Real RS differentiates code_1 retry from assignedUserId_referral_reward_unique TX abort');
     }
 
-    console.log(`\nReplica Set Summary: ${passed}/8 scenario suites passed`);
+    // =========================================================================
+    // R9: Exact canonical wallet-credit amount verification (Step 011 preflight,
+    //     live replay, approveReferral(), and coupon conflict recovery)
+    // =========================================================================
+    await clearAllCollections();
+    {
+      const superAdmin = await User.create({
+        name: 'RS Amount Admin',
+        email: 'rs-amt-adm@oxshoes.pk',
+        phone: '+923001111900',
+        role: UserRole.SUPER_ADMIN,
+        referralCode: 'RSAMT00',
+      });
+      const referrer = await User.create({
+        name: 'Amount Referrer',
+        email: 'amt-ref@oxshoes.pk',
+        phone: '+923001111901',
+        role: UserRole.CUSTOMER,
+        referralCode: 'AMTRFR1',
+        walletBalance: 1000,
+      });
+
+      const makeApprovedCase = async (
+        tag: string,
+        rewardAmount: number | undefined,
+        creditAmount: number | null
+      ) => {
+        const referee = await User.create({
+          name: `Amt Referee ${tag}`,
+          email: `amt-${tag.toLowerCase()}@oxshoes.pk`,
+          phone: `+923001119${tag.slice(-3).padStart(3, '0')}`,
+          role: UserRole.CUSTOMER,
+          referralCode: `AM${tag.slice(-4).toUpperCase()}`,
+          referredBy: referrer._id,
+        });
+        const order = await Order.create({
+          orderNumber: `OX-RS-R9-${tag}`,
+          userId: referee._id,
+          orderItems: [dummyOrderItem()],
+          subtotal: 4900,
+          totalAmount: 4900,
+          shippingAddress: dummyAddress(referee.name),
+          status: OrderStatus.DELIVERED,
+          paymentMethod: PaymentMethod.COD,
+          paymentStatus: PaymentStatus.PAID,
+          courier: Courier.TCS,
+        });
+        const refInsertDoc: Record<string, unknown> = {
+          referrerId: referrer._id,
+          refereeId: referee._id,
+          orderId: order._id,
+          referredEmail: referee.email,
+          code: 'AMTRFR1',
+          status: ReferralStatus.APPROVED,
+          completedAt: new Date(),
+        };
+        if (rewardAmount !== undefined) {
+          refInsertDoc.rewardAmount = rewardAmount;
+        }
+        const { insertedId: refId } = await Referral.collection.insertOne(refInsertDoc);
+        if (creditAmount !== null) {
+          await WalletTransaction.create({
+            userId: referrer._id,
+            amount: creditAmount,
+            type: 'credit',
+            description: `R9 ${tag}`,
+            referenceId: `REF-${refId.toString()}`,
+            balanceAfter: 1000,
+            status: TransactionStatus.COMPLETED,
+          });
+        }
+        await Coupon.create({
+          code: `FRIEND10-R9${tag}`,
+          type: CouponType.PERCENTAGE,
+          value: 10,
+          isReferralReward: true,
+          assignedUserId: referee._id,
+          startsAt: new Date(),
+          expiresAt: new Date(Date.now() + 86400000),
+          isActive: true,
+        });
+        return { referee, order, refId };
+      };
+
+      // R9a: Lower amount (150 vs 200) -> Step 011 preflight blocks + replay flags manualReviewRequired
+      const lowCase = await makeApprovedCase('101', 200, 150);
+      await MigrationRecord.deleteMany({ name: '011_create_referral_reward_unique_indexes' });
+      await disconnectFromDatabase();
+      const dryLow = await runMigrations({
+        onlyStep: '011_create_referral_reward_unique_indexes',
+        dryRun: true,
+        expectedDb: ISOLATED_DB_NAME,
+        expectedHost,
+      });
+      assert.equal(dryLow.success, false, 'Step 011 dryRun must fail on lower canonical credit (150 vs 200)');
+      assert(
+        dryLow.errors?.some((e) => /exact expected reward amount/i.test(e)),
+        `Expected amount mismatch error, got: ${dryLow.errors?.join('; ')}`
+      );
+      const lowReplay = await completeReferralInternal(
+        lowCase.referee._id.toString(),
+        lowCase.order._id.toString()
+      );
+      activeAuthSession = {
+        user: { id: superAdmin._id.toString(), role: UserRole.SUPER_ADMIN, email: superAdmin.email },
+      };
+      const lowApprove = await approveReferral(lowCase.order._id.toString());
+      activeAuthSession = null;
+      assert.equal(lowReplay.success, false);
+      assert.equal(lowReplay.manualReviewRequired, true);
+      assert.equal(lowApprove.success, false);
+      assert.equal(
+        await WalletTransaction.countDocuments({ referenceId: `REF-${lowCase.refId.toString()}` }),
+        1
+      );
+
+      // R9b: Higher amount (250 vs 200) -> Step 011 preflight blocks + replay flags manualReviewRequired
+      await clearAllCollections();
+      await User.collection.insertOne({
+        _id: superAdmin._id,
+        name: 'RS Amount Admin',
+        email: 'rs-amt-adm@oxshoes.pk',
+        phone: '+923001111900',
+        role: UserRole.SUPER_ADMIN,
+        referralCode: 'RSAMT00',
+      });
+      await User.collection.insertOne({
+        _id: referrer._id,
+        name: 'Amount Referrer',
+        email: 'amt-ref@oxshoes.pk',
+        phone: '+923001111901',
+        role: UserRole.CUSTOMER,
+        referralCode: 'AMTRFR1',
+        walletBalance: 1000,
+      });
+      const highCase = await makeApprovedCase('102', 200, 250);
+      await MigrationRecord.deleteMany({ name: '011_create_referral_reward_unique_indexes' });
+      await disconnectFromDatabase();
+      const dryHigh = await runMigrations({
+        onlyStep: '011_create_referral_reward_unique_indexes',
+        dryRun: true,
+        expectedDb: ISOLATED_DB_NAME,
+        expectedHost,
+      });
+      assert.equal(dryHigh.success, false, 'Step 011 dryRun must fail on higher canonical credit (250 vs 200)');
+      const highReplay = await completeReferralInternal(
+        highCase.referee._id.toString(),
+        highCase.order._id.toString()
+      );
+      assert.equal(highReplay.success, false);
+      assert.equal(highReplay.manualReviewRequired, true);
+      assert.equal(
+        await WalletTransaction.countDocuments({ referenceId: `REF-${highCase.refId.toString()}` }),
+        1
+      );
+
+      // R9c: Missing canonical credit -> Step 011 preflight blocks + replay flags manualReviewRequired
+      await clearAllCollections();
+      await User.collection.insertOne({
+        _id: superAdmin._id,
+        name: 'RS Amount Admin',
+        email: 'rs-amt-adm@oxshoes.pk',
+        phone: '+923001111900',
+        role: UserRole.SUPER_ADMIN,
+        referralCode: 'RSAMT00',
+      });
+      await User.collection.insertOne({
+        _id: referrer._id,
+        name: 'Amount Referrer',
+        email: 'amt-ref@oxshoes.pk',
+        phone: '+923001111901',
+        role: UserRole.CUSTOMER,
+        referralCode: 'AMTRFR1',
+        walletBalance: 1000,
+      });
+      const missingCase = await makeApprovedCase('103', 200, null);
+      await MigrationRecord.deleteMany({ name: '011_create_referral_reward_unique_indexes' });
+      await disconnectFromDatabase();
+      const dryMissing = await runMigrations({
+        onlyStep: '011_create_referral_reward_unique_indexes',
+        dryRun: true,
+        expectedDb: ISOLATED_DB_NAME,
+        expectedHost,
+      });
+      assert.equal(dryMissing.success, false, 'Step 011 dryRun must fail on missing canonical credit');
+      const missingReplay = await completeReferralInternal(
+        missingCase.referee._id.toString(),
+        missingCase.order._id.toString()
+      );
+      assert.equal(missingReplay.success, false);
+      assert.equal(missingReplay.manualReviewRequired, true);
+      assert.equal(
+        await WalletTransaction.countDocuments({ referenceId: `REF-${missingCase.refId.toString()}` }),
+        0
+      );
+
+      // R9d: Exact amounts (default omitted rewardAmount -> 200, and custom 350 -> 350) pass Step 011 & replay
+      await clearAllCollections();
+      await User.collection.insertOne({
+        _id: superAdmin._id,
+        name: 'RS Amount Admin',
+        email: 'rs-amt-adm@oxshoes.pk',
+        phone: '+923001111900',
+        role: UserRole.SUPER_ADMIN,
+        referralCode: 'RSAMT00',
+      });
+      await User.collection.insertOne({
+        _id: referrer._id,
+        name: 'Amount Referrer',
+        email: 'amt-ref@oxshoes.pk',
+        phone: '+923001111901',
+        role: UserRole.CUSTOMER,
+        referralCode: 'AMTRFR1',
+        walletBalance: 1000,
+      });
+      const defaultExactCase = await makeApprovedCase('104', undefined, 200);
+      const customExactCase = await makeApprovedCase('105', 350, 350);
+      await MigrationRecord.deleteMany({ name: '011_create_referral_reward_unique_indexes' });
+      await disconnectFromDatabase();
+      const dryExact = await runMigrations({
+        onlyStep: '011_create_referral_reward_unique_indexes',
+        dryRun: true,
+        expectedDb: ISOLATED_DB_NAME,
+        expectedHost,
+      });
+      assert.equal(dryExact.success, true, `Step 011 dryRun failed on exact amounts: ${dryExact.errors?.join('; ')}`);
+      const defaultReplay = await completeReferralInternal(
+        defaultExactCase.referee._id.toString(),
+        defaultExactCase.order._id.toString()
+      );
+      const customReplay = await completeReferralInternal(
+        customExactCase.referee._id.toString(),
+        customExactCase.order._id.toString()
+      );
+      assert.equal(defaultReplay.success, true);
+      assert.equal(defaultReplay.alreadyRewarded, true);
+      assert.equal(defaultReplay.rewardAmount, 200);
+      assert.equal(customReplay.success, true);
+      assert.equal(customReplay.alreadyRewarded, true);
+      assert.equal(customReplay.rewardAmount, 350);
+      const refBalAfterExact = await User.findById(referrer._id).lean();
+      assert.equal(refBalAfterExact?.walletBalance, 1000);
+
+      // R9e: Coupon conflict recovery with wrong committed credit amount (150 vs 200) -> manualReviewRequired
+      await clearAllCollections();
+      await User.collection.insertOne({
+        _id: referrer._id,
+        name: 'Amount Referrer',
+        email: 'amt-ref@oxshoes.pk',
+        phone: '+923001111901',
+        role: UserRole.CUSTOMER,
+        referralCode: 'AMTRFR1',
+        walletBalance: 1000,
+      });
+      const conflictReferee = await User.create({
+        name: 'Conflict Amt Referee',
+        email: 'conf-amt-fr@oxshoes.pk',
+        phone: '+923001111906',
+        role: UserRole.CUSTOMER,
+        referralCode: 'CFAMT6',
+        referredBy: referrer._id,
+      });
+      const conflictOrder = await Order.create({
+        orderNumber: 'OX-RS-R9-CONF',
+        userId: conflictReferee._id,
+        orderItems: [dummyOrderItem()],
+        subtotal: 4900,
+        totalAmount: 4900,
+        shippingAddress: dummyAddress(conflictReferee.name),
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PAID,
+        courier: Courier.TCS,
+      });
+      const origCouponCreateR9 = Coupon.create.bind(Coupon);
+      const origReferralFindR9 = Referral.find.bind(Referral);
+      let couponThrewR9 = false;
+      let injectedWinnerR9 = false;
+      // Seed pending referral so it can be promoted right after TX abort
+      const conflictPending = await Referral.create({
+        referrerId: referrer._id,
+        refereeId: conflictReferee._id,
+        referredEmail: conflictReferee.email,
+        code: 'AMTRFR1',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+      });
+      (Coupon as unknown as { create: unknown }).create = async () => {
+        couponThrewR9 = true;
+        throw Object.assign(
+          new Error(
+            'E11000 duplicate key error collection: coupons index: assignedUserId_referral_reward_unique'
+          ),
+          { code: 11000, keyPattern: { assignedUserId: 1, isReferralReward: 1 } }
+        );
+      };
+      // Commit winner APPROVED + mismatched credit (150 vs 200) right after the TX aborts and releases row locks
+      (Referral as unknown as { find: unknown }).find = function (
+        filter: Record<string, unknown>,
+        ...rest: unknown[]
+      ) {
+        if (
+          couponThrewR9 &&
+          !injectedWinnerR9 &&
+          filter &&
+          filter.status === ReferralStatus.APPROVED
+        ) {
+          injectedWinnerR9 = true;
+          const runAfterCommit = async () => {
+            await Referral.collection.updateOne(
+              { _id: conflictPending._id as Types.ObjectId },
+              { $set: { status: ReferralStatus.APPROVED, orderId: conflictOrder._id } }
+            );
+            await WalletTransaction.collection.insertOne({
+              userId: referrer._id,
+              amount: 150,
+              type: 'credit',
+              description: 'Mismatched committed credit',
+              referenceId: `REF-${conflictPending._id.toString()}`,
+              balanceAfter: 1150,
+              status: TransactionStatus.COMPLETED,
+            });
+            return (origReferralFindR9 as (f: unknown, ...r: unknown[]) => { lean: () => Promise<unknown[]> })(
+              filter,
+              ...rest
+            ).lean();
+          };
+          return {
+            select: () => ({
+              lean: runAfterCommit,
+            }),
+            lean: runAfterCommit,
+          };
+        }
+        return (origReferralFindR9 as (f: unknown, ...r: unknown[]) => unknown)(filter, ...rest);
+      };
+      try {
+        const conflictAmtRes = await completeReferralInternal(
+          conflictReferee._id.toString(),
+          conflictOrder._id.toString()
+        );
+        assert.equal(injectedWinnerR9, true, 'Expected post-abort conflict recovery lookup');
+        assert.equal(conflictAmtRes.success, false);
+        assert.equal(conflictAmtRes.manualReviewRequired, true);
+        assert.equal(conflictAmtRes.alreadyRewarded, undefined);
+        assert.equal(
+          await WalletTransaction.countDocuments({
+            referenceId: `REF-${conflictPending._id.toString()}`,
+          }),
+          1
+        );
+      } finally {
+        (Coupon as unknown as { create: unknown }).create = origCouponCreateR9;
+        (Referral as unknown as { find: unknown }).find = origReferralFindR9;
+      }
+
+      passed++;
+      console.log('PASS R9: Real RS verifies exact canonical wallet-credit amount across Step 011 preflight, replay, and conflict recovery');
+    }
+
+    console.log(`\nReplica Set Summary: ${passed}/9 scenario suites passed`);
   } finally {
     activeAuthSession = null;
     if (mongoose.connection.readyState === 1) {

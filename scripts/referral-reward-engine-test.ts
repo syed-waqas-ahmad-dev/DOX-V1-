@@ -1679,6 +1679,302 @@ async function run(): Promise<void> {
   }
 
   // =========================================================================
+  // TEST 8C: Canonical wallet credit exact reward-amount verification
+  // =========================================================================
+  {
+    const runReplayCase = async (opts: {
+      referralRewardAmount?: number;
+      creditAmount: unknown;
+      creditStatus?: TransactionStatus;
+      orderIdSame?: boolean;
+      label: string;
+    }) => {
+      resetDb();
+      const { referrerId, refereeId, adminId } = seedPair();
+      const refId = new Types.ObjectId();
+      const approvedOrderId = new Types.ObjectId();
+      const callOrderId = opts.orderIdSame === false ? new Types.ObjectId() : approvedOrderId;
+      orders.set(approvedOrderId.toString(), {
+        _id: approvedOrderId,
+        orderNumber: 'OX-AMT-APP',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 4900,
+      });
+      if (callOrderId.toString() !== approvedOrderId.toString()) {
+        orders.set(callOrderId.toString(), {
+          _id: callOrderId,
+          orderNumber: 'OX-AMT-CALL',
+          userId: refereeId,
+          status: OrderStatus.DELIVERED,
+          paymentStatus: PaymentStatus.PAID,
+          totalAmount: 5200,
+        });
+      }
+      referrals.push({
+        _id: refId,
+        referrerId,
+        refereeId,
+        orderId: approvedOrderId,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: opts.referralRewardAmount as number,
+        status: ReferralStatus.APPROVED,
+        completedAt: new Date(),
+      });
+      walletTxs.push({
+        _id: new Types.ObjectId(),
+        userId: referrerId,
+        amount: opts.creditAmount as number,
+        type: 'credit',
+        description: 'Canonical credit test',
+        referenceId: `REF-${refId.toString()}`,
+        balanceAfter: typeof opts.creditAmount === 'number' ? opts.creditAmount : 0,
+        status: opts.creditStatus ?? TransactionStatus.COMPLETED,
+      });
+      users.get(referrerId.toString())!.walletBalance =
+        typeof opts.creditAmount === 'number' ? opts.creditAmount : 0;
+      coupons.push({
+        _id: new Types.ObjectId(),
+        code: 'FRIEND10-AMT',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        isReferralReward: true,
+        assignedUserId: refereeId,
+      });
+
+      const balBefore = users.get(referrerId.toString())!.walletBalance;
+      const res = await completeReferralInternal(refereeId.toString(), callOrderId.toString());
+      activeSessionUser = { user: { id: adminId.toString(), role: UserRole.SUPER_ADMIN } };
+      const actionRes = await approveReferral(callOrderId.toString());
+      activeSessionUser = null;
+      const balAfter = users.get(referrerId.toString())!.walletBalance;
+      return { res, actionRes, balBefore, balAfter, txCount: walletTxs.length, couponCount: coupons.length };
+    };
+
+    // 1. Exact amount (200 === 200), default undefined/0 -> 200, and custom 350 === 350
+    const exactDefault = await runReplayCase({
+      referralRewardAmount: 200,
+      creditAmount: 200,
+      label: 'exact 200',
+    });
+    assert(
+      exactDefault.res.success &&
+        exactDefault.res.alreadyRewarded === true &&
+        exactDefault.res.rewardAmount === 200 &&
+        exactDefault.actionRes.success &&
+        exactDefault.balBefore === exactDefault.balAfter &&
+        exactDefault.txCount === 1 &&
+        exactDefault.couponCount === 1,
+      'Amount check: exact canonical credit (200) replays cleanly with zero duplicate credits'
+    );
+
+    const exactOmitted = await runReplayCase({
+      referralRewardAmount: undefined,
+      creditAmount: 200,
+      label: 'default 200',
+    });
+    assert(
+      exactOmitted.res.success &&
+        exactOmitted.res.alreadyRewarded === true &&
+        exactOmitted.res.rewardAmount === 200 &&
+        exactOmitted.txCount === 1,
+      'Amount check: missing rewardAmount defaults to PKR 200 and replays when credit is 200'
+    );
+
+    const exactCustom = await runReplayCase({
+      referralRewardAmount: 350,
+      creditAmount: 350,
+      label: 'custom 350',
+    });
+    assert(
+      exactCustom.res.success &&
+        exactCustom.res.alreadyRewarded === true &&
+        exactCustom.res.rewardAmount === 350 &&
+        exactCustom.txCount === 1,
+      'Amount check: custom rewardAmount (350) replays cleanly when canonical credit is 350'
+    );
+
+    // 2. Lower amount (150 and 199.99 vs expected 200) -> manualReviewRequired
+    const lowerInt = await runReplayCase({
+      referralRewardAmount: 200,
+      creditAmount: 150,
+      label: 'lower 150',
+    });
+    const lowerFrac = await runReplayCase({
+      referralRewardAmount: 200,
+      creditAmount: 199.99,
+      label: 'lower 199.99',
+    });
+    const lowerPriorOrder = await runReplayCase({
+      referralRewardAmount: 200,
+      creditAmount: 150,
+      orderIdSame: false,
+      label: 'lower prior order',
+    });
+    assert(
+      !lowerInt.res.success &&
+        lowerInt.res.manualReviewRequired === true &&
+        !lowerInt.res.alreadyRewarded &&
+        !lowerInt.actionRes.success &&
+        lowerInt.balBefore === lowerInt.balAfter &&
+        lowerInt.txCount === 1 &&
+        !lowerFrac.res.success &&
+        lowerFrac.res.manualReviewRequired === true &&
+        !lowerPriorOrder.res.success &&
+        lowerPriorOrder.res.manualReviewRequired === true &&
+        !lowerPriorOrder.res.alreadyRewarded,
+      'Amount check: lower canonical credit (150, 199.99, and prior-order mismatch) flags manualReviewRequired with zero extra credit'
+    );
+
+    // 3. Higher amount (250 and 200.01 vs expected 200, and 200 vs custom 350) -> manualReviewRequired
+    const higherInt = await runReplayCase({
+      referralRewardAmount: 200,
+      creditAmount: 250,
+      label: 'higher 250',
+    });
+    const higherFrac = await runReplayCase({
+      referralRewardAmount: 200,
+      creditAmount: 200.01,
+      label: 'higher 200.01',
+    });
+    const customMismatch = await runReplayCase({
+      referralRewardAmount: 350,
+      creditAmount: 200,
+      label: 'custom mismatch',
+    });
+    const nonNumericCredit = await runReplayCase({
+      referralRewardAmount: 200,
+      creditAmount: '200',
+      label: 'string credit amount',
+    });
+    assert(
+      !higherInt.res.success &&
+        higherInt.res.manualReviewRequired === true &&
+        !higherInt.res.alreadyRewarded &&
+        !higherInt.actionRes.success &&
+        higherInt.balBefore === higherInt.balAfter &&
+        higherInt.txCount === 1 &&
+        !higherFrac.res.success &&
+        higherFrac.res.manualReviewRequired === true &&
+        !customMismatch.res.success &&
+        customMismatch.res.manualReviewRequired === true &&
+        !nonNumericCredit.res.success &&
+        nonNumericCredit.res.manualReviewRequired === true,
+      'Amount check: higher, custom-mismatched, and non-numeric canonical credits flag manualReviewRequired with zero extra credit'
+    );
+
+    // 4. resolvePostCouponConflictReadOnly() with wrong amount (150 & 250) -> manualReviewRequired, zero extra credit
+    const runCouponConflictAmountCase = async (committedAmount: number) => {
+      resetDb();
+      const pair = seedPair();
+      const o = new Types.ObjectId();
+      const refId = new Types.ObjectId();
+      orders.set(o.toString(), {
+        _id: o,
+        orderNumber: `OX-CONF-AMT-${committedAmount}`,
+        userId: pair.refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5400,
+      });
+      referrals.push({
+        _id: refId,
+        referrerId: pair.referrerId,
+        refereeId: pair.refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+      CouponModel.create = async () => {
+        throw makeDuplicateKeyError(
+          'coupons index: assignedUserId_referral_reward_unique',
+          { assignedUserId: 1, isReferralReward: 1 }
+        );
+      };
+      const origStartSession = mongoose.startSession;
+      mongoose.startSession = (async () => {
+        let mySnap: StoreSnapshot | null = null;
+        return {
+          inTransaction: () => true,
+          startTransaction: () => {
+            mySnap = cloneSnapshot();
+          },
+          commitTransaction: async () => {
+            mySnap = null;
+          },
+          abortTransaction: async () => {
+            if (mySnap) {
+              restoreSnapshot(mySnap);
+              referrals[0].status = ReferralStatus.APPROVED;
+              referrals[0].orderId = o;
+              walletTxs.push({
+                _id: new Types.ObjectId(),
+                userId: pair.referrerId,
+                amount: committedAmount,
+                type: 'credit',
+                description: 'Committed credit',
+                referenceId: `REF-${refId.toString()}`,
+                balanceAfter: committedAmount,
+                status: TransactionStatus.COMPLETED,
+              });
+              users.get(pair.referrerId.toString())!.walletBalance = committedAmount;
+              coupons.push({
+                _id: new Types.ObjectId(),
+                code: `FRIEND10-C${committedAmount}`,
+                type: CouponType.PERCENTAGE,
+                value: 10,
+                isReferralReward: true,
+                assignedUserId: pair.refereeId,
+              });
+            }
+            mySnap = null;
+          },
+          endSession: async () => undefined,
+        };
+      }) as unknown as typeof mongoose.startSession;
+
+      try {
+        const res = await completeReferralInternal(pair.refereeId.toString(), o.toString());
+        return {
+          res,
+          balance: users.get(pair.referrerId.toString())!.walletBalance,
+          txCount: walletTxs.length,
+        };
+      } finally {
+        mongoose.startSession = origStartSession;
+        CouponModel.create = defaultCouponCreateImpl;
+      }
+    };
+
+    const conflictLow = await runCouponConflictAmountCase(150);
+    const conflictHigh = await runCouponConflictAmountCase(250);
+    const conflictExact = await runCouponConflictAmountCase(200);
+    assert(
+      !conflictLow.res.success &&
+        conflictLow.res.manualReviewRequired === true &&
+        !conflictLow.res.alreadyRewarded &&
+        conflictLow.balance === 150 &&
+        conflictLow.txCount === 1 &&
+        !conflictHigh.res.success &&
+        conflictHigh.res.manualReviewRequired === true &&
+        !conflictHigh.res.alreadyRewarded &&
+        conflictHigh.balance === 250 &&
+        conflictHigh.txCount === 1 &&
+        conflictExact.res.success &&
+        conflictExact.res.alreadyRewarded === true &&
+        conflictExact.res.rewardAmount === 200 &&
+        conflictExact.balance === 200 &&
+        conflictExact.txCount === 1,
+      'Amount check: resolvePostCouponConflictReadOnly enforces exact canonical credit amount (blocks 150/250, replays 200) with zero duplicate credits'
+    );
+  }
+
+  // =========================================================================
   // TEST 9: MockDb consistency (offline non-connected mode)
   // =========================================================================
   {
@@ -1880,6 +2176,82 @@ async function run(): Promise<void> {
         couponsBeforeOrphan === 1 &&
         couponsAfterOrphan === 1,
       'MockDb blocks referral completion and flags manualReviewRequired when orphan referral reward coupon exists'
+    );
+
+    // MockDb exact canonical wallet credit amount validation (exact replays, lower/higher flag manualReviewRequired)
+    const runMockAmountCase = async (
+      suffix: string,
+      rewardAmount: number | undefined,
+      creditedAmount: number
+    ) => {
+      const mReferee = `mock-amt-ref-${suffix}-${Date.now()}`;
+      MockDb.addUser({
+        _id: mReferee,
+        name: `Mock Amt ${suffix}`,
+        email: `mock-amt-${suffix}@oxshoes.pk`,
+        role: UserRole.CUSTOMER,
+        isActive: true,
+        isDeleted: false,
+      });
+      const mOrder = MockDb.createOrder({
+        orderNumber: `OX-MOCK-AMT-${suffix}-${Date.now()}`,
+        userId: mReferee,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5100,
+        orderItems: [],
+      });
+      const mRef = MockDb.addReferral({
+        referrerId: mockReferrerId,
+        refereeId: mReferee,
+        orderId: mOrder._id.toString(),
+        referredEmail: `mock-amt-${suffix}@oxshoes.pk`,
+        code: 'MOCK200',
+        rewardAmount,
+        status: ReferralStatus.APPROVED,
+      });
+      const balBefore = MockDb.getWalletBalance(mockReferrerId);
+      MockDb.adjustWallet(
+        mockReferrerId,
+        creditedAmount,
+        'credit',
+        `Mock amount test ${suffix}`,
+        `REF-${mRef._id}`
+      );
+      const balSeeded = MockDb.getWalletBalance(mockReferrerId);
+      const txCountBefore = MockDb.getWalletTransactions(mockReferrerId).filter(
+        (t) => t.referenceId === `REF-${mRef._id}`
+      ).length;
+      const res = await completeReferralInternal(mReferee, mOrder._id.toString());
+      const txCountAfter = MockDb.getWalletTransactions(mockReferrerId).filter(
+        (t) => t.referenceId === `REF-${mRef._id}`
+      ).length;
+      const balAfter = MockDb.getWalletBalance(mockReferrerId);
+      void balBefore;
+      return { res, balSeeded, balAfter, txCountBefore, txCountAfter };
+    };
+
+    const mExact = await runMockAmountCase('exact', undefined, 200);
+    const mLow = await runMockAmountCase('low', 200, 150);
+    const mHigh = await runMockAmountCase('high', 200, 250);
+    assert(
+      mExact.res.success &&
+        mExact.res.alreadyRewarded === true &&
+        mExact.res.rewardAmount === 200 &&
+        mExact.balSeeded === mExact.balAfter &&
+        mExact.txCountBefore === 1 &&
+        mExact.txCountAfter === 1 &&
+        !mLow.res.success &&
+        mLow.res.manualReviewRequired === true &&
+        !mLow.res.alreadyRewarded &&
+        mLow.balSeeded === mLow.balAfter &&
+        mLow.txCountAfter === 1 &&
+        !mHigh.res.success &&
+        mHigh.res.manualReviewRequired === true &&
+        !mHigh.res.alreadyRewarded &&
+        mHigh.balSeeded === mHigh.balAfter &&
+        mHigh.txCountAfter === 1,
+      'MockDb enforces exact canonical credit amount (default 200 replays, 150/250 flag manualReviewRequired) with zero duplicate credits'
     );
 
     activeSessionUser = null;

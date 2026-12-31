@@ -3175,11 +3175,16 @@ async function run(): Promise<void> {
 
         let refAggCall = 0;
         const refAggs = opts.refAggs ?? [[], [], [], [], []];
-        Referral.aggregate = (async () => refAggs[refAggCall++] ?? []) as unknown as typeof Referral.aggregate;
+        const capturedRefPipelines: unknown[] = [];
+        Referral.aggregate = (async (pipeline: unknown) => {
+          capturedRefPipelines.push(pipeline);
+          return refAggs[refAggCall++] ?? [];
+        }) as unknown as typeof Referral.aggregate;
 
         let couponAggCall = 0;
         const couponAggs = opts.couponAggs ?? [[], []];
         Coupon.aggregate = (async () => couponAggs[couponAggCall++] ?? []) as unknown as typeof Coupon.aggregate;
+        return capturedRefPipelines;
       };
 
       // 1. Legacy 'Completed' status count > 0
@@ -3210,14 +3215,19 @@ async function run(): Promise<void> {
         }
       );
 
-      // 4. Missing canonical wallet ledger on approved referral fails closed
-      setStubs({
+      // 4. Missing canonical wallet ledger (or amount mismatch) on approved referral fails closed
+      const refPipelines = setStubs({
         refAggs: [[], [], [], [], [{ _id: new Types.ObjectId() }]],
       });
       await assert.rejects(
         () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', true),
-        /missing canonical completed wallet credit/i
+        /missing canonical completed wallet credit with exact expected reward amount/i
       );
+      const ledgerPipelineJson = JSON.stringify(refPipelines[4] ?? []);
+      assert.ok(ledgerPipelineJson.includes('_expectedRewardAmount'));
+      assert.ok(ledgerPipelineJson.includes('"$amount","$$expAmt"'));
+      assert.ok(ledgerPipelineJson.includes('"$isNumber":"$amount"'));
+      assert.ok(ledgerPipelineJson.includes('"then":200'));
 
       // 5. Orphan referral reward coupon fails closed without touching records
       setStubs({

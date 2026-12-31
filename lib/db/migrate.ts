@@ -1760,12 +1760,37 @@ async function executeStep011(dryRun: boolean): Promise<void> {
         {
           $addFields: {
             _expectedRefId: { $concat: ['REF-', { $toString: '$_id' }] },
+            _expectedRewardAmount: {
+              $switch: {
+                branches: [
+                  {
+                    case: { $in: [{ $ifNull: ['$rewardAmount', null] }, [null, 0]] },
+                    then: 200,
+                  },
+                  {
+                    case: {
+                      $and: [
+                        { $isNumber: '$rewardAmount' },
+                        { $gt: ['$rewardAmount', 0] },
+                        { $ne: ['$rewardAmount', Infinity] },
+                      ],
+                    },
+                    then: '$rewardAmount',
+                  },
+                ],
+                default: null,
+              },
+            },
           },
         },
         {
           $lookup: {
             from: walletCollectionName,
-            let: { rId: '$referrerId', expRef: '$_expectedRefId' },
+            let: {
+              rId: '$referrerId',
+              expRef: '$_expectedRefId',
+              expAmt: '$_expectedRewardAmount',
+            },
             pipeline: [
               {
                 $match: {
@@ -1775,6 +1800,9 @@ async function executeStep011(dryRun: boolean): Promise<void> {
                       { $eq: ['$referenceId', '$$expRef'] },
                       { $eq: ['$type', 'credit'] },
                       { $eq: ['$status', TransactionStatus.COMPLETED] },
+                      { $isNumber: '$$expAmt' },
+                      { $isNumber: '$amount' },
+                      { $eq: ['$amount', '$$expAmt'] },
                     ],
                   },
                 },
@@ -1857,7 +1885,7 @@ async function executeStep011(dryRun: boolean): Promise<void> {
   }
   if (missingCanonicalLedgerDocs.length > 0) {
     throw new Error(
-      `[011] Preflight reconciliation gate failed on ${referralsCollectionName}: found ${missingCanonicalLedgerDocs.length}+ approved referral(s) missing canonical completed wallet credit (sample referralId=${formatSafeObjectIdForLog(missingCanonicalLedgerDocs[0]?._id)}). Reconcile ambiguous reward records manually before creating unique indexes; no documents were modified.`
+      `[011] Preflight reconciliation gate failed on ${referralsCollectionName}: found ${missingCanonicalLedgerDocs.length}+ approved referral(s) missing canonical completed wallet credit with exact expected reward amount (sample referralId=${formatSafeObjectIdForLog(missingCanonicalLedgerDocs[0]?._id)}). Reconcile ambiguous reward records manually before creating unique indexes; no documents were modified.`
     );
   }
   if (duplicateRewardCouponGroups.length > 0) {

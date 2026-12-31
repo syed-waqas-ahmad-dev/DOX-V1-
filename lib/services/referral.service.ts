@@ -157,6 +157,33 @@ function classifyReferralDuplicateKeyError(error: unknown): ReferralDuplicateKey
   return 'other_duplicate';
 }
 
+const DEFAULT_REFERRAL_REWARD_AMOUNT = 200;
+
+function resolveExpectedReferralRewardAmount(rawRewardAmount: unknown): number | null {
+  if (rawRewardAmount === undefined || rawRewardAmount === null || rawRewardAmount === 0) {
+    return DEFAULT_REFERRAL_REWARD_AMOUNT;
+  }
+  if (
+    typeof rawRewardAmount !== 'number' ||
+    !Number.isFinite(rawRewardAmount) ||
+    rawRewardAmount < 0
+  ) {
+    return null;
+  }
+  return rawRewardAmount;
+}
+
+function doesCanonicalCreditAmountMatch(
+  ledgerAmount: unknown,
+  expectedAmount: number
+): boolean {
+  return (
+    typeof ledgerAmount === 'number' &&
+    Number.isFinite(ledgerAmount) &&
+    ledgerAmount === expectedAmount
+  );
+}
+
 function buildCanonicalReferralReferenceId(referralId: string): string {
   return `REF-${referralId}`;
 }
@@ -293,6 +320,33 @@ function completeReferralMockDb(
       };
     }
 
+    const expectedRewardAmount = resolveExpectedReferralRewardAmount(existingApproved.rewardAmount);
+    if (
+      expectedRewardAmount === null ||
+      !doesCanonicalCreditAmountMatch(ledgerCredit.amount, expectedRewardAmount)
+    ) {
+      console.warn(
+        '[Referral Service] Manual review required (MockDb): canonical wallet credit amount mismatch',
+        {
+          referralId: approvedRefId,
+          referrerId: approvedReferrerId,
+          refereeId: cleanUserId,
+          orderId: cleanOrderId,
+          expectedReferenceId: canonicalRefId,
+          expectedAmount: expectedRewardAmount,
+          actualAmount: ledgerCredit.amount,
+        }
+      );
+      return {
+        success: false,
+        rewardAmount: 0,
+        referrerId: approvedReferrerId,
+        manualReviewRequired: true,
+        reason:
+          'Canonical wallet ledger credit amount does not match expected referral reward amount; manual review required.',
+      };
+    }
+
     if (existingApproved.orderId && String(existingApproved.orderId) === cleanOrderId) {
       const existingCoupon = MockDb.getAllCoupons().find(
         (c) =>
@@ -302,7 +356,7 @@ function completeReferralMockDb(
       );
       return {
         success: true,
-        rewardAmount: existingApproved.rewardAmount || 200,
+        rewardAmount: expectedRewardAmount,
         referrerId: approvedReferrerId,
         couponCode: existingCoupon?.code,
         alreadyRewarded: true,
@@ -718,6 +772,35 @@ export async function completeReferralInternal(
               };
             }
 
+            const expectedRewardAmount = resolveExpectedReferralRewardAmount(
+              existingApproved.rewardAmount
+            );
+            if (
+              expectedRewardAmount === null ||
+              !doesCanonicalCreditAmountMatch(ledgerCredit.amount, expectedRewardAmount)
+            ) {
+              console.warn(
+                '[Referral Service] Manual review required: canonical wallet credit amount mismatch',
+                {
+                  referralId: approvedReferralId,
+                  referrerId: approvedReferrerId,
+                  refereeId: referee._id.toString(),
+                  orderId: cleanOrderId,
+                  expectedReferenceId: canonicalRefId,
+                  expectedAmount: expectedRewardAmount,
+                  actualAmount: ledgerCredit.amount,
+                }
+              );
+              return {
+                success: false,
+                rewardAmount: 0,
+                referrerId: approvedReferrerId,
+                manualReviewRequired: true,
+                reason:
+                  'Canonical wallet ledger credit amount does not match expected referral reward amount; manual review required.',
+              };
+            }
+
             if (
               existingApproved.orderId &&
               existingApproved.orderId.toString() === order._id.toString()
@@ -732,7 +815,7 @@ export async function completeReferralInternal(
                 .lean();
               return {
                 success: true,
-                rewardAmount: existingApproved.rewardAmount || 200,
+                rewardAmount: expectedRewardAmount,
                 referrerId: approvedReferrerId,
                 couponCode: existingCoupons?.[0]?.code,
                 alreadyRewarded: true,
@@ -1126,6 +1209,35 @@ export async function completeReferralInternal(
           };
         }
 
+        const expectedRewardAmount = resolveExpectedReferralRewardAmount(
+          existingApproved.rewardAmount
+        );
+        if (
+          expectedRewardAmount === null ||
+          !doesCanonicalCreditAmountMatch(ledgerCredit.amount, expectedRewardAmount)
+        ) {
+          console.warn(
+            '[Referral Service] Manual review required: coupon conflict with canonical wallet credit amount mismatch',
+            {
+              referralId: approvedReferralId,
+              referrerId: approvedReferrerId,
+              refereeId: refereeDoc._id.toString(),
+              orderId: cleanOrderId,
+              expectedReferenceId: canonicalRefId,
+              expectedAmount: expectedRewardAmount,
+              actualAmount: ledgerCredit.amount,
+            }
+          );
+          return {
+            success: false,
+            rewardAmount: 0,
+            referrerId: approvedReferrerId,
+            manualReviewRequired: true,
+            reason:
+              'Referral reward coupon conflict with canonical wallet ledger credit amount mismatch; manual review required.',
+          };
+        }
+
         if (
           existingApproved.orderId &&
           existingApproved.orderId.toString() === cleanOrderId
@@ -1139,7 +1251,7 @@ export async function completeReferralInternal(
             .lean();
           return {
             success: true,
-            rewardAmount: existingApproved.rewardAmount || 200,
+            rewardAmount: expectedRewardAmount,
             referrerId: approvedReferrerId,
             couponCode: existingCoupons?.[0]?.code,
             alreadyRewarded: true,

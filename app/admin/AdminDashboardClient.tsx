@@ -25,6 +25,7 @@ import { ADMIN_PERMISSIONS } from '@/lib/admin/permissions';
 import { getAdminMetrics } from '@/actions/dashboard.actions';
 import { type AdminDashboardMetrics } from '@/types';
 import { getAllOrders, updateOrderStatus, getOrderById } from '@/actions/order.actions';
+import { getSelectableOrderStatuses, isTerminalOrderStatus } from '@/lib/delivery-lifecycle';
 import {
   getAllAdminProducts,
   createProduct,
@@ -1762,14 +1763,20 @@ export default function AdminDashboardClient({
                               <td className="py-3.5 px-3">
                                 <select
                                   value={ord.status}
+                                  disabled={isTerminalOrderStatus(ord.status)}
                                   onChange={(e) => handleUpdateStatus(ord._id.toString(), e.target.value as OrderStatus)}
-                                  className="bg-neutral-800 border border-neutral-700 text-neutral-200 rounded px-2.5 py-1 text-[11px] font-bold outline-none focus:border-amber-500"
+                                  title={
+                                    isTerminalOrderStatus(ord.status)
+                                      ? 'Final order status cannot be changed'
+                                      : 'Update order status'
+                                  }
+                                  className="bg-neutral-800 border border-neutral-700 text-neutral-200 rounded px-2.5 py-1 text-[11px] font-bold outline-none focus:border-amber-500 disabled:opacity-60 disabled:cursor-not-allowed"
                                 >
-                                  <option value={OrderStatus.CONFIRMED}>CONFIRMED</option>
-                                  <option value={OrderStatus.PROCESSING}>PROCESSING</option>
-                                  <option value={OrderStatus.SHIPPED}>SHIPPED (TCS)</option>
-                                  <option value={OrderStatus.DELIVERED}>DELIVERED</option>
-                                  <option value={OrderStatus.CANCELLED}>CANCELLED</option>
+                                  {getSelectableOrderStatuses(ord.status).map((statusOption) => (
+                                    <option key={statusOption} value={statusOption}>
+                                      {statusOption === OrderStatus.SHIPPED ? 'SHIPPED (TCS)' : statusOption}
+                                    </option>
+                                  ))}
                                 </select>
                               </td>
                               <td className="py-3.5 px-3">

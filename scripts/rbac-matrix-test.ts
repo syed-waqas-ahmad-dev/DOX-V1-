@@ -831,6 +831,7 @@ async function runMatrix() {
   const origOrderFind = Order.find;
   const origOrderCount = Order.countDocuments;
   const origOrderUpdate = Order.findByIdAndUpdate;
+  const origOrderFindOneAndUpdate = Order.findOneAndUpdate;
   const origCouponFind = Coupon.find;
   const origCouponFindById = Coupon.findById;
   const origCouponCreate = Coupon.create;
@@ -1154,6 +1155,9 @@ async function runMatrix() {
     (Order as unknown as Record<string, unknown>).countDocuments = async () => 2;
     (Order as unknown as Record<string, unknown>).findByIdAndUpdate = (id: string) =>
       makeChainQuery(String(id) === IDS.orderId ? { ...mockOrderObj } : null);
+    (Order as unknown as Record<string, unknown>).findOneAndUpdate = (
+      filter: Record<string, unknown> = {}
+    ) => makeChainQuery(String(filter._id) === IDS.orderId ? { ...mockOrderObj } : null);
 
     (Coupon as unknown as Record<string, unknown>).find = () => makeChainQuery([]);
     (Coupon as unknown as Record<string, unknown>).findById = (id: string) =>
@@ -4710,6 +4714,7 @@ async function runMatrix() {
     (Order as unknown as Record<string, unknown>).find = origOrderFind;
     (Order as unknown as Record<string, unknown>).countDocuments = origOrderCount;
     (Order as unknown as Record<string, unknown>).findByIdAndUpdate = origOrderUpdate;
+    (Order as unknown as Record<string, unknown>).findOneAndUpdate = origOrderFindOneAndUpdate;
     (Coupon as unknown as Record<string, unknown>).find = origCouponFind;
     (Coupon as unknown as Record<string, unknown>).findById = origCouponFindById;
     (Coupon as unknown as Record<string, unknown>).create = origCouponCreate;

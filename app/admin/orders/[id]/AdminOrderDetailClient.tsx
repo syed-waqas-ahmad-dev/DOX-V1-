@@ -15,6 +15,7 @@ import { OrderStatus, PaymentStatus, type IOrder } from '@/types';
 import { formatPKR } from '@/lib/formatters/currency';
 import { formatDate } from '@/lib/formatters/date';
 import { generateCustomerWhatsAppUrl } from '@/lib/whatsapp';
+import { getSelectableOrderStatuses, isTerminalOrderStatus } from '@/lib/delivery-lifecycle';
 import { Logo } from '@/components/layout/Logo';
 import {
   ArrowLeft,
@@ -45,6 +46,7 @@ export default function AdminOrderDetailPage({
   const [loading, setLoading] = useState<boolean>(true);
   const [updating, setUpdating] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   const fetchOrder = async () => {
     setLoading(true);
@@ -75,11 +77,15 @@ export default function AdminOrderDetailPage({
   const handleStatusChange = async (newStatus: OrderStatus) => {
     if (!order) return;
     setUpdating(true);
+    setStatusMessage(null);
+    setStatusError(null);
     const res = await updateOrderStatus(order._id.toString(), { status: newStatus });
     if (res.success && res.data) {
       setOrder(res.data);
       setStatusMessage(`Order status updated to ${newStatus}! In-app notification automatically created.`);
       setTimeout(() => setStatusMessage(null), 4000);
+    } else {
+      setStatusError(!res.success ? res.error || 'Failed to update order status.' : 'Failed to update order status.');
     }
     setUpdating(false);
   };
@@ -276,6 +282,12 @@ export default function AdminOrderDetailPage({
           </div>
         )}
 
+        {statusError && (
+          <div className="p-4 rounded-2xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs flex items-center gap-2">
+            <span>{statusError}</span>
+          </div>
+        )}
+
         {/* 2-Column Info Grid */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {/* Customer & Address Card */}
@@ -343,18 +355,20 @@ export default function AdminOrderDetailPage({
                 <label className="text-neutral-400 font-bold block">Current Status:</label>
                 <select
                   value={order.status}
-                  disabled={updating}
+                  disabled={updating || isTerminalOrderStatus(order.status)}
                   onChange={(e) => handleStatusChange(e.target.value as OrderStatus)}
-                  className="w-full px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs font-bold text-white focus:outline-none focus:border-amber-500"
+                  className="w-full px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs font-bold text-white focus:outline-none focus:border-amber-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  <option value={OrderStatus.CONFIRMED}>CONFIRMED</option>
-                  <option value={OrderStatus.PROCESSING}>PROCESSING</option>
-                  <option value={OrderStatus.SHIPPED}>SHIPPED (TCS Express)</option>
-                  <option value={OrderStatus.DELIVERED}>DELIVERED</option>
-                  <option value={OrderStatus.CANCELLED}>CANCELLED</option>
+                  {getSelectableOrderStatuses(order.status).map((statusOption) => (
+                    <option key={statusOption} value={statusOption}>
+                      {statusOption === OrderStatus.SHIPPED ? 'SHIPPED (TCS Express)' : statusOption}
+                    </option>
+                  ))}
                 </select>
                 <span className="text-[10px] text-neutral-500">
-                  Changing to Shipped/Delivered auto-creates customer in-app notification.
+                  {isTerminalOrderStatus(order.status)
+                    ? 'This order is in a final status and cannot be changed.'
+                    : 'Changing to Shipped auto-creates customer in-app notification. Mark Delivered via the rider delivery workflow.'}
                 </span>
               </div>
 

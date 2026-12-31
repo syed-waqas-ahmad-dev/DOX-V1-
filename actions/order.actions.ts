@@ -58,6 +58,7 @@ import {
   verifyGuestOrderToken,
 } from '@/lib/guest-order-token';
 import { matchesIdempotencyRequestIntent, type IdempotencyRequestIntent } from '@/lib/order-idempotency';
+import { canTransitionOrderStatus } from '@/lib/delivery-lifecycle';
 
 const ORDER_RATE_LIMIT_IP_MAX = 10;
 const ORDER_RATE_LIMIT_IP_WINDOW_MS = 900000;
@@ -1858,6 +1859,48 @@ export async function unarchiveOrder(orderId: string): Promise<ActionResult<IOrd
   }
 }
 
+function getInvalidStatusTransitionMessage(
+  currentStatus: OrderStatus | string,
+  targetStatus: OrderStatus | string,
+  isCancelOrReturn: boolean
+): string {
+  if (currentStatus === OrderStatus.DELIVERED) {
+    return isCancelOrReturn
+      ? 'Delivered orders cannot be cancelled or returned via status update.'
+      : 'Delivered orders cannot be changed to another status via status update.';
+  }
+  if (currentStatus === OrderStatus.CANCELLED) {
+    return 'Cancelled orders cannot be changed to another status via status update.';
+  }
+  if (currentStatus === OrderStatus.RETURNED) {
+    return 'Returned orders cannot be changed to another status via status update.';
+  }
+  return `Order status cannot transition from ${currentStatus} to ${targetStatus}.`;
+}
+
+function buildOrderCasFilter(
+  orderId: string,
+  existingOrderDoc: {
+    status: OrderStatus | string;
+    paymentStatus?: PaymentStatus | string;
+    version?: number | null;
+  }
+): Record<string, unknown> {
+  const filter: Record<string, unknown> = {
+    _id: orderId,
+    status: existingOrderDoc.status,
+  };
+  if (existingOrderDoc.paymentStatus !== undefined) {
+    filter.paymentStatus = existingOrderDoc.paymentStatus;
+  }
+  if (typeof existingOrderDoc.version === 'number') {
+    filter.version = existingOrderDoc.version;
+  } else {
+    filter.$or = [{ version: { $exists: false } }, { version: null }, { version: 0 }];
+  }
+  return filter;
+}
+
 const updateOrderStatusInputSchema = z
   .object({
     status: z.nativeEnum(OrderStatus).optional(),
@@ -1952,11 +1995,13 @@ export async function updateOrderStatus(
         cleanUpdates.status === OrderStatus.CANCELLED || cleanUpdates.status === OrderStatus.RETURNED;
       const existingMock = MockDb.getOrderById(orderId);
       if (!existingMock) return errorResponse('Order not found.');
-      if (isCancelOrReturn && existingMock.status === OrderStatus.DELIVERED) {
-        return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
-      }
-      if (cleanUpdates.status !== undefined && existingMock.status === OrderStatus.DELIVERED) {
-        return errorResponse('Delivered orders cannot be changed to another status via status update.');
+      if (
+        cleanUpdates.status !== undefined &&
+        !canTransitionOrderStatus(existingMock.status, cleanUpdates.status)
+      ) {
+        return errorResponse(
+          getInvalidStatusTransitionMessage(existingMock.status, cleanUpdates.status, isCancelOrReturn)
+        );
       }
       if (
         cleanUpdates.paymentStatus !== undefined &&
@@ -1968,7 +2013,7 @@ export async function updateOrderStatus(
       }
 
       const updated = MockDb.updateOrderStatus(orderId, cleanUpdates);
-      if (!updated) return errorResponse('Order not found.');
+      if (!updated) return errorResponse('Order status update could not be applied.');
       if (isCancelOrReturn) {
         const endReason =
           cleanUpdates.status === OrderStatus.RETURNED
@@ -1992,166 +2037,177 @@ export async function updateOrderStatus(
         throw new Error('Active MongoDB transaction session is required for order status updates.');
       }
 
-      // Idempotent Restocking: only restock if not already restocked
+      // Always read current order inside the transaction so every update uses CAS + version increment
       let restockedOrderDoc: unknown = null;
       const isCancelOrReturn =
         cleanUpdates.status === OrderStatus.CANCELLED || cleanUpdates.status === OrderStatus.RETURNED;
 
-      if (isCancelOrReturn || cleanUpdates.status !== undefined || cleanUpdates.paymentStatus !== undefined) {
-        const existingOrderDoc = await Order.findById(orderId).session(dbSession).lean();
-        if (!existingOrderDoc) {
-          return errorResponse('Order not found.');
-        }
-        if (isCancelOrReturn && existingOrderDoc.status === OrderStatus.DELIVERED) {
-          return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
-        }
-        if (
-          !isCancelOrReturn &&
-          cleanUpdates.status !== undefined &&
-          existingOrderDoc.status === OrderStatus.DELIVERED
-        ) {
-          return errorResponse('Delivered orders cannot be changed to another status via status update.');
-        }
-        if (
-          cleanUpdates.paymentStatus !== undefined &&
-          String(existingOrderDoc.paymentStatus || '').toLowerCase() === PaymentStatus.PAID.toLowerCase() &&
-          (cleanUpdates.paymentStatus === PaymentStatus.PENDING ||
-            cleanUpdates.paymentStatus === PaymentStatus.FAILED)
-        ) {
-          return errorResponse('Paid order payment status cannot be reverted via status update.');
-        }
+      const existingOrderDoc = await Order.findById(orderId).session(dbSession).lean();
+      if (!existingOrderDoc) {
+        return errorResponse('Order not found.');
+      }
+      if (
+        cleanUpdates.status !== undefined &&
+        !canTransitionOrderStatus(existingOrderDoc.status, cleanUpdates.status)
+      ) {
+        return errorResponse(
+          getInvalidStatusTransitionMessage(existingOrderDoc.status, cleanUpdates.status, isCancelOrReturn)
+        );
+      }
+      if (
+        cleanUpdates.paymentStatus !== undefined &&
+        String(existingOrderDoc.paymentStatus || '').toLowerCase() === PaymentStatus.PAID.toLowerCase() &&
+        (cleanUpdates.paymentStatus === PaymentStatus.PENDING ||
+          cleanUpdates.paymentStatus === PaymentStatus.FAILED)
+      ) {
+        return errorResponse('Paid order payment status cannot be reverted via status update.');
+      }
 
-        if (isCancelOrReturn) {
-          const orderDoc = existingOrderDoc;
-          if (!orderDoc.isRestocked && Array.isArray(orderDoc.orderItems)) {
-            // Phase 1: Pre-validate variant identity for all order items using normalized resolver
-            const itemsToRestock: Array<{
-              productId: string;
-              quantity: number;
-              variantId?: Types.ObjectId | string;
-              sku: string;
-              isSimpleProduct: boolean;
-            }> = [];
+      const casFilter = buildOrderCasFilter(orderId, existingOrderDoc);
 
-            for (const item of orderDoc.orderItems) {
-              const product = await Product.findById(item.productId).session(dbSession).lean();
-              if (!product) {
-                throw new Error(`Product not found for ID: ${item.productId}`);
-              }
+      if (isCancelOrReturn) {
+        const orderDoc = existingOrderDoc;
+        if (!orderDoc.isRestocked && Array.isArray(orderDoc.orderItems)) {
+          // Phase 1: Pre-validate variant identity for all order items using normalized resolver
+          const itemsToRestock: Array<{
+            productId: string;
+            quantity: number;
+            variantId?: Types.ObjectId | string;
+            sku: string;
+            isSimpleProduct: boolean;
+          }> = [];
 
-              const { resolved, error } = resolveOrderProductVariant(
-                {
-                  name: product.name,
-                  sku: product.sku,
-                  stock: product.stock,
-                  variants: product.variants as unknown as VariantCandidate[],
-                },
-                {
-                  sku: item.sku,
-                  size: item.size,
-                  color: item.color,
-                },
-                'restock'
-              );
-
-              if (error || !resolved) {
-                throw new AppError(error || `Cannot identify variant for product "${product.name}".`);
-              }
-
-              itemsToRestock.push({
-                productId: item.productId.toString(),
-                quantity: item.quantity,
-                variantId: resolved.variantId,
-                sku: resolved.sku,
-                isSimpleProduct: resolved.isSimpleProduct,
-              });
+          for (const item of orderDoc.orderItems) {
+            const product = await Product.findById(item.productId).session(dbSession).lean();
+            if (!product) {
+              throw new Error(`Product not found for ID: ${item.productId}`);
             }
 
-            // Phase 2: Atomically claim isRestocked flag BEFORE incrementing stock to prevent double-restocking
-            restockedOrderDoc = await Order.findOneAndUpdate(
-              { _id: orderId, isRestocked: { $ne: true }, status: { $ne: OrderStatus.DELIVERED } },
-              { $set: { ...cleanUpdates, isRestocked: true, restockedAt: new Date() } },
-              { session: dbSession, returnDocument: 'after' }
-            ).lean();
+            const { resolved, error } = resolveOrderProductVariant(
+              {
+                name: product.name,
+                sku: product.sku,
+                stock: product.stock,
+                variants: product.variants as unknown as VariantCandidate[],
+              },
+              {
+                sku: item.sku,
+                size: item.size,
+                color: item.color,
+              },
+              'restock'
+            );
 
-            if (restockedOrderDoc) {
-              // Phase 3: Atomically increment variant stock and recalculate parent aggregate stock in one write
-              for (const target of itemsToRestock) {
-                if (target.isSimpleProduct) {
-                  const updatedSimple = await Product.findByIdAndUpdate(
-                    target.productId,
-                    { $inc: { stock: target.quantity } },
-                    { session: dbSession, returnDocument: 'after' }
-                  );
-                  if (!updatedSimple) {
-                    throw new Error(`Failed to restock simple product ${target.productId}.`);
-                  }
-                } else {
-                  const restoredProd = await applyAtomicVariantStockDelta({
-                    productId: target.productId,
-                    variantId: target.variantId,
-                    sku: target.sku,
-                    delta: target.quantity,
-                    session: dbSession,
-                  });
-                  if (!restoredProd) {
-                    throw new Error(`Failed to restock variant (SKU: ${target.sku}) for product ${target.productId}.`);
-                  }
+            if (error || !resolved) {
+              throw new AppError(error || `Cannot identify variant for product "${product.name}".`);
+            }
+
+            itemsToRestock.push({
+              productId: item.productId.toString(),
+              quantity: item.quantity,
+              variantId: resolved.variantId,
+              sku: resolved.sku,
+              isSimpleProduct: resolved.isSimpleProduct,
+            });
+          }
+
+          // Phase 2: Atomically claim isRestocked flag BEFORE incrementing stock to prevent double-restocking
+          restockedOrderDoc = await Order.findOneAndUpdate(
+            { ...casFilter, isRestocked: { $ne: true } },
+            {
+              $set: { ...cleanUpdates, isRestocked: true, restockedAt: new Date() },
+              $inc: { version: 1 },
+            },
+            { session: dbSession, returnDocument: 'after' }
+          ).lean();
+
+          if (restockedOrderDoc) {
+            // Phase 3: Atomically increment variant stock and recalculate parent aggregate stock in one write
+            for (const target of itemsToRestock) {
+              if (target.isSimpleProduct) {
+                const updatedSimple = await Product.findByIdAndUpdate(
+                  target.productId,
+                  { $inc: { stock: target.quantity } },
+                  { session: dbSession, returnDocument: 'after' }
+                );
+                if (!updatedSimple) {
+                  throw new Error(`Failed to restock simple product ${target.productId}.`);
+                }
+              } else {
+                const restoredProd = await applyAtomicVariantStockDelta({
+                  productId: target.productId,
+                  variantId: target.variantId,
+                  sku: target.sku,
+                  delta: target.quantity,
+                  session: dbSession,
+                });
+                if (!restoredProd) {
+                  throw new Error(`Failed to restock variant (SKU: ${target.sku}) for product ${target.productId}.`);
                 }
               }
             }
           }
+        }
 
-          // If already restocked previously, still update status/metadata if needed (unless concurrently delivered)
-          if (!restockedOrderDoc) {
-            restockedOrderDoc = await Order.findOneAndUpdate(
-              { _id: orderId, status: { $ne: OrderStatus.DELIVERED } },
-              { $set: { ...cleanUpdates, isRestocked: true, restockedAt: orderDoc.restockedAt || new Date() } },
-              { session: dbSession, returnDocument: 'after' }
-            ).lean();
-          }
-
-          if (!restockedOrderDoc) {
-            return errorResponse('Delivered orders cannot be cancelled or returned via status update.');
-          }
-
-          // Phase 4: Cancel referral with session propagation & actor attribution
-          await cancelReferralInternal(orderId, dbSession, auth.userId || undefined);
-
-          // Phase 5 (B-01 / Q16d): Soft-close any active DeliveryAssignment inside the same transaction
-          // while preserving its operational status.
-          const assignmentEndReason =
-            cleanUpdates.status === OrderStatus.RETURNED
-              ? DeliveryAssignmentEndReason.ORDER_RETURNED
-              : DeliveryAssignmentEndReason.ORDER_CANCELLED;
-          await DeliveryAssignment.updateMany(
+        // If already restocked previously, still update status/metadata if state & version match
+        if (!restockedOrderDoc) {
+          restockedOrderDoc = await Order.findOneAndUpdate(
+            casFilter,
             {
-              orderId: new Types.ObjectId(orderId),
-              isActive: { $ne: false },
+              $set: { ...cleanUpdates, isRestocked: true, restockedAt: orderDoc.restockedAt || new Date() },
+              $inc: { version: 1 },
             },
-            {
-              $set: {
-                isActive: false,
-                endedAt: new Date(),
-                endedBy: auth.userId || 'system',
-                endReason: assignmentEndReason,
-              },
-            },
-            { session: dbSession }
+            { session: dbSession, returnDocument: 'after' }
+          ).lean();
+        }
+
+        if (!restockedOrderDoc) {
+          return errorResponse(
+            'Order was updated concurrently by another operation. Please refresh and try again.'
           );
         }
+
+        // Phase 4: Cancel referral with session propagation & actor attribution
+        await cancelReferralInternal(orderId, dbSession, auth.userId || undefined);
+
+        // Phase 5 (B-01 / Q16d): Soft-close any active DeliveryAssignment inside the same transaction
+        // while preserving its operational status.
+        const assignmentEndReason =
+          cleanUpdates.status === OrderStatus.RETURNED
+            ? DeliveryAssignmentEndReason.ORDER_RETURNED
+            : DeliveryAssignmentEndReason.ORDER_CANCELLED;
+        await DeliveryAssignment.updateMany(
+          {
+            orderId: new Types.ObjectId(orderId),
+            isActive: { $ne: false },
+          },
+          {
+            $set: {
+              isActive: false,
+              endedAt: new Date(),
+              endedBy: auth.userId || 'system',
+              endReason: assignmentEndReason,
+            },
+          },
+          { session: dbSession }
+        );
       }
 
       const updated =
         restockedOrderDoc ||
-        (await Order.findByIdAndUpdate(
-          orderId,
-          { $set: cleanUpdates },
+        (await Order.findOneAndUpdate(
+          casFilter,
+          {
+            $set: cleanUpdates,
+            $inc: { version: 1 },
+          },
           { session: dbSession, returnDocument: 'after' }
         ).lean());
 
       if (!updated) {
-        return errorResponse('Order not found.');
+        return errorResponse(
+          'Order was updated concurrently by another operation. Please refresh and try again.'
+        );
       }
 
       return successResponse(JSON.parse(JSON.stringify(updated)) as IOrder);

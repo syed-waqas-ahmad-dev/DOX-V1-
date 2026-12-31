@@ -70,6 +70,7 @@ import {
   evaluateDeliveryCompletionCod,
   isAssignmentActive,
   isCityCompatible,
+  isTerminalOrderStatus,
 } from '@/lib/delivery-lifecycle';
 
 function isMongoDuplicateKeyError(err: unknown): boolean {
@@ -1336,6 +1337,9 @@ export async function unassignOrder(
       }
       const order = MockDb.getOrderById(assignment.orderId.toString());
       if (!order) return errorResponse('Order not found');
+      if (isTerminalOrderStatus(order.status)) {
+        return errorResponse('Cannot unassign a delivered, cancelled, or returned order.');
+      }
       if ((order.version ?? 0) !== expectedVersion) {
         return errorResponse('This was updated by someone else, please refresh');
       }
@@ -1382,6 +1386,9 @@ export async function unassignOrder(
 
         const order = await Order.findById(assignment.orderId).session(session);
         if (!order) return errorResponse('Order not found.');
+        if (isTerminalOrderStatus(order.status)) {
+          return errorResponse('Cannot unassign a delivered, cancelled, or returned order.');
+        }
         if ((order.version ?? 0) !== expectedVersion) {
           return errorResponse('This was updated by someone else, please refresh');
         }
@@ -1415,9 +1422,15 @@ export async function unassignOrder(
           riderStatus: 'pending',
         });
 
-        // Atomic version CAS restore on Order
+        // Atomic version and non-terminal status CAS restore on Order
         const restoredOrder = await Order.findOneAndUpdate(
-          { _id: order._id, version: expectedVersion },
+          {
+            _id: order._id,
+            version: expectedVersion,
+            status: {
+              $nin: [OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.RETURNED],
+            },
+          },
           restoreUpdate,
           { new: true, session }
         );
@@ -2158,7 +2171,7 @@ export async function updateRiderAssignmentStatus(
         );
         if (!hasReplacement) {
           const mockOrder = MockDb.getOrderById(assignment.orderId.toString());
-          if (mockOrder) {
+          if (mockOrder && !isTerminalOrderStatus(mockOrder.status)) {
             const restoreSpec = buildOrderSnapshotRestoreUpdate(mockOrder, assignment, {
               actorId: failureActor,
               riderStatus: 'failed',
@@ -2312,7 +2325,10 @@ export async function updateRiderAssignmentStatus(
               status: { $in: DELIVERABLE_ORDER_STATUSES },
               paymentStatus: { $in: DELIVERABLE_PAYMENT_STATUSES },
             },
-            { $set: orderSetPayload },
+            {
+              $set: orderSetPayload,
+              $inc: { version: 1 },
+            },
             { session, new: true }
           );
 
@@ -2460,11 +2476,20 @@ export async function updateRiderAssignmentStatus(
 
           if (!replacementActive) {
             const order = await Order.findById(updatedAssignment.orderId).session(session);
-            if (order) {
+            if (order && !isTerminalOrderStatus(order.status)) {
               const restoreUpdate = buildOrderSnapshotRestoreUpdate(order, updatedAssignment, {
                 riderStatus: 'failed',
               });
-              await Order.findByIdAndUpdate(order._id, restoreUpdate, { session });
+              await Order.findOneAndUpdate(
+                {
+                  _id: order._id,
+                  status: {
+                    $nin: [OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.RETURNED],
+                  },
+                },
+                restoreUpdate,
+                { session }
+              );
             }
           }
 

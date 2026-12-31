@@ -1181,6 +1181,14 @@ export const MockDb = {
     if (idx === -1) return null;
 
     const currentOrder = mockStore.orders[idx] as unknown as IOrder;
+    const isTerminalStatus =
+      currentOrder.status === OrderStatus.DELIVERED ||
+      currentOrder.status === OrderStatus.CANCELLED ||
+      currentOrder.status === OrderStatus.RETURNED;
+    if (updates.status !== undefined && isTerminalStatus && updates.status !== currentOrder.status) {
+      return null;
+    }
+
     const isCancelOrReturn =
       updates.status === OrderStatus.CANCELLED || updates.status === OrderStatus.RETURNED;
 
@@ -1224,10 +1232,14 @@ export const MockDb = {
       extraRestockFields = { isRestocked: true, restockedAt: new Date().toISOString() };
     }
 
+    const nextVersion =
+      typeof updates.version === 'number' ? updates.version : (currentOrder.version ?? 0) + 1;
+
     mockStore.orders[idx] = {
       ...mockStore.orders[idx],
       ...updates,
       ...extraRestockFields,
+      version: nextVersion,
       updatedAt: new Date().toISOString(),
     };
     return mockStore.orders[idx] as unknown as IOrder;

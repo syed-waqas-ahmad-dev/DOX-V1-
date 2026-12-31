@@ -43,10 +43,13 @@ import {
   buildOrderSnapshotRestoreUpdate,
   canAssignOrderStatus,
   canReassignAssignment,
+  canTransitionOrderStatus,
   canUnassignAssignment,
   evaluateDeliveryCompletionCod,
+  getSelectableOrderStatuses,
   isCityCompatible,
   isOrderBlockedFromDispatchQueue,
+  isTerminalOrderStatus,
 } from '../lib/delivery-lifecycle';
 import { matchesIdempotencyRequestIntent } from '../lib/order-idempotency';
 import { checkoutOrderSchema } from '../lib/validators';
@@ -4532,7 +4535,7 @@ async function run(): Promise<void> {
       const origStartSession = mongoose.startSession;
       const origUserFindById = User.findById;
       const origOrderFindById = Order.findById;
-      const origOrderFindByIdAndUpdate = Order.findByIdAndUpdate;
+      const origOrderFindOneAndUpdate = Order.findOneAndUpdate;
       const origNotifCreate = Notification.create;
 
       let dbOrder: Record<string, unknown> = {
@@ -4542,6 +4545,7 @@ async function run(): Promise<void> {
         paymentStatus: PaymentStatus.PENDING,
         isRestocked: false,
         orderItems: [],
+        version: 0,
       };
       let updateCalls = 0;
 
@@ -4585,11 +4589,25 @@ async function run(): Promise<void> {
       Order.findById = (() => ({
         session: () => ({ lean: async () => ({ ...dbOrder }) }),
       })) as unknown as typeof Order.findById;
-      Order.findByIdAndUpdate = ((_id: string, update: { $set?: Record<string, unknown> }) => {
+      Order.findOneAndUpdate = ((
+        filter: Record<string, unknown>,
+        update: { $set?: Record<string, unknown>; $inc?: { version?: number } }
+      ) => {
         updateCalls++;
+        const matches =
+          String(filter._id) === orderId.toHexString() &&
+          (filter.status === undefined || filter.status === dbOrder.status) &&
+          (filter.paymentStatus === undefined || filter.paymentStatus === dbOrder.paymentStatus) &&
+          (filter.version === undefined || filter.version === dbOrder.version);
+        if (!matches) {
+          return { lean: async () => null };
+        }
         if (update.$set) dbOrder = { ...dbOrder, ...update.$set };
+        if (update.$inc?.version) {
+          dbOrder = { ...dbOrder, version: Number(dbOrder.version ?? 0) + update.$inc.version };
+        }
         return { lean: async () => ({ ...dbOrder }) };
-      }) as unknown as typeof Order.findByIdAndUpdate;
+      }) as unknown as typeof Order.findOneAndUpdate;
       Notification.create = (async () => ({ _id: new Types.ObjectId() })) as unknown as typeof Notification.create;
 
       try {
@@ -4599,11 +4617,13 @@ async function run(): Promise<void> {
 
         const procRes = await orderActions.updateOrderStatus(orderId.toHexString(), { status: OrderStatus.PROCESSING });
         assert.equal(procRes.success, true);
+        assert.equal(dbOrder.version, 1);
         const shipRes = await orderActions.updateOrderStatus(orderId.toHexString(), {
           status: OrderStatus.SHIPPED,
           paymentStatus: PaymentStatus.PENDING,
         });
         assert.equal(shipRes.success, true);
+        assert.equal(dbOrder.version, 2);
         assert.equal(updateCalls, 2);
 
         // Delivered order cannot be reverted to PROCESSING
@@ -4616,7 +4636,7 @@ async function run(): Promise<void> {
         delete process.env.MONGODB_URI;
         User.findById = origUserFindById;
         Order.findById = origOrderFindById;
-        Order.findByIdAndUpdate = origOrderFindByIdAndUpdate;
+        Order.findOneAndUpdate = origOrderFindOneAndUpdate;
         Notification.create = origNotifCreate;
         mongoose.startSession = origStartSession;
         if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
@@ -5216,6 +5236,751 @@ async function run(): Promise<void> {
       } finally {
         harness.restore();
         mockNextAuthSession = origSession;
+      }
+    });
+
+    await test('H1: updateOrderStatus & MockDb block terminal-state resurrection and cross-transitions while preserving idempotent retries & version bumps (MockDb)', async () => {
+      const origSession = mockNextAuthSession;
+      const origGetUserById = MockDb.getUserById;
+      const saId = `${new Types.ObjectId().toHexString()}-h1sa`;
+      MockDb.getUserById = ((id: string) => {
+        if (id === saId) {
+          return {
+            _id: saId,
+            name: 'H1 Super Admin',
+            email: 'h1sa@ox.test',
+            role: UserRole.SUPER_ADMIN,
+            permissions: [],
+            isActive: true,
+            isDeleted: false,
+          };
+        }
+        return origGetUserById(id);
+      }) as unknown as typeof MockDb.getUserById;
+      mockNextAuthSession = {
+        user: { id: saId, role: UserRole.SUPER_ADMIN, name: 'H1 SA', email: 'h1sa@ox.test', isEmailVerified: true },
+      };
+
+      const activeStatuses: OrderStatus[] = [
+        OrderStatus.PENDING,
+        OrderStatus.CONFIRMED,
+        OrderStatus.PROCESSING,
+        OrderStatus.SHIPPED,
+        OrderStatus.OUT_FOR_DELIVERY,
+      ];
+
+      const makeOrder = (suffix: string, status: OrderStatus, paymentStatus: PaymentStatus = PaymentStatus.PENDING) =>
+        MockDb.createOrder({
+          orderNumber: `OX-TEST-H1-${suffix}-${Date.now()}`,
+          orderItems: [],
+          shippingAddress: {
+            fullName: 'H1 Buyer',
+            phone: '+923001234591',
+            street: 'Khar',
+            city: 'Bajaur',
+            postalCode: '18500',
+            country: 'Pakistan',
+          },
+          paymentMethod: PaymentMethod.COD,
+          paymentStatus,
+          status,
+          itemsPrice: 2500,
+          shippingPrice: 0,
+          discountAmount: 0,
+          totalAmount: 2500,
+        });
+
+      try {
+        const cancelledOrder = makeOrder('CAN', OrderStatus.CANCELLED);
+        const returnedOrder = makeOrder('RET', OrderStatus.RETURNED);
+        const deliveredOrder = makeOrder('DEL', OrderStatus.DELIVERED, PaymentStatus.PAID);
+
+        // CANCELLED -> every active status & RETURNED rejected
+        for (const target of [...activeStatuses, OrderStatus.RETURNED, OrderStatus.DELIVERED]) {
+          const res = await orderActions.updateOrderStatus(cancelledOrder._id.toString(), { status: target });
+          assert.equal(res.success, false, `CANCELLED -> ${target} must fail`);
+          assert.equal(MockDb.getOrderById(cancelledOrder._id.toString())?.status, OrderStatus.CANCELLED);
+          assert.equal(MockDb.updateOrderStatus(cancelledOrder._id.toString(), { status: target }), null);
+        }
+
+        // RETURNED -> every active status & CANCELLED rejected
+        for (const target of [...activeStatuses, OrderStatus.CANCELLED, OrderStatus.DELIVERED]) {
+          const res = await orderActions.updateOrderStatus(returnedOrder._id.toString(), { status: target });
+          assert.equal(res.success, false, `RETURNED -> ${target} must fail`);
+          assert.equal(MockDb.getOrderById(returnedOrder._id.toString())?.status, OrderStatus.RETURNED);
+          assert.equal(MockDb.updateOrderStatus(returnedOrder._id.toString(), { status: target }), null);
+        }
+
+        // DELIVERED -> every other status rejected
+        for (const target of [...activeStatuses, OrderStatus.CANCELLED, OrderStatus.RETURNED]) {
+          const res = await orderActions.updateOrderStatus(deliveredOrder._id.toString(), { status: target });
+          assert.equal(res.success, false, `DELIVERED -> ${target} must fail`);
+          assert.equal(MockDb.getOrderById(deliveredOrder._id.toString())?.status, OrderStatus.DELIVERED);
+          assert.equal(MockDb.updateOrderStatus(deliveredOrder._id.toString(), { status: target }), null);
+        }
+
+        // Idempotent same-status retry allowed on CANCELLED and RETURNED and increments version
+        const beforeCanVer = MockDb.getOrderById(cancelledOrder._id.toString())?.version ?? 0;
+        const canRetry = await orderActions.updateOrderStatus(cancelledOrder._id.toString(), {
+          status: OrderStatus.CANCELLED,
+        });
+        assert.equal(canRetry.success, true);
+        assert.equal(MockDb.getOrderById(cancelledOrder._id.toString())?.version, beforeCanVer + 1);
+
+        const beforeRetVer = MockDb.getOrderById(returnedOrder._id.toString())?.version ?? 0;
+        const retRetry = await orderActions.updateOrderStatus(returnedOrder._id.toString(), {
+          status: OrderStatus.RETURNED,
+        });
+        assert.equal(retRetry.success, true);
+        assert.equal(MockDb.getOrderById(returnedOrder._id.toString())?.version, beforeRetVer + 1);
+
+        // Legitimate refund payment update on DELIVERED order remains permitted
+        const refundRes = await orderActions.updateOrderStatus(deliveredOrder._id.toString(), {
+          paymentStatus: PaymentStatus.REFUNDED,
+        });
+        assert.equal(refundRes.success, true);
+        assert.equal(MockDb.getOrderById(deliveredOrder._id.toString())?.paymentStatus, PaymentStatus.REFUNDED);
+
+        // Legitimate active order progression works & increments version
+        const activeOrder = makeOrder('ACT', OrderStatus.CONFIRMED);
+        const startVer = activeOrder.version ?? 0;
+        assert.equal(
+          (await orderActions.updateOrderStatus(activeOrder._id.toString(), { status: OrderStatus.PROCESSING })).success,
+          true
+        );
+        assert.equal(MockDb.getOrderById(activeOrder._id.toString())?.version, startVer + 1);
+        assert.equal(
+          (await orderActions.updateOrderStatus(activeOrder._id.toString(), { status: OrderStatus.SHIPPED })).success,
+          true
+        );
+        assert.equal(MockDb.getOrderById(activeOrder._id.toString())?.version, startVer + 2);
+      } finally {
+        mockNextAuthSession = origSession;
+        MockDb.getUserById = origGetUserById;
+      }
+    });
+
+    await test('H2: updateOrderStatus enforces identical terminal-state blocks & version increments inside mocked MongoDB TX', async () => {
+      const orderId = new Types.ObjectId();
+      const adminId = new Types.ObjectId().toHexString();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: adminId, role: UserRole.SUPER_ADMIN, name: 'H2 SA', email: 'h2sa@ox.test', isEmailVerified: true },
+      };
+
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origGetClient = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+      const origStartSession = mongoose.startSession;
+      const origUserFindById = User.findById;
+      const origOrderFindById = Order.findById;
+      const origOrderFindOneAndUpdate = Order.findOneAndUpdate;
+      const origReferralFindOne = Referral.findOne;
+      const origAssignmentUpdateMany = DeliveryAssignment.updateMany;
+      const origNotifCreate = Notification.create;
+
+      let dbOrder: Record<string, unknown> = {
+        _id: orderId,
+        orderNumber: 'OX-2026-H201',
+        status: OrderStatus.CANCELLED,
+        paymentStatus: PaymentStatus.PENDING,
+        isRestocked: true,
+        orderItems: [],
+        version: 2,
+      };
+      let writes = 0;
+      let assignmentUpdates = 0;
+      let referralReads = 0;
+
+      resetTransactionTopologyCache();
+      process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+        configurable: true,
+      });
+      mongoose.startSession = (async () => {
+        let active = false;
+        return {
+          inTransaction: () => active,
+          startTransaction: () => {
+            active = true;
+          },
+          commitTransaction: async () => {
+            active = false;
+          },
+          abortTransaction: async () => {
+            active = false;
+          },
+          endSession: async () => undefined,
+        };
+      }) as unknown as typeof mongoose.startSession;
+      User.findById = (() => ({
+        select: () => ({
+          lean: async () => ({
+            _id: new Types.ObjectId(adminId),
+            role: UserRole.SUPER_ADMIN,
+            isDeleted: false,
+            isActive: true,
+          }),
+        }),
+      })) as unknown as typeof User.findById;
+      Order.findById = (() => ({
+        session: () => ({ lean: async () => ({ ...dbOrder }) }),
+      })) as unknown as typeof Order.findById;
+      Order.findOneAndUpdate = ((
+        filter: Record<string, unknown>,
+        update: { $set?: Record<string, unknown>; $inc?: { version?: number } }
+      ) => {
+        writes++;
+        if (filter.status !== dbOrder.status || filter.paymentStatus !== dbOrder.paymentStatus) {
+          return { lean: async () => null };
+        }
+        if (filter.version !== undefined && filter.version !== dbOrder.version) {
+          return { lean: async () => null };
+        }
+        if (update.$set) dbOrder = { ...dbOrder, ...update.$set };
+        if (update.$inc?.version) {
+          dbOrder = { ...dbOrder, version: Number(dbOrder.version ?? 0) + update.$inc.version };
+        }
+        return { lean: async () => ({ ...dbOrder }) };
+      }) as unknown as typeof Order.findOneAndUpdate;
+      Referral.findOne = (() => {
+        referralReads++;
+        return { session: () => ({ lean: async () => null }) };
+      }) as unknown as typeof Referral.findOne;
+      DeliveryAssignment.updateMany = (async () => {
+        assignmentUpdates++;
+        return { modifiedCount: 0 };
+      }) as unknown as typeof DeliveryAssignment.updateMany;
+      Notification.create = (async () => ({ _id: new Types.ObjectId() })) as unknown as typeof Notification.create;
+
+      const activeStatuses: OrderStatus[] = [
+        OrderStatus.PENDING,
+        OrderStatus.CONFIRMED,
+        OrderStatus.PROCESSING,
+        OrderStatus.SHIPPED,
+        OrderStatus.OUT_FOR_DELIVERY,
+      ];
+
+      try {
+        for (const target of [...activeStatuses, OrderStatus.RETURNED, OrderStatus.DELIVERED]) {
+          const res = await orderActions.updateOrderStatus(orderId.toHexString(), { status: target });
+          assert.equal(res.success, false, `TX CANCELLED -> ${target} must fail`);
+        }
+
+        dbOrder = { ...dbOrder, status: OrderStatus.RETURNED };
+        for (const target of [...activeStatuses, OrderStatus.CANCELLED, OrderStatus.DELIVERED]) {
+          const res = await orderActions.updateOrderStatus(orderId.toHexString(), { status: target });
+          assert.equal(res.success, false, `TX RETURNED -> ${target} must fail`);
+        }
+
+        dbOrder = { ...dbOrder, status: OrderStatus.DELIVERED, paymentStatus: PaymentStatus.PAID };
+        for (const target of [...activeStatuses, OrderStatus.CANCELLED, OrderStatus.RETURNED]) {
+          const res = await orderActions.updateOrderStatus(orderId.toHexString(), { status: target });
+          assert.equal(res.success, false, `TX DELIVERED -> ${target} must fail`);
+        }
+
+        assert.equal(writes, 0);
+        assert.equal(assignmentUpdates, 0);
+        assert.equal(referralReads, 0);
+
+        // Refund payment update on DELIVERED still succeeds and increments version
+        const refundRes = await orderActions.updateOrderStatus(orderId.toHexString(), {
+          paymentStatus: PaymentStatus.REFUNDED,
+        });
+        assert.equal(refundRes.success, true);
+        assert.equal(dbOrder.paymentStatus, PaymentStatus.REFUNDED);
+        assert.equal(dbOrder.version, 3);
+      } finally {
+        mockNextAuthSession = origSession;
+        delete process.env.MONGODB_URI;
+        User.findById = origUserFindById;
+        Order.findById = origOrderFindById;
+        Order.findOneAndUpdate = origOrderFindOneAndUpdate;
+        Referral.findOne = origReferralFindOne;
+        DeliveryAssignment.updateMany = origAssignmentUpdateMany;
+        Notification.create = origNotifCreate;
+        mongoose.startSession = origStartSession;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+        resetTransactionTopologyCache();
+      }
+    });
+
+    await test('H3: updateOrderStatus CAS rejects stale concurrent writes and supports legacy missing-version documents (mocked MongoDB TX)', async () => {
+      const orderId = new Types.ObjectId();
+      const adminId = new Types.ObjectId().toHexString();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: adminId, role: UserRole.SUPER_ADMIN, name: 'H3 SA', email: 'h3sa@ox.test', isEmailVerified: true },
+      };
+
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origGetClient = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+      const origStartSession = mongoose.startSession;
+      const origUserFindById = User.findById;
+      const origOrderFindById = Order.findById;
+      const origOrderFindOneAndUpdate = Order.findOneAndUpdate;
+      const origNotifCreate = Notification.create;
+
+      let abortedCount = 0;
+      let capturedFilters: Array<Record<string, unknown>> = [];
+      let simulateConcurrentChange = true;
+      let liveDbOrder: Record<string, unknown> = {
+        _id: orderId,
+        orderNumber: 'OX-2026-H301',
+        status: OrderStatus.PROCESSING,
+        paymentStatus: PaymentStatus.PENDING,
+        isRestocked: false,
+        orderItems: [],
+        version: 1,
+      };
+
+      resetTransactionTopologyCache();
+      process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+        configurable: true,
+      });
+      mongoose.startSession = (async () => {
+        let active = false;
+        return {
+          inTransaction: () => active,
+          startTransaction: () => {
+            active = true;
+          },
+          commitTransaction: async () => {
+            active = false;
+          },
+          abortTransaction: async () => {
+            abortedCount++;
+            active = false;
+          },
+          endSession: async () => undefined,
+        };
+      }) as unknown as typeof mongoose.startSession;
+      User.findById = (() => ({
+        select: () => ({
+          lean: async () => ({
+            _id: new Types.ObjectId(adminId),
+            role: UserRole.SUPER_ADMIN,
+            isDeleted: false,
+            isActive: true,
+          }),
+        }),
+      })) as unknown as typeof User.findById;
+      Order.findById = (() => ({
+        session: () => ({
+          lean: async () => {
+            const snapshot = { ...liveDbOrder };
+            if (simulateConcurrentChange) {
+              // Simulate another committed transaction advancing status & version after read
+              liveDbOrder = {
+                ...liveDbOrder,
+                status: OrderStatus.DELIVERED,
+                paymentStatus: PaymentStatus.PAID,
+                version: Number(liveDbOrder.version ?? 0) + 1,
+              };
+            }
+            return snapshot;
+          },
+        }),
+      })) as unknown as typeof Order.findById;
+      Order.findOneAndUpdate = ((
+        filter: Record<string, unknown>,
+        update: { $set?: Record<string, unknown>; $inc?: { version?: number } }
+      ) => {
+        capturedFilters.push(filter);
+        const matchesVersion =
+          filter.version !== undefined
+            ? filter.version === liveDbOrder.version
+            : Array.isArray(filter.$or) &&
+              (liveDbOrder.version === undefined || liveDbOrder.version === null || liveDbOrder.version === 0);
+        if (
+          filter.status !== liveDbOrder.status ||
+          (filter.paymentStatus !== undefined && filter.paymentStatus !== liveDbOrder.paymentStatus) ||
+          !matchesVersion
+        ) {
+          return { lean: async () => null };
+        }
+        if (update.$set) liveDbOrder = { ...liveDbOrder, ...update.$set };
+        if (update.$inc?.version) {
+          liveDbOrder = { ...liveDbOrder, version: Number(liveDbOrder.version ?? 0) + update.$inc.version };
+        }
+        return { lean: async () => ({ ...liveDbOrder }) };
+      }) as unknown as typeof Order.findOneAndUpdate;
+      Notification.create = (async () => ({ _id: new Types.ObjectId() })) as unknown as typeof Notification.create;
+
+      try {
+        // 1. Stale active update cannot overwrite concurrent DELIVERED state
+        const staleShip = await orderActions.updateOrderStatus(orderId.toHexString(), {
+          status: OrderStatus.SHIPPED,
+        });
+        assert.equal(staleShip.success, false);
+        assert.equal(liveDbOrder.status, OrderStatus.DELIVERED);
+        assert.equal(liveDbOrder.paymentStatus, PaymentStatus.PAID);
+        assert.equal(liveDbOrder.version, 2);
+        assert.ok(abortedCount >= 1);
+
+        // 2. Stale cancel update cannot overwrite concurrent DELIVERED state
+        liveDbOrder = {
+          ...liveDbOrder,
+          status: OrderStatus.PROCESSING,
+          paymentStatus: PaymentStatus.PENDING,
+          version: 3,
+        };
+        const staleCancel = await orderActions.updateOrderStatus(orderId.toHexString(), {
+          status: OrderStatus.CANCELLED,
+        });
+        assert.equal(staleCancel.success, false);
+        assert.equal(liveDbOrder.status, OrderStatus.DELIVERED);
+        assert.equal(liveDbOrder.version, 4);
+
+        // 3. Legacy document without version field matches $or filter and increments version to 1
+        simulateConcurrentChange = false;
+        capturedFilters = [];
+        liveDbOrder = {
+          _id: orderId,
+          orderNumber: 'OX-2026-H301',
+          status: OrderStatus.CONFIRMED,
+          paymentStatus: PaymentStatus.PENDING,
+          isRestocked: false,
+          orderItems: [],
+        };
+        const legacyRes = await orderActions.updateOrderStatus(orderId.toHexString(), {
+          status: OrderStatus.PROCESSING,
+        });
+        assert.equal(legacyRes.success, true);
+        assert.equal(liveDbOrder.version, 1);
+        assert.ok(Array.isArray(capturedFilters[0]?.$or));
+      } finally {
+        mockNextAuthSession = origSession;
+        delete process.env.MONGODB_URI;
+        User.findById = origUserFindById;
+        Order.findById = origOrderFindById;
+        Order.findOneAndUpdate = origOrderFindOneAndUpdate;
+        Notification.create = origNotifCreate;
+        mongoose.startSession = origStartSession;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+        resetTransactionTopologyCache();
+      }
+    });
+
+    await test('H4: Delivery restoration guards prevent unassignOrder, FAILED restore, and snapshot builder from resurrecting terminal orders', async () => {
+      const origSession = mockNextAuthSession;
+      const origGetUserById = MockDb.getUserById;
+      const saId = `${new Types.ObjectId().toHexString()}-h4sa`;
+      MockDb.getUserById = ((id: string) => {
+        if (id === saId) {
+          return {
+            _id: saId,
+            name: 'H4 Super Admin',
+            email: 'h4sa@ox.test',
+            role: UserRole.SUPER_ADMIN,
+            permissions: [],
+            isActive: true,
+            isDeleted: false,
+          };
+        }
+        return origGetUserById(id);
+      }) as unknown as typeof MockDb.getUserById;
+      mockNextAuthSession = {
+        user: { id: saId, role: UserRole.SUPER_ADMIN, name: 'H4 SA', email: 'h4sa@ox.test', isEmailVerified: true },
+      };
+
+      try {
+        // buildOrderSnapshotRestoreUpdate never restores terminal previousOrderStatus
+        for (const terminal of [OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.RETURNED]) {
+          const spec = buildOrderSnapshotRestoreUpdate(
+            { trackingNumber: 'OX-RIDER-1234-5678' },
+            { previousOrderStatus: terminal, previousCourier: 'TCS' }
+          );
+          assert.equal(spec.$set.status, OrderStatus.PROCESSING);
+        }
+
+        // MockDb unassignOrder refuses terminal orders
+        const partner = MockDb.createDeliveryPartner({
+          name: 'H4 Rider',
+          phone: '+923001234592',
+          city: 'Bajaur',
+          status: DeliveryPartnerStatus.ACTIVE,
+        });
+        for (const terminal of [OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.RETURNED]) {
+          const ord = MockDb.createOrder({
+            orderNumber: `OX-TEST-H4-${terminal}-${Date.now()}`,
+            orderItems: [],
+            shippingAddress: {
+              fullName: 'H4 Buyer',
+              phone: '+923001234593',
+              street: 'Khar',
+              city: 'Bajaur',
+              postalCode: '18500',
+              country: 'Pakistan',
+            },
+            paymentMethod: PaymentMethod.COD,
+            paymentStatus: PaymentStatus.PENDING,
+            status: terminal,
+            itemsPrice: 2000,
+            shippingPrice: 0,
+            discountAmount: 0,
+            totalAmount: 2000,
+          });
+          const assign = MockDb.createDeliveryAssignment({
+            orderId: ord._id.toString(),
+            partnerId: partner._id.toString(),
+            assignedByAdminId: saId,
+            previousOrderStatus: OrderStatus.PROCESSING,
+            previousCourier: 'TCS',
+          });
+          const unassignRes = await deliveryActions.unassignOrder(assign._id.toString(), ord.version ?? 0);
+          assert.equal(unassignRes.success, false, `unassignOrder must reject ${terminal}`);
+          assert.equal(MockDb.getOrderById(ord._id.toString())?.status, terminal);
+
+          const failRes = await deliveryActions.updateRiderAssignmentStatus({
+            assignmentId: assign._id.toString(),
+            partnerId: partner._id.toString(),
+            status: DeliveryAssignmentStatus.FAILED,
+            failureReason: 'Test failure on terminal order',
+          });
+          assert.equal(failRes.success, true);
+          assert.equal(
+            MockDb.getOrderById(ord._id.toString())?.status,
+            terminal,
+            `FAILED restore must not overwrite terminal ${terminal}`
+          );
+        }
+      } finally {
+        mockNextAuthSession = origSession;
+        MockDb.getUserById = origGetUserById;
+      }
+    });
+
+    await test('H5: Delivery restoration in mocked MongoDB TX rejects terminal orders before closing assignments', async () => {
+      const orderId = new Types.ObjectId();
+      const assignId = new Types.ObjectId();
+      const adminId = new Types.ObjectId().toHexString();
+      const origSession = mockNextAuthSession;
+      mockNextAuthSession = {
+        user: { id: adminId, role: UserRole.SUPER_ADMIN, name: 'H5 SA', email: 'h5sa@ox.test', isEmailVerified: true },
+      };
+
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origGetClient = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+      const origStartSession = mongoose.startSession;
+      const origUserFindById = User.findById;
+      const origAssignFindById = DeliveryAssignment.findById;
+      const origAssignFindOneAndUpdate = DeliveryAssignment.findOneAndUpdate;
+      const origOrderFindById = Order.findById;
+      const origOrderFindOneAndUpdate = Order.findOneAndUpdate;
+
+      let closedAssignment = false;
+      let mutatedOrder = false;
+
+      resetTransactionTopologyCache();
+      process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+        configurable: true,
+      });
+      mongoose.startSession = (async () => {
+        let active = false;
+        return {
+          inTransaction: () => active,
+          startTransaction: () => {
+            active = true;
+          },
+          commitTransaction: async () => {
+            active = false;
+          },
+          abortTransaction: async () => {
+            active = false;
+          },
+          endSession: async () => undefined,
+        };
+      }) as unknown as typeof mongoose.startSession;
+      User.findById = (() => ({
+        select: () => ({
+          lean: async () => ({
+            _id: new Types.ObjectId(adminId),
+            role: UserRole.SUPER_ADMIN,
+            isDeleted: false,
+            isActive: true,
+          }),
+        }),
+      })) as unknown as typeof User.findById;
+      DeliveryAssignment.findById = (() => ({
+        session: async () => ({
+          _id: assignId,
+          orderId,
+          isActive: true,
+          status: DeliveryAssignmentStatus.ASSIGNED,
+          previousOrderStatus: OrderStatus.PROCESSING,
+          previousCourier: 'TCS',
+        }),
+      })) as unknown as typeof DeliveryAssignment.findById;
+      DeliveryAssignment.findOneAndUpdate = (async () => {
+        closedAssignment = true;
+        return null;
+      }) as unknown as typeof DeliveryAssignment.findOneAndUpdate;
+      Order.findById = (() => ({
+        session: async () => ({
+          _id: orderId,
+          status: OrderStatus.CANCELLED,
+          version: 1,
+        }),
+      })) as unknown as typeof Order.findById;
+      Order.findOneAndUpdate = (async () => {
+        mutatedOrder = true;
+        return null;
+      }) as unknown as typeof Order.findOneAndUpdate;
+
+      try {
+        const res = await deliveryActions.unassignOrder(assignId.toHexString(), 1);
+        assert.equal(res.success, false);
+        assert.equal(closedAssignment, false);
+        assert.equal(mutatedOrder, false);
+      } finally {
+        mockNextAuthSession = origSession;
+        delete process.env.MONGODB_URI;
+        User.findById = origUserFindById;
+        DeliveryAssignment.findById = origAssignFindById;
+        DeliveryAssignment.findOneAndUpdate = origAssignFindOneAndUpdate;
+        Order.findById = origOrderFindById;
+        Order.findOneAndUpdate = origOrderFindOneAndUpdate;
+        mongoose.startSession = origStartSession;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+        resetTransactionTopologyCache();
+      }
+    });
+
+    await test('H6: Terminal/UI order status helpers expose only valid selectable options', () => {
+      assert.equal(isTerminalOrderStatus(OrderStatus.DELIVERED), true);
+      assert.equal(isTerminalOrderStatus(OrderStatus.CANCELLED), true);
+      assert.equal(isTerminalOrderStatus(OrderStatus.RETURNED), true);
+      assert.equal(isTerminalOrderStatus(OrderStatus.PROCESSING), false);
+
+      assert.equal(canTransitionOrderStatus(OrderStatus.CANCELLED, OrderStatus.PROCESSING), false);
+      assert.equal(canTransitionOrderStatus(OrderStatus.RETURNED, OrderStatus.SHIPPED), false);
+      assert.equal(canTransitionOrderStatus(OrderStatus.CANCELLED, OrderStatus.RETURNED), false);
+      assert.equal(canTransitionOrderStatus(OrderStatus.RETURNED, OrderStatus.CANCELLED), false);
+      assert.equal(canTransitionOrderStatus(OrderStatus.CANCELLED, OrderStatus.CANCELLED), true);
+      assert.equal(canTransitionOrderStatus(OrderStatus.RETURNED, OrderStatus.RETURNED), true);
+
+      assert.deepEqual(getSelectableOrderStatuses(OrderStatus.DELIVERED), [OrderStatus.DELIVERED]);
+      assert.deepEqual(getSelectableOrderStatuses(OrderStatus.CANCELLED), [OrderStatus.CANCELLED]);
+      assert.deepEqual(getSelectableOrderStatuses(OrderStatus.RETURNED), [OrderStatus.RETURNED]);
+      assert.equal(getSelectableOrderStatuses(OrderStatus.CONFIRMED).includes(OrderStatus.DELIVERED), false);
+      assert.equal(getSelectableOrderStatuses(OrderStatus.PENDING).includes(OrderStatus.PENDING), true);
+      assert.equal(
+        getSelectableOrderStatuses(OrderStatus.OUT_FOR_DELIVERY).includes(OrderStatus.OUT_FOR_DELIVERY),
+        true
+      );
+    });
+
+    await test('H7: Cancellation restock idempotency remains intact and prevents resurrection (MockDb)', async () => {
+      const origSession = mockNextAuthSession;
+      const origGetUserById = MockDb.getUserById;
+      const saId = `${new Types.ObjectId().toHexString()}-h7sa`;
+      MockDb.getUserById = ((id: string) => {
+        if (id === saId) {
+          return {
+            _id: saId,
+            name: 'H7 Super Admin',
+            email: 'h7sa@ox.test',
+            role: UserRole.SUPER_ADMIN,
+            permissions: [],
+            isActive: true,
+            isDeleted: false,
+          };
+        }
+        return origGetUserById(id);
+      }) as unknown as typeof MockDb.getUserById;
+      mockNextAuthSession = {
+        user: { id: saId, role: UserRole.SUPER_ADMIN, name: 'H7 SA', email: 'h7sa@ox.test', isEmailVerified: true },
+      };
+
+      try {
+        const prod = MockDb.addProduct({
+          name: 'H7 Test Shoe',
+          slug: `h7-shoe-${Date.now()}`,
+          description: 'Test',
+          category: 'test',
+          price: 3000,
+          stock: 10,
+          images: [],
+          sizes: ['41'],
+          colors: ['Black'],
+          sku: `H7-${Date.now()}`,
+          variants: [{ size: '41', color: 'Black', sku: `H7-41-${Date.now()}`, stock: 10, price: 3000 }],
+        });
+        const ord = MockDb.createOrder({
+          orderNumber: `OX-TEST-H7-${Date.now()}`,
+          orderItems: [
+            {
+              productId: prod._id.toString(),
+              name: prod.name,
+              image: '',
+              size: '41',
+              color: 'Black',
+              quantity: 2,
+              price: 3000,
+              sku: prod.variants[0].sku,
+            },
+          ],
+          shippingAddress: {
+            fullName: 'H7 Buyer',
+            phone: '+923001234594',
+            street: 'Khar',
+            city: 'Bajaur',
+            postalCode: '18500',
+            country: 'Pakistan',
+          },
+          paymentMethod: PaymentMethod.COD,
+          paymentStatus: PaymentStatus.PENDING,
+          status: OrderStatus.PROCESSING,
+          itemsPrice: 6000,
+          shippingPrice: 0,
+          discountAmount: 0,
+          totalAmount: 6000,
+        });
+
+        const c1 = await orderActions.updateOrderStatus(ord._id.toString(), { status: OrderStatus.CANCELLED });
+        const stockAfter1 = MockDb.getProductById(prod._id.toString())?.stock;
+        const c2 = await orderActions.updateOrderStatus(ord._id.toString(), { status: OrderStatus.CANCELLED });
+        const stockAfter2 = MockDb.getProductById(prod._id.toString())?.stock;
+        const resurrect = await orderActions.updateOrderStatus(ord._id.toString(), { status: OrderStatus.PROCESSING });
+
+        assert.equal(c1.success, true);
+        assert.equal(c2.success, true);
+        assert.equal(stockAfter1, 12);
+        assert.equal(stockAfter2, 12);
+        assert.equal(resurrect.success, false);
+        assert.equal(MockDb.getOrderById(ord._id.toString())?.status, OrderStatus.CANCELLED);
+      } finally {
+        mockNextAuthSession = origSession;
+        MockDb.getUserById = origGetUserById;
       }
     });
   } finally {

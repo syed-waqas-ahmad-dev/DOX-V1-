@@ -37,9 +37,79 @@ const RIDER_TRACKING_PREFIX_REGEX = /^OX-RIDER-/;
 
 const VALID_ORDER_STATUSES = new Set<string>(Object.values(OrderStatus));
 
+export const TERMINAL_ORDER_STATUSES: ReadonlySet<OrderStatus> = new Set<OrderStatus>([
+  OrderStatus.DELIVERED,
+  OrderStatus.CANCELLED,
+  OrderStatus.RETURNED,
+]);
+
+const NON_ASSIGNABLE_ORDER_STATUSES: ReadonlySet<string> = TERMINAL_ORDER_STATUSES;
+
+const ACTIVE_DROPDOWN_ORDER_STATUSES: readonly OrderStatus[] = [
+  OrderStatus.CONFIRMED,
+  OrderStatus.PROCESSING,
+  OrderStatus.SHIPPED,
+  OrderStatus.CANCELLED,
+];
+
+/**
+ * Returns true if the order status is terminal (DELIVERED, CANCELLED, RETURNED).
+ */
+export function isTerminalOrderStatus(
+  status: OrderStatus | string | undefined | null
+): boolean {
+  if (typeof status !== 'string') return false;
+  return TERMINAL_ORDER_STATUSES.has(status.trim() as OrderStatus);
+}
+
+/**
+ * Validates whether an order status transition is allowed under terminal-state rules:
+ * - Terminal statuses (DELIVERED, CANCELLED, RETURNED) must not transition to another status.
+ * - Same-status updates on CANCELLED/RETURNED remain allowed for idempotent retries and
+ *   metadata/payment updates (direct status=DELIVERED is rejected separately by updateOrderStatus).
+ * - Active-to-active and active-to-CANCELLED/RETURNED transitions remain unchanged.
+ */
+export function canTransitionOrderStatus(
+  currentStatus: OrderStatus | string | undefined | null,
+  targetStatus: OrderStatus | string | undefined | null
+): boolean {
+  const current = typeof currentStatus === 'string' ? currentStatus.trim() : '';
+  const target = typeof targetStatus === 'string' ? targetStatus.trim() : '';
+  if (!VALID_ORDER_STATUSES.has(current) || !VALID_ORDER_STATUSES.has(target)) {
+    return false;
+  }
+  if (TERMINAL_ORDER_STATUSES.has(current as OrderStatus) && target !== current) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Returns the order status options that may be rendered in admin status dropdowns.
+ * - Terminal orders show only their current status (no invalid transitions offered).
+ * - Active orders show the standard admin options (never DELIVERED, which requires delivery completion)
+ *   and always include the order's current status so the select value stays accurate.
+ */
+export function getSelectableOrderStatuses(
+  currentStatus: OrderStatus | string | undefined | null
+): OrderStatus[] {
+  const trimmed = typeof currentStatus === 'string' ? currentStatus.trim() : '';
+  if (VALID_ORDER_STATUSES.has(trimmed)) {
+    const typed = trimmed as OrderStatus;
+    if (TERMINAL_ORDER_STATUSES.has(typed)) {
+      return [typed];
+    }
+    if (ACTIVE_DROPDOWN_ORDER_STATUSES.includes(typed)) {
+      return [...ACTIVE_DROPDOWN_ORDER_STATUSES];
+    }
+    return [typed, ...ACTIVE_DROPDOWN_ORDER_STATUSES];
+  }
+  return [...ACTIVE_DROPDOWN_ORDER_STATUSES];
+}
+
 /**
  * Q16c snapshot restore builder:
- * - Restores `previousOrderStatus` or falls back to `OrderStatus.PROCESSING`.
+ * - Restores non-terminal `previousOrderStatus` or falls back to `OrderStatus.PROCESSING`.
  * - Restores `previousCourier` or falls back to `'TCS'`.
  * - Unsets `trackingNumber` ONLY if it matches `/^OX-RIDER-/`; preserves external courier tracking numbers.
  */
@@ -52,9 +122,10 @@ export function buildOrderSnapshotRestoreUpdate(
     typeof assignment.previousOrderStatus === 'string'
       ? assignment.previousOrderStatus.trim()
       : '';
-  const restoredStatus = VALID_ORDER_STATUSES.has(rawPrevStatus)
-    ? (rawPrevStatus as OrderStatus)
-    : OrderStatus.PROCESSING;
+  const restoredStatus =
+    VALID_ORDER_STATUSES.has(rawPrevStatus) && !TERMINAL_ORDER_STATUSES.has(rawPrevStatus as OrderStatus)
+      ? (rawPrevStatus as OrderStatus)
+      : OrderStatus.PROCESSING;
 
   const rawPrevCourier =
     typeof assignment.previousCourier === 'string' ? assignment.previousCourier.trim() : '';
@@ -96,12 +167,6 @@ export function canUnassignAssignment(assignment: {
 }): boolean {
   return isAssignmentActive(assignment) && assignment.status !== DeliveryAssignmentStatus.DELIVERED;
 }
-
-const NON_ASSIGNABLE_ORDER_STATUSES = new Set<string>([
-  OrderStatus.DELIVERED,
-  OrderStatus.CANCELLED,
-  OrderStatus.RETURNED,
-]);
 
 /**
  * Matches the existing fleet assignment rule (app/admin/fleet/actions.ts):

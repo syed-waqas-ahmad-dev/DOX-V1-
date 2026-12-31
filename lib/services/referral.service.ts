@@ -41,21 +41,120 @@ class RetryableReferralRaceError extends Error {
   }
 }
 
-function isDuplicateKeyError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
+class ReferralCouponConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ReferralCouponConflictError';
+  }
+}
+
+type ReferralDuplicateKeyKind =
+  | 'coupon_code'
+  | 'referral_reward_coupon_user'
+  | 'referral_identity'
+  | 'other_duplicate';
+
+function extractDuplicateKeyDetails(error: unknown): {
+  isDuplicate: boolean;
+  code?: number;
+  message: string;
+  keyPattern?: Record<string, unknown>;
+} {
+  if (!error || typeof error !== 'object') {
+    return { isDuplicate: false, message: '' };
+  }
   const candidate = error as {
-    code?: number;
-    message?: string;
-    cause?: { code?: number; message?: string };
+    code?: unknown;
+    message?: unknown;
+    errmsg?: unknown;
+    keyPattern?: unknown;
+    errorResponse?: {
+      code?: unknown;
+      errmsg?: unknown;
+      message?: unknown;
+      keyPattern?: unknown;
+    };
+    cause?: {
+      code?: unknown;
+      message?: unknown;
+      errmsg?: unknown;
+      keyPattern?: unknown;
+    };
   };
-  const code = typeof candidate.code === 'number' ? candidate.code : candidate.cause?.code;
-  const msg =
+
+  const rawCode =
+    typeof candidate.code === 'number'
+      ? candidate.code
+      : typeof candidate.cause?.code === 'number'
+        ? candidate.cause.code
+        : typeof candidate.errorResponse?.code === 'number'
+          ? candidate.errorResponse.code
+          : undefined;
+
+  const message =
     typeof candidate.message === 'string'
       ? candidate.message
       : typeof candidate.cause?.message === 'string'
         ? candidate.cause.message
-        : '';
-  return code === 11000 || msg.includes('E11000');
+        : typeof candidate.errorResponse?.errmsg === 'string'
+          ? candidate.errorResponse.errmsg
+          : typeof candidate.errmsg === 'string'
+            ? candidate.errmsg
+            : '';
+
+  const rawPattern =
+    candidate.keyPattern ?? candidate.cause?.keyPattern ?? candidate.errorResponse?.keyPattern;
+  const keyPattern =
+    rawPattern && typeof rawPattern === 'object' && !Array.isArray(rawPattern)
+      ? (rawPattern as Record<string, unknown>)
+      : undefined;
+
+  const isDuplicate = rawCode === 11000 || message.includes('E11000');
+  return { isDuplicate, code: rawCode, message, keyPattern };
+}
+
+function classifyReferralDuplicateKeyError(error: unknown): ReferralDuplicateKeyKind | null {
+  const { isDuplicate, message, keyPattern } = extractDuplicateKeyDetails(error);
+  if (!isDuplicate) return null;
+
+  if (keyPattern) {
+    const keys = Object.keys(keyPattern);
+    if ('assignedUserId' in keyPattern && 'isReferralReward' in keyPattern) {
+      return 'referral_reward_coupon_user';
+    }
+    if (keys.length === 1 && keys[0] === 'code') {
+      return 'coupon_code';
+    }
+    if ('refereeId' in keyPattern || 'referredEmail' in keyPattern || 'orderId' in keyPattern) {
+      return 'referral_identity';
+    }
+  }
+
+  if (
+    message.includes('assignedUserId_referral_reward_unique') ||
+    (message.includes('assignedUserId') && message.includes('isReferralReward'))
+  ) {
+    return 'referral_reward_coupon_user';
+  }
+
+  if (
+    message.includes('refereeId_approved_unique') ||
+    message.includes('referredEmail_approved_unique') ||
+    message.includes('orderId_approved_unique') ||
+    message.includes('referrerId_1_refereeId_1') ||
+    message.includes('referrerId_1_referredEmail_1')
+  ) {
+    return 'referral_identity';
+  }
+
+  if (
+    /\bindex:\s*code_1\b/i.test(message) ||
+    (/\bcode_1\b/.test(message) && !message.includes('assignedUserId'))
+  ) {
+    return 'coupon_code';
+  }
+
+  return 'other_duplicate';
 }
 
 function buildCanonicalReferralReferenceId(referralId: string): string {
@@ -228,6 +327,32 @@ function completeReferralMockDb(
       referrerId: approvedReferrerId,
       alreadyRewarded: true,
       reason: 'Referee has already earned a referral reward on a prior order.',
+    };
+  }
+
+  // Mandatory orphan coupon protection (MockDb): fail closed if a referral reward coupon
+  // exists for this customer without a matching APPROVED referral and canonical wallet ledger.
+  const orphanRewardCoupon = MockDb.getAllCoupons().find(
+    (c) =>
+      c.isReferralReward === true &&
+      c.assignedUserId &&
+      String(c.assignedUserId) === cleanUserId
+  );
+  if (orphanRewardCoupon) {
+    console.warn(
+      '[Referral Service] Manual review required (MockDb): orphan referral reward coupon detected',
+      {
+        refereeId: cleanUserId,
+        orderId: cleanOrderId,
+        couponId: String(orphanRewardCoupon._id),
+      }
+    );
+    return {
+      success: false,
+      rewardAmount: 0,
+      manualReviewRequired: true,
+      reason:
+        'A referral reward coupon already exists for this customer without a matching approved referral and canonical wallet ledger; manual review required.',
     };
   }
 
@@ -644,6 +769,36 @@ export async function completeReferralInternal(
             };
           }
 
+          // 3b. Mandatory orphan coupon protection: fail closed before claiming/approving any
+          // referral or crediting PKR 200 if a referral reward coupon already exists for this
+          // referee without a matching APPROVED referral and canonical wallet ledger.
+          const existingOrphanCoupons = await Coupon.find({
+            assignedUserId: referee._id,
+            isReferralReward: true,
+          })
+            .select('_id')
+            .limit(1)
+            .session(currentSession || null)
+            .lean();
+
+          if (existingOrphanCoupons.length > 0) {
+            console.warn(
+              '[Referral Service] Manual review required: orphan referral reward coupon detected',
+              {
+                refereeId: referee._id.toString(),
+                orderId: cleanOrderId,
+                couponId: String(existingOrphanCoupons[0]._id),
+              }
+            );
+            return {
+              success: false,
+              rewardAmount: 0,
+              manualReviewRequired: true,
+              reason:
+                'A referral reward coupon already exists for this customer without a matching approved referral and canonical wallet ledger; manual review required.',
+            };
+          }
+
           // 4. Reject if this order already had a cancelled referral
           const cancelledOrderMatches = await Referral.find({
             orderId: order._id,
@@ -857,6 +1012,7 @@ export async function completeReferralInternal(
 
           let couponCode = existingCoupons?.[0]?.code;
           if (!couponCode) {
+            let createdCoupon = false;
             for (let attempt = 0; attempt < 5; attempt++) {
               const candidateCode = `FRIEND10-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
               try {
@@ -882,12 +1038,30 @@ export async function completeReferralInternal(
                   currentSession ? { session: currentSession } : {}
                 );
                 couponCode = candidateCode;
+                createdCoupon = true;
                 break;
               } catch (couponErr) {
-                if (!isDuplicateKeyError(couponErr) || attempt === 4) {
-                  throw couponErr;
+                const dupKind = classifyReferralDuplicateKeyError(couponErr);
+                if (dupKind === 'referral_reward_coupon_user') {
+                  throw new ReferralCouponConflictError(
+                    'Unique referral reward coupon already exists for this referee.'
+                  );
                 }
+                if (dupKind === 'coupon_code') {
+                  if (attempt < 4) {
+                    continue;
+                  }
+                  throw new Error(
+                    'Exhausted coupon code generation retries while issuing referral reward coupon.'
+                  );
+                }
+                throw couponErr;
               }
+            }
+            if (!createdCoupon) {
+              throw new Error(
+                'Exhausted coupon code generation retries while issuing referral reward coupon.'
+              );
             }
           }
 
@@ -905,14 +1079,106 @@ export async function completeReferralInternal(
         }
       );
 
+    const resolvePostCouponConflictReadOnly = async (): Promise<CompleteReferralResult> => {
+      const refereeDoc = await User.findById(cleanUserId)
+        .select('_id email')
+        .lean();
+      if (!refereeDoc) {
+        return {
+          success: false,
+          rewardAmount: 0,
+          manualReviewRequired: true,
+          reason:
+            'Referral reward coupon conflict occurred and referee account could not be verified; manual review required.',
+        };
+      }
+      const cleanEmail = refereeDoc.email ? refereeDoc.email.toLowerCase().trim() : '';
+      const approvedMatches = await Referral.find({
+        $or: [
+          { refereeId: refereeDoc._id },
+          ...(cleanEmail ? [{ referredEmail: cleanEmail }] : []),
+          { orderId: new Types.ObjectId(cleanOrderId) },
+        ],
+        status: ReferralStatus.APPROVED,
+      }).lean();
+
+      if (approvedMatches.length === 1) {
+        const existingApproved = approvedMatches[0];
+        const approvedReferralId = existingApproved._id.toString();
+        const approvedReferrerId = existingApproved.referrerId.toString();
+        const canonicalRefId = buildCanonicalReferralReferenceId(approvedReferralId);
+
+        const ledgerCredit = await WalletTransaction.findOne({
+          userId: existingApproved.referrerId,
+          referenceId: canonicalRefId,
+          type: 'credit',
+          status: TransactionStatus.COMPLETED,
+        }).lean();
+
+        if (!ledgerCredit) {
+          return {
+            success: false,
+            rewardAmount: 0,
+            referrerId: approvedReferrerId,
+            manualReviewRequired: true,
+            reason:
+              'Referral reward coupon conflict with APPROVED referral missing canonical wallet ledger; manual review required.',
+          };
+        }
+
+        if (
+          existingApproved.orderId &&
+          existingApproved.orderId.toString() === cleanOrderId
+        ) {
+          const existingCoupons = await Coupon.find({
+            assignedUserId: refereeDoc._id,
+            isReferralReward: true,
+          })
+            .select('code')
+            .limit(1)
+            .lean();
+          return {
+            success: true,
+            rewardAmount: existingApproved.rewardAmount || 200,
+            referrerId: approvedReferrerId,
+            couponCode: existingCoupons?.[0]?.code,
+            alreadyRewarded: true,
+          };
+        }
+
+        return {
+          success: false,
+          rewardAmount: 0,
+          referrerId: approvedReferrerId,
+          alreadyRewarded: true,
+          ...(existingApproved.orderId ? {} : { manualReviewRequired: true }),
+          reason: existingApproved.orderId
+            ? 'Referee has already earned a referral reward on a prior order.'
+            : 'Approved referral is already credited without a linked orderId; manual review required.',
+        };
+      }
+
+      return {
+        success: false,
+        rewardAmount: 0,
+        manualReviewRequired: true,
+        reason:
+          'A referral reward coupon already exists for this customer without a matching approved referral and canonical wallet ledger; manual review required.',
+      };
+    };
+
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         return await runOnce();
       } catch (err) {
+        if (!session && err instanceof ReferralCouponConflictError) {
+          return await resolvePostCouponConflictReadOnly();
+        }
+        const dupKind = classifyReferralDuplicateKeyError(err);
         if (
           !session &&
           attempt < 2 &&
-          (err instanceof RetryableReferralRaceError || isDuplicateKeyError(err))
+          (err instanceof RetryableReferralRaceError || dupKind === 'referral_identity')
         ) {
           await new Promise<void>((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
           continue;

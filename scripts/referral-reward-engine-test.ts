@@ -227,6 +227,7 @@ async function run(): Promise<void> {
   let coupons: SyntheticCouponRec[] = [];
   const snapshotStack: StoreSnapshot[] = [];
   let forceWalletTxCreateFailure = false;
+  let restoreSnapshotOnAbort = false;
   let delayBeforeWalletCreditMs = 0;
 
   const cloneSnapshot = (): StoreSnapshot => ({
@@ -257,6 +258,7 @@ async function run(): Promise<void> {
     coupons = [];
     snapshotStack.length = 0;
     forceWalletTxCreateFailure = false;
+    restoreSnapshotOnAbort = false;
     delayBeforeWalletCreditMs = 0;
   };
 
@@ -288,7 +290,7 @@ async function run(): Promise<void> {
         mySnap = null;
       },
       abortTransaction: async () => {
-        if (mySnap && forceWalletTxCreateFailure) {
+        if (mySnap && (forceWalletTxCreateFailure || restoreSnapshotOnAbort)) {
           restoreSnapshot(mySnap);
         }
         mySnap = null;
@@ -355,6 +357,60 @@ async function run(): Promise<void> {
     );
     return makeChain(found ? { ...found } : null);
   };
+  const assertStageBReferralPartialUniques = (
+    candidate: {
+      _id?: unknown;
+      status?: unknown;
+      refereeId?: unknown;
+      referredEmail?: unknown;
+      orderId?: unknown;
+    }
+  ): void => {
+    if (candidate.status !== ReferralStatus.APPROVED) return;
+    if (candidate.refereeId && candidate.refereeId instanceof Types.ObjectId) {
+      const dupApprovedReferee = referrals.some(
+        (r) =>
+          String(r._id) !== String(candidate._id ?? '') &&
+          r.status === ReferralStatus.APPROVED &&
+          r.refereeId &&
+          String(r.refereeId) === String(candidate.refereeId)
+      );
+      if (dupApprovedReferee) {
+        throw makeDuplicateKeyError('referrals index: refereeId_approved_unique', {
+          refereeId: 1,
+        });
+      }
+    }
+    if (typeof candidate.referredEmail === 'string') {
+      const dupApprovedEmail = referrals.some(
+        (r) =>
+          String(r._id) !== String(candidate._id ?? '') &&
+          r.status === ReferralStatus.APPROVED &&
+          typeof r.referredEmail === 'string' &&
+          r.referredEmail === candidate.referredEmail
+      );
+      if (dupApprovedEmail) {
+        throw makeDuplicateKeyError('referrals index: referredEmail_approved_unique', {
+          referredEmail: 1,
+        });
+      }
+    }
+    if (candidate.orderId && candidate.orderId instanceof Types.ObjectId) {
+      const dupApprovedOrder = referrals.some(
+        (r) =>
+          String(r._id) !== String(candidate._id ?? '') &&
+          r.status === ReferralStatus.APPROVED &&
+          r.orderId &&
+          String(r.orderId) === String(candidate.orderId)
+      );
+      if (dupApprovedOrder) {
+        throw makeDuplicateKeyError('referrals index: orderId_approved_unique', {
+          orderId: 1,
+        });
+      }
+    }
+  };
+
   ReferralModel.findOneAndUpdate = (
     filter: Record<string, unknown>,
     update: Record<string, unknown>
@@ -364,7 +420,9 @@ async function run(): Promise<void> {
     );
     if (idx === -1) return makeChain(null);
     const setObj = (update.$set as Record<string, unknown> | undefined) || {};
-    Object.assign(referrals[idx], setObj);
+    const merged = { ...referrals[idx], ...setObj };
+    assertStageBReferralPartialUniques(merged);
+    referrals[idx] = merged;
     return makeChain({ ...referrals[idx] });
   };
   ReferralModel.create = async (
@@ -413,6 +471,7 @@ async function run(): Promise<void> {
         status: d.status || ReferralStatus.PENDING,
         completedAt: d.completedAt ?? null,
       };
+      assertStageBReferralPartialUniques(rec);
       referrals.push(rec);
       created.push({ ...rec });
     }
@@ -475,7 +534,7 @@ async function run(): Promise<void> {
       .map((c) => ({ ...c }));
     return makeChain(matched);
   };
-  CouponModel.create = async (
+  const defaultCouponCreateImpl = async (
     docs: Array<Partial<SyntheticCouponRec>> | Partial<SyntheticCouponRec>
   ) => {
     const arr = Array.isArray(docs) ? docs : [docs];
@@ -483,6 +542,21 @@ async function run(): Promise<void> {
     for (const d of arr) {
       if (coupons.some((c) => c.code === d.code)) {
         throw makeDuplicateKeyError('coupons index: code_1', { code: 1 });
+      }
+      if (
+        d.isReferralReward === true &&
+        d.assignedUserId instanceof Types.ObjectId &&
+        coupons.some(
+          (c) =>
+            c.isReferralReward === true &&
+            c.assignedUserId &&
+            String(c.assignedUserId) === String(d.assignedUserId)
+        )
+      ) {
+        throw makeDuplicateKeyError('coupons index: assignedUserId_referral_reward_unique', {
+          assignedUserId: 1,
+          isReferralReward: 1,
+        });
       }
       const rec: SyntheticCouponRec = {
         _id: new Types.ObjectId(),
@@ -497,6 +571,7 @@ async function run(): Promise<void> {
     }
     return Array.isArray(docs) ? created : created[0];
   };
+  CouponModel.create = defaultCouponCreateImpl;
 
   resetTransactionTopologyCache();
 
@@ -1192,6 +1267,418 @@ async function run(): Promise<void> {
   }
 
   // =========================================================================
+  // TEST 8B: Stage B — Orphan coupon protection, E11000 classification & recovery
+  // =========================================================================
+  {
+    // 8B.1: Pre-existing orphan referral reward coupon fails closed (completeReferralInternal + approveReferral)
+    resetDb();
+    {
+      const { referrerId, refereeId, adminId } = seedPair();
+      const pendingRefId = new Types.ObjectId();
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-STAGEB-ORPHAN-1',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 4800,
+      });
+      referrals.push({
+        _id: pendingRefId,
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+      coupons.push({
+        _id: new Types.ObjectId(),
+        code: 'FRIEND10-ORPHAN1',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        isReferralReward: true,
+        assignedUserId: refereeId,
+      });
+
+      const orphanRes = await completeReferralInternal(refereeId.toString(), orderId.toString());
+      activeSessionUser = { user: { id: adminId.toString(), role: UserRole.SUPER_ADMIN } };
+      const orphanApproveRes = await approveReferral(orderId.toString());
+      activeSessionUser = null;
+
+      assert(
+        !orphanRes.success &&
+          orphanRes.manualReviewRequired === true &&
+          !orphanApproveRes.success &&
+          referrals[0].status === ReferralStatus.PENDING &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          walletTxs.length === 0 &&
+          coupons.length === 1 &&
+          coupons[0].code === 'FRIEND10-ORPHAN1',
+        'Stage B: Orphan referral reward coupon triggers manualReviewRequired without approving referral, crediting PKR 200, or modifying/duplicating coupon'
+      );
+    }
+
+    // 8B.2: code_1 collision retries up to 5 attempts and succeeds
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-STAGEB-CODE-RETRY',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5000,
+      });
+      let codeCalls = 0;
+      CouponModel.create = async (
+        docs: Array<Partial<SyntheticCouponRec>> | Partial<SyntheticCouponRec>
+      ) => {
+        codeCalls++;
+        if (codeCalls <= 2) {
+          throw makeDuplicateKeyError('coupons index: code_1 dup key: { code: "FRIEND10-DUP" }', {
+            code: 1,
+          });
+        }
+        return defaultCouponCreateImpl(docs);
+      };
+      try {
+        const retryRes = await completeReferralInternal(refereeId.toString(), orderId.toString());
+        assert(
+          retryRes.success &&
+            codeCalls === 3 &&
+            users.get(referrerId.toString())!.walletBalance === 200 &&
+            walletTxs.length === 1 &&
+            coupons.length === 1,
+          'Stage B: code_1 collision retries coupon code generation and succeeds on 3rd attempt'
+        );
+      } finally {
+        CouponModel.create = defaultCouponCreateImpl;
+      }
+    }
+
+    // 8B.3: code_1 5x exhaustion aborts TX cleanly without retrying runOnce()
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      const pendingId = new Types.ObjectId();
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-STAGEB-CODE-EXHAUST',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5000,
+      });
+      referrals.push({
+        _id: pendingId,
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const origFindOneAndUpdate = UserModel.findOneAndUpdate;
+      let lockAcquireCount = 0;
+      UserModel.findOneAndUpdate = (
+        filter: Record<string, unknown>,
+        update: Record<string, unknown>,
+        options?: { returnDocument?: 'before' | 'after' }
+      ) => {
+        if ((update.$inc as Record<string, unknown> | undefined)?.referralLockVersion !== undefined) {
+          lockAcquireCount++;
+        }
+        return (origFindOneAndUpdate as (
+          f: Record<string, unknown>,
+          u: Record<string, unknown>,
+          o?: { returnDocument?: 'before' | 'after' }
+        ) => unknown)(filter, update, options);
+      };
+
+      let createAttempts = 0;
+      CouponModel.create = async () => {
+        createAttempts++;
+        throw makeDuplicateKeyError('coupons index: code_1 dup key: { code: "FRIEND10-COL" }', {
+          code: 1,
+        });
+      };
+
+      restoreSnapshotOnAbort = true;
+      try {
+        const exhaustRes = await completeReferralInternal(
+          refereeId.toString(),
+          orderId.toString()
+        );
+        assert(
+          !exhaustRes.success &&
+            createAttempts === 5 &&
+            lockAcquireCount === 1 &&
+            referrals[0].status === ReferralStatus.PENDING &&
+            users.get(referrerId.toString())!.walletBalance === 0 &&
+            walletTxs.length === 0 &&
+            coupons.length === 0,
+          'Stage B: code_1 exhaustion stops after 5 attempts, never retries runOnce(), and rolls back TX completely'
+        );
+      } finally {
+        restoreSnapshotOnAbort = false;
+        UserModel.findOneAndUpdate = origFindOneAndUpdate;
+        CouponModel.create = defaultCouponCreateImpl;
+      }
+    }
+
+    // 8B.4: assignedUserId_referral_reward_unique never retries random code generation;
+    //       aborts TX and resolves read-only (manualReviewRequired if orphan, replay if valid APPROVED+ledger)
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      const pendingId = new Types.ObjectId();
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-STAGEB-COUPON-UNIQUE-1',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5200,
+      });
+      referrals.push({
+        _id: pendingId,
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      let couponCreateCalls = 0;
+      CouponModel.create = async () => {
+        couponCreateCalls++;
+        throw makeDuplicateKeyError(
+          'coupons index: assignedUserId_referral_reward_unique',
+          { assignedUserId: 1, isReferralReward: 1 }
+        );
+      };
+      restoreSnapshotOnAbort = true;
+      try {
+        const conflictOrphanRes = await completeReferralInternal(
+          refereeId.toString(),
+          orderId.toString()
+        );
+        assert(
+          !conflictOrphanRes.success &&
+            conflictOrphanRes.manualReviewRequired === true &&
+            couponCreateCalls === 1 &&
+            referrals[0].status === ReferralStatus.PENDING &&
+            users.get(referrerId.toString())!.walletBalance === 0 &&
+            walletTxs.length === 0,
+          'Stage B: assignedUserId_referral_reward_unique does NOT retry code gen, rolls back TX, and flags manualReviewRequired when no APPROVED+ledger exists'
+        );
+      } finally {
+        restoreSnapshotOnAbort = false;
+        CouponModel.create = defaultCouponCreateImpl;
+      }
+
+      // 8B.4b: When conflict occurred because another TX committed APPROVED+ledger+coupon, post-abort read returns replay
+      resetDb();
+      const pair2 = seedPair();
+      const o2 = new Types.ObjectId();
+      const ref2Id = new Types.ObjectId();
+      orders.set(o2.toString(), {
+        _id: o2,
+        orderNumber: 'OX-STAGEB-COUPON-UNIQUE-2',
+        userId: pair2.refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5400,
+      });
+      referrals.push({
+        _id: ref2Id,
+        referrerId: pair2.referrerId,
+        refereeId: pair2.refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      let simulatedWinnerInjected = false;
+      CouponModel.create = async () => {
+        if (!simulatedWinnerInjected) {
+          simulatedWinnerInjected = true;
+          throw makeDuplicateKeyError(
+            'coupons index: assignedUserId_referral_reward_unique',
+            { assignedUserId: 1, isReferralReward: 1 }
+          );
+        }
+        return defaultCouponCreateImpl([]);
+      };
+      // Restore snapshot on abort, then simulate that concurrent winner committed before post-abort read
+      const origStartSession = mongoose.startSession;
+      mongoose.startSession = (async () => {
+        let mySnap: StoreSnapshot | null = null;
+        return {
+          inTransaction: () => true,
+          startTransaction: () => {
+            mySnap = cloneSnapshot();
+          },
+          commitTransaction: async () => {
+            mySnap = null;
+          },
+          abortTransaction: async () => {
+            if (mySnap) {
+              restoreSnapshot(mySnap);
+              // Simulate concurrent winner already committed before post-abort check
+              referrals[0].status = ReferralStatus.APPROVED;
+              referrals[0].orderId = o2;
+              walletTxs.push({
+                _id: new Types.ObjectId(),
+                userId: pair2.referrerId,
+                amount: 200,
+                type: 'credit',
+                description: 'Winner credit',
+                referenceId: `REF-${ref2Id.toString()}`,
+                balanceAfter: 200,
+                status: TransactionStatus.COMPLETED,
+              });
+              users.get(pair2.referrerId.toString())!.walletBalance = 200;
+              coupons.push({
+                _id: new Types.ObjectId(),
+                code: 'FRIEND10-WINNER',
+                type: CouponType.PERCENTAGE,
+                value: 10,
+                isReferralReward: true,
+                assignedUserId: pair2.refereeId,
+              });
+            }
+            mySnap = null;
+          },
+          endSession: async () => undefined,
+        };
+      }) as unknown as typeof mongoose.startSession;
+
+      try {
+        const conflictReplayRes = await completeReferralInternal(
+          pair2.refereeId.toString(),
+          o2.toString()
+        );
+        assert(
+          conflictReplayRes.success &&
+            conflictReplayRes.alreadyRewarded === true &&
+            conflictReplayRes.couponCode === 'FRIEND10-WINNER' &&
+            users.get(pair2.referrerId.toString())!.walletBalance === 200 &&
+            walletTxs.length === 1 &&
+            coupons.length === 1,
+          'Stage B: assignedUserId_referral_reward_unique recovers cleanly via replay when winner committed APPROVED + canonical ledger'
+        );
+      } finally {
+        mongoose.startSession = origStartSession;
+        CouponModel.create = defaultCouponCreateImpl;
+      }
+    }
+
+    // 8B.5: Referral identity E11000 (refereeId_approved_unique) triggers bounded retry and resolves idempotently
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      const refId = new Types.ObjectId();
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-STAGEB-REF-DUP',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5500,
+      });
+      referrals.push({
+        _id: refId,
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const origRefFindOneAndUpdate = ReferralModel.findOneAndUpdate;
+      let simulatedRace = false;
+      ReferralModel.findOneAndUpdate = (
+        filter: Record<string, unknown>,
+        update: Record<string, unknown>
+      ) => {
+        if (!simulatedRace) {
+          simulatedRace = true;
+          // Winner commits before our write completes
+          referrals[0].status = ReferralStatus.APPROVED;
+          referrals[0].orderId = orderId;
+          walletTxs.push({
+            _id: new Types.ObjectId(),
+            userId: referrerId,
+            amount: 200,
+            type: 'credit',
+            description: 'Winner credit',
+            referenceId: `REF-${refId.toString()}`,
+            balanceAfter: 200,
+            status: TransactionStatus.COMPLETED,
+          });
+          users.get(referrerId.toString())!.walletBalance = 200;
+          coupons.push({
+            _id: new Types.ObjectId(),
+            code: 'FRIEND10-REFWIN',
+            type: CouponType.PERCENTAGE,
+            value: 10,
+            isReferralReward: true,
+            assignedUserId: refereeId,
+          });
+          return makeChain(
+            Promise.reject(
+              makeDuplicateKeyError('referrals index: refereeId_approved_unique', {
+                refereeId: 1,
+              })
+            )
+          );
+        }
+        return (origRefFindOneAndUpdate as (
+          f: Record<string, unknown>,
+          u: Record<string, unknown>
+        ) => unknown)(filter, update);
+      };
+
+      try {
+        const dupRes = await completeReferralInternal(refereeId.toString(), orderId.toString());
+        assert(
+          dupRes.success &&
+            dupRes.alreadyRewarded === true &&
+            dupRes.couponCode === 'FRIEND10-REFWIN' &&
+            users.get(referrerId.toString())!.walletBalance === 200 &&
+            walletTxs.length === 1 &&
+            coupons.length === 1,
+          'Stage B: refereeId_approved_unique E11000 triggers bounded runOnce() retry and resolves to idempotent replay'
+        );
+      } finally {
+        ReferralModel.findOneAndUpdate = origRefFindOneAndUpdate;
+      }
+    }
+  }
+
+  // =========================================================================
   // TEST 9: MockDb consistency (offline non-connected mode)
   // =========================================================================
   {
@@ -1340,6 +1827,61 @@ async function run(): Promise<void> {
         MockDb.getWalletBalance(mockReferrerId) === balStart + 200,
       'MockDb refuses to auto-credit historical APPROVED referral without canonical REF-${id} ledger'
     );
+
+    // Stage B MockDb orphan referral reward coupon protection
+    const mockOrphanReferee = `mock-orphan-ref-${Date.now()}`;
+    MockDb.addUser({
+      _id: mockOrphanReferee,
+      name: 'Mock Orphan Referee',
+      email: 'mock-orphan@oxshoes.pk',
+      role: UserRole.CUSTOMER,
+      isActive: true,
+      isDeleted: false,
+      referredBy: mockReferrerId,
+    });
+    const mockOrphanPending = MockDb.addReferral({
+      referrerId: mockReferrerId,
+      refereeId: mockOrphanReferee,
+      referredEmail: 'mock-orphan@oxshoes.pk',
+      code: 'MOCK200',
+      rewardAmount: 200,
+      status: ReferralStatus.PENDING,
+    });
+    const mockOrphanOrder = MockDb.createOrder({
+      orderNumber: `OX-MOCK-ORPH-${Date.now()}`,
+      userId: mockOrphanReferee,
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+      totalAmount: 5200,
+      orderItems: [],
+    });
+    MockDb.addCoupon({
+      code: `FRIEND10-MOCKORPH-${Date.now()}`,
+      type: CouponType.PERCENTAGE,
+      value: 10,
+      isReferralReward: true,
+      assignedUserId: mockOrphanReferee,
+    });
+    const couponsBeforeOrphan = MockDb.getAllCoupons().filter(
+      (c) => c.isReferralReward === true && String(c.assignedUserId) === mockOrphanReferee
+    ).length;
+    const mockOrphanRes = await completeReferralInternal(
+      mockOrphanReferee,
+      mockOrphanOrder._id.toString()
+    );
+    const couponsAfterOrphan = MockDb.getAllCoupons().filter(
+      (c) => c.isReferralReward === true && String(c.assignedUserId) === mockOrphanReferee
+    ).length;
+    assert(
+      !mockOrphanRes.success &&
+        mockOrphanRes.manualReviewRequired === true &&
+        mockOrphanPending.status === ReferralStatus.PENDING &&
+        MockDb.getWalletBalance(mockReferrerId) === balStart + 200 &&
+        couponsBeforeOrphan === 1 &&
+        couponsAfterOrphan === 1,
+      'MockDb blocks referral completion and flags manualReviewRequired when orphan referral reward coupon exists'
+    );
+
     activeSessionUser = null;
   }
 

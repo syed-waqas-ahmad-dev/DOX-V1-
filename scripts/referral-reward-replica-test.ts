@@ -18,6 +18,7 @@ import Module, { createRequire } from 'node:module';
 import mongoose, { Types } from 'mongoose';
 import {
   Courier,
+  CouponType,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -33,7 +34,8 @@ import { Referral } from '../models/Referral';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { Coupon } from '../models/Coupon';
 import { resetTransactionTopologyCache } from '../lib/services/wallet.service';
-import { disconnectFromDatabase } from '../lib/db/connect';
+import { disconnectFromDatabase, extractMongoHostInfo } from '../lib/db/connect';
+import { MigrationRecord, runMigrations } from '../lib/db/migrate';
 
 const ISOLATED_DB_NAME = 'ox_shoes_referral_isolated_test';
 
@@ -175,16 +177,47 @@ async function run(): Promise<void> {
     await mongoose.connect(replica.uri, {
       dbName: ISOLATED_DB_NAME,
       serverSelectionTimeoutMS: 10000,
+      autoIndex: false,
     });
     resetTransactionTopologyCache();
 
-    // Ensure schema indexes exist cleanly in our ephemeral isolated test DB
+    // Ensure User, Order, WalletTransaction indexes exist, and create ONLY pre-Stage-B
+    // baseline indexes on Referral and Coupon so R0 tests Step 011 additive migration cleanly.
     await Promise.all([
       User.createIndexes(),
       Order.createIndexes(),
-      Referral.createIndexes(),
       WalletTransaction.createIndexes(),
-      Coupon.createIndexes(),
+      Referral.collection.createIndex({ referrerId: 1 }, { name: 'referrerId_1' }),
+      Referral.collection.createIndex({ orderId: 1 }, { name: 'orderId_1' }),
+      Referral.collection.createIndex({ refereeId: 1 }, { name: 'refereeId_1' }),
+      Referral.collection.createIndex({ code: 1 }, { name: 'code_1' }),
+      Referral.collection.createIndex({ status: 1 }, { name: 'status_1' }),
+      Referral.collection.createIndex({ referrerId: 1, status: 1 }, { name: 'referrerId_1_status_1' }),
+      Referral.collection.createIndex({ code: 1, status: 1 }, { name: 'code_1_status_1' }),
+      Referral.collection.createIndex(
+        { referrerId: 1, refereeId: 1 },
+        {
+          unique: true,
+          name: 'referrerId_1_refereeId_1',
+          partialFilterExpression: { refereeId: { $type: 'objectId' } },
+        }
+      ),
+      Referral.collection.createIndex(
+        { referrerId: 1, referredEmail: 1 },
+        {
+          unique: true,
+          name: 'referrerId_1_referredEmail_1',
+          partialFilterExpression: { referredEmail: { $type: 'string' } },
+        }
+      ),
+      Coupon.collection.createIndex({ code: 1 }, { unique: true, name: 'code_1' }),
+      Coupon.collection.createIndex({ assignedUserId: 1 }, { name: 'assignedUserId_1' }),
+      Coupon.collection.createIndex({ expiresAt: 1 }, { name: 'expiresAt_1' }),
+      Coupon.collection.createIndex({ isActive: 1 }, { name: 'isActive_1' }),
+      Coupon.collection.createIndex(
+        { code: 1, isActive: 1, expiresAt: 1 },
+        { name: 'code_1_isActive_1_expiresAt_1' }
+      ),
     ]);
 
     const admin = mongoose.connection.db?.admin();
@@ -198,6 +231,88 @@ async function run(): Promise<void> {
     for (const h of hello.hosts || []) {
       const hostName = h.split(':')[0]?.toLowerCase() ?? '';
       assert(hostName === '127.0.0.1' || hostName === 'localhost', `Refused non-local host: ${h}`);
+    }
+
+    const expectedHost = extractMongoHostInfo(replica.uri).hosts.join(',');
+
+    // =========================================================================
+    // R0: Step 011 migration (dry-run & apply) through runMigrations() on real RS
+    // =========================================================================
+    {
+      await disconnectFromDatabase();
+      const dryReport = await runMigrations({
+        onlyStep: '011_create_referral_reward_unique_indexes',
+        dryRun: true,
+        expectedDb: ISOLATED_DB_NAME,
+        expectedHost,
+      });
+      assert.equal(dryReport.success, true, `Step 011 dryRun failed: ${dryReport.errors?.join('; ')}`);
+      const dryRecords = await MigrationRecord.countDocuments({
+        name: '011_create_referral_reward_unique_indexes',
+      });
+      assert.equal(dryRecords, 0, 'Dry-run must NOT write MigrationRecord');
+
+      const preApplyRefIdx = await Referral.collection.indexes();
+      const preApplyCouponIdx = await Coupon.collection.indexes();
+      assert(
+        !preApplyRefIdx.some((i) => i.name === 'refereeId_approved_unique') &&
+          !preApplyRefIdx.some((i) => i.name === 'referredEmail_approved_unique') &&
+          !preApplyRefIdx.some((i) => i.name === 'orderId_approved_unique') &&
+          !preApplyCouponIdx.some((i) => i.name === 'assignedUserId_referral_reward_unique'),
+        'Dry-run must NOT create Stage B indexes'
+      );
+
+      await disconnectFromDatabase();
+      const applyReport = await runMigrations({
+        onlyStep: '011_create_referral_reward_unique_indexes',
+        dryRun: false,
+        confirmProduction: true,
+        expectedDb: ISOLATED_DB_NAME,
+        expectedHost,
+      });
+      assert.equal(applyReport.success, true, `Step 011 apply failed: ${applyReport.errors?.join('; ')}`);
+      const applyRecords = await MigrationRecord.countDocuments({
+        name: '011_create_referral_reward_unique_indexes',
+      });
+      assert.equal(applyRecords, 1, 'Apply must record 011_create_referral_reward_unique_indexes once');
+
+      const postRefIdx = await Referral.collection.indexes();
+      const postCouponIdx = await Coupon.collection.indexes();
+      assert(
+        postRefIdx.some((i) => i.name === 'refereeId_1' && !i.unique) &&
+          postRefIdx.some((i) => i.name === 'orderId_1' && !i.unique) &&
+          postCouponIdx.some((i) => i.name === 'assignedUserId_1' && !i.unique),
+        'Pre-existing non-unique lookup indexes must coexist and remain intact'
+      );
+
+      const refereeUniq = postRefIdx.find((i) => i.name === 'refereeId_approved_unique');
+      const emailUniq = postRefIdx.find((i) => i.name === 'referredEmail_approved_unique');
+      const orderUniq = postRefIdx.find((i) => i.name === 'orderId_approved_unique');
+      const couponUniq = postCouponIdx.find((i) => i.name === 'assignedUserId_referral_reward_unique');
+
+      assert(refereeUniq?.unique === true);
+      assert.deepEqual(refereeUniq.partialFilterExpression, {
+        status: ReferralStatus.APPROVED,
+        refereeId: { $type: 'objectId' },
+      });
+      assert(emailUniq?.unique === true);
+      assert.deepEqual(emailUniq.partialFilterExpression, {
+        status: ReferralStatus.APPROVED,
+        referredEmail: { $type: 'string' },
+      });
+      assert(orderUniq?.unique === true);
+      assert.deepEqual(orderUniq.partialFilterExpression, {
+        status: ReferralStatus.APPROVED,
+        orderId: { $type: 'objectId' },
+      });
+      assert(couponUniq?.unique === true);
+      assert.deepEqual(couponUniq.partialFilterExpression, {
+        isReferralReward: true,
+        assignedUserId: { $type: 'objectId' },
+      });
+
+      passed++;
+      console.log('PASS R0: Step 011 dry-run & apply verified on real RS with coexistence intact');
     }
 
     const { completeReferralInternal } = await import('../lib/services/referral.service');
@@ -682,7 +797,442 @@ async function run(): Promise<void> {
       console.log('PASS R4 & R5: Missing-ledger manual review & approveReferral() delegation verified on real RS');
     }
 
-    console.log(`\nReplica Set Summary: ${passed}/4 scenario suites passed`);
+    // =========================================================================
+    // R6: Direct MongoDB E11000 enforcement & partial filter boundaries
+    // =========================================================================
+    await clearAllCollections();
+    {
+      const rUser1 = new Types.ObjectId();
+      const rUser2 = new Types.ObjectId();
+      const rUser3 = new Types.ObjectId();
+      const refereeA = new Types.ObjectId();
+      const refereeB = new Types.ObjectId();
+      const orderA = new Types.ObjectId();
+      const orderB = new Types.ObjectId();
+      const orderC = new Types.ObjectId();
+
+      await Referral.create({
+        referrerId: rUser1,
+        refereeId: refereeA,
+        orderId: orderA,
+        referredEmail: 'partial-a@oxshoes.pk',
+        code: 'PARTA1',
+        rewardAmount: 200,
+        status: ReferralStatus.APPROVED,
+      });
+
+      const expectDup = async (fn: () => Promise<unknown>, indexFragment: string, label: string) => {
+        let threw = false;
+        try {
+          await fn();
+        } catch (err: unknown) {
+          threw = true;
+          const e = err as { code?: number; message?: string };
+          assert.equal(e.code, 11000, `${label}: expected E11000`);
+          assert(
+            String(e.message || '').includes(indexFragment),
+            `${label}: expected ${indexFragment}, got ${String(e.message)}`
+          );
+        }
+        assert(threw, `${label}: expected duplicate key rejection`);
+      };
+
+      // Duplicate APPROVED refereeId across different referrer/email/orderId
+      await expectDup(
+        () =>
+          Referral.create({
+            referrerId: rUser2,
+            refereeId: refereeA,
+            orderId: orderB,
+            referredEmail: 'partial-b@oxshoes.pk',
+            code: 'PARTB1',
+            rewardAmount: 200,
+            status: ReferralStatus.APPROVED,
+          }),
+        'refereeId_approved_unique',
+        'R6 refereeId_approved_unique'
+      );
+
+      // Duplicate APPROVED referredEmail across different referrer/refereeId/orderId
+      await expectDup(
+        () =>
+          Referral.create({
+            referrerId: rUser2,
+            refereeId: refereeB,
+            orderId: orderB,
+            referredEmail: 'partial-a@oxshoes.pk',
+            code: 'PARTB2',
+            rewardAmount: 200,
+            status: ReferralStatus.APPROVED,
+          }),
+        'referredEmail_approved_unique',
+        'R6 referredEmail_approved_unique'
+      );
+
+      // Duplicate APPROVED orderId across different referrer/refereeId/email
+      await expectDup(
+        () =>
+          Referral.create({
+            referrerId: rUser3,
+            refereeId: refereeB,
+            orderId: orderA,
+            referredEmail: 'partial-c@oxshoes.pk',
+            code: 'PARTC1',
+            rewardAmount: 200,
+            status: ReferralStatus.APPROVED,
+          }),
+        'orderId_approved_unique',
+        'R6 orderId_approved_unique'
+      );
+
+      // Partial filter allows multiple PENDING and CANCELLED claims for same refereeId/email/orderId
+      await Referral.create({
+        referrerId: rUser2,
+        refereeId: refereeA,
+        orderId: orderA,
+        referredEmail: 'partial-a@oxshoes.pk',
+        code: 'PARTB3',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+      });
+      await Referral.create({
+        referrerId: rUser3,
+        refereeId: refereeA,
+        orderId: orderA,
+        referredEmail: 'partial-a@oxshoes.pk',
+        code: 'PARTC3',
+        rewardAmount: 200,
+        status: ReferralStatus.CANCELLED,
+      });
+
+      // Null refereeId/orderId/referredEmail on APPROVED are excluded from partial unique indexes
+      await Referral.collection.insertOne({
+        referrerId: rUser2,
+        refereeId: null,
+        orderId: null,
+        referredEmail: null,
+        code: 'NULLA1',
+        rewardAmount: 200,
+        status: ReferralStatus.APPROVED,
+      });
+      await Referral.collection.insertOne({
+        referrerId: rUser3,
+        refereeId: null,
+        orderId: null,
+        referredEmail: null,
+        code: 'NULLB1',
+        rewardAmount: 200,
+        status: ReferralStatus.APPROVED,
+      });
+
+      // Coupon unique partial index: assignedUserId_referral_reward_unique
+      await Coupon.create({
+        code: 'FRIEND10-RSU1',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        isReferralReward: true,
+        assignedUserId: refereeA,
+        startsAt: new Date(),
+        expiresAt: new Date(Date.now() + 86400000),
+        isActive: true,
+      });
+      await expectDup(
+        () =>
+          Coupon.create({
+            code: 'FRIEND10-RSU2',
+            type: CouponType.PERCENTAGE,
+            value: 10,
+            isReferralReward: true,
+            assignedUserId: refereeA,
+            startsAt: new Date(),
+            expiresAt: new Date(Date.now() + 86400000),
+            isActive: true,
+          }),
+        'assignedUserId_referral_reward_unique',
+        'R6 assignedUserId_referral_reward_unique'
+      );
+
+      // Non-referral coupons and null assignedUserId coupons are excluded by partial filter
+      await Coupon.create({
+        code: 'PROMO-RS1',
+        type: CouponType.PERCENTAGE,
+        value: 15,
+        isReferralReward: false,
+        assignedUserId: refereeA,
+        startsAt: new Date(),
+        expiresAt: new Date(Date.now() + 86400000),
+        isActive: true,
+      });
+      await Coupon.create({
+        code: 'PROMO-RS2',
+        type: CouponType.PERCENTAGE,
+        value: 20,
+        isReferralReward: false,
+        assignedUserId: refereeA,
+        startsAt: new Date(),
+        expiresAt: new Date(Date.now() + 86400000),
+        isActive: true,
+      });
+      await Coupon.collection.insertOne({
+        code: 'FRIEND10-NULL1',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        isReferralReward: true,
+        assignedUserId: null,
+        startsAt: new Date(),
+        expiresAt: new Date(Date.now() + 86400000),
+        isActive: true,
+      });
+      await Coupon.collection.insertOne({
+        code: 'FRIEND10-NULL2',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        isReferralReward: true,
+        assignedUserId: null,
+        startsAt: new Date(),
+        expiresAt: new Date(Date.now() + 86400000),
+        isActive: true,
+      });
+
+      void orderC;
+      passed++;
+      console.log('PASS R6: Direct MongoDB E11000 & partialFilterExpression exclusions verified on real RS');
+    }
+
+    // =========================================================================
+    // R7: Orphan referral reward coupon protection on real RS transaction
+    // =========================================================================
+    await clearAllCollections();
+    {
+      const superAdmin = await User.create({
+        name: 'RS Orphan Admin',
+        email: 'rs-orph-adm@oxshoes.pk',
+        phone: '+923001111700',
+        role: UserRole.SUPER_ADMIN,
+        referralCode: 'RSORPH0',
+      });
+      const referrer = await User.create({
+        name: 'Orphan Referrer',
+        email: 'orph-ref@oxshoes.pk',
+        phone: '+923001111701',
+        role: UserRole.CUSTOMER,
+        referralCode: 'ORPHREF',
+        walletBalance: 0,
+      });
+      const referee = await User.create({
+        name: 'Orphan Referee',
+        email: 'orph-friend@oxshoes.pk',
+        phone: '+923001111702',
+        role: UserRole.CUSTOMER,
+        referralCode: 'ORPHFRD',
+        referredBy: referrer._id,
+      });
+      const pendingRef = await Referral.create({
+        referrerId: referrer._id,
+        refereeId: referee._id,
+        referredEmail: referee.email,
+        code: 'ORPHREF',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+      });
+      const order = await Order.create({
+        orderNumber: 'OX-RS-R7-01',
+        userId: referee._id,
+        orderItems: [dummyOrderItem()],
+        subtotal: 4400,
+        totalAmount: 4400,
+        shippingAddress: dummyAddress(referee.name),
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PAID,
+        courier: Courier.TCS,
+      });
+      const orphanCoupon = await Coupon.create({
+        code: 'FRIEND10-RSORPHAN',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        isReferralReward: true,
+        assignedUserId: referee._id,
+        startsAt: new Date(),
+        expiresAt: new Date(Date.now() + 86400000),
+        isActive: true,
+      });
+
+      const resDirect = await completeReferralInternal(
+        referee._id.toString(),
+        order._id.toString()
+      );
+      activeAuthSession = {
+        user: { id: superAdmin._id.toString(), role: UserRole.SUPER_ADMIN, email: superAdmin.email },
+      };
+      const resAction = await approveReferral(order._id.toString());
+      activeAuthSession = null;
+
+      const refAfter = await Referral.findById(pendingRef._id).lean();
+      const referrerAfter = await User.findById(referrer._id).lean();
+      const txsAfter = await WalletTransaction.find({ userId: referrer._id }).lean();
+      const couponsAfter = await Coupon.find({
+        assignedUserId: referee._id,
+        isReferralReward: true,
+      }).lean();
+
+      assert.equal(resDirect.success, false);
+      assert.equal(resDirect.manualReviewRequired, true);
+      assert.equal(resAction.success, false);
+      assert.equal(refAfter?.status, ReferralStatus.PENDING);
+      assert.equal(referrerAfter?.walletBalance, 0);
+      assert.equal(txsAfter.length, 0);
+      assert.equal(couponsAfter.length, 1);
+      assert.equal(couponsAfter[0]._id.toString(), orphanCoupon._id.toString());
+      assert.equal(couponsAfter[0].code, 'FRIEND10-RSORPHAN');
+      assert.equal(couponsAfter[0].isActive, true);
+
+      passed++;
+      console.log('PASS R7: Orphan referral reward coupon fails closed on real RS without mutating referral, wallet, or coupon');
+    }
+
+    // =========================================================================
+    // R8: code_1 collision retry vs assignedUserId_referral_reward_unique TX abort
+    // =========================================================================
+    await clearAllCollections();
+    {
+      // R8a: code_1 collision retries and commits cleanly
+      const referrerA = await User.create({
+        name: 'CodeRetry Referrer',
+        email: 'coderetry-ref@oxshoes.pk',
+        phone: '+923001111801',
+        role: UserRole.CUSTOMER,
+        referralCode: 'CDRET01',
+        walletBalance: 0,
+      });
+      const refereeA = await User.create({
+        name: 'CodeRetry Referee',
+        email: 'coderetry-fr@oxshoes.pk',
+        phone: '+923001111802',
+        role: UserRole.CUSTOMER,
+        referralCode: 'CDRET02',
+        referredBy: referrerA._id,
+      });
+      const orderA = await Order.create({
+        orderNumber: 'OX-RS-R8A-01',
+        userId: refereeA._id,
+        orderItems: [dummyOrderItem()],
+        subtotal: 4900,
+        totalAmount: 4900,
+        shippingAddress: dummyAddress(refereeA.name),
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PAID,
+        courier: Courier.TCS,
+      });
+
+      const origCouponCreate = Coupon.create.bind(Coupon);
+      let codeCollisionCalls = 0;
+      (Coupon as unknown as { create: unknown }).create = async (
+        docs: unknown,
+        options?: unknown
+      ) => {
+        codeCollisionCalls++;
+        if (codeCollisionCalls === 1) {
+          throw Object.assign(
+            new Error('E11000 duplicate key error collection: coupons index: code_1'),
+            { code: 11000, keyPattern: { code: 1 } }
+          );
+        }
+        return (origCouponCreate as (d: unknown, o?: unknown) => Promise<unknown>)(docs, options);
+      };
+      try {
+        const retrySuccess = await completeReferralInternal(
+          refereeA._id.toString(),
+          orderA._id.toString()
+        );
+        const freshRefA = await User.findById(referrerA._id).lean();
+        const couponsA = await Coupon.find({ assignedUserId: refereeA._id }).lean();
+        assert.equal(retrySuccess.success, true);
+        assert.equal(codeCollisionCalls, 2);
+        assert.equal(freshRefA?.walletBalance, 200);
+        assert.equal(couponsA.length, 1);
+      } finally {
+        (Coupon as unknown as { create: unknown }).create = origCouponCreate;
+      }
+
+      // R8b: assignedUserId_referral_reward_unique conflict aborts TX immediately without retrying code gen
+      const referrerB = await User.create({
+        name: 'CouponUnique Referrer',
+        email: 'cuniq-ref@oxshoes.pk',
+        phone: '+923001111803',
+        role: UserRole.CUSTOMER,
+        referralCode: 'CUNQ01',
+        walletBalance: 0,
+      });
+      const refereeB = await User.create({
+        name: 'CouponUnique Referee',
+        email: 'cuniq-fr@oxshoes.pk',
+        phone: '+923001111804',
+        role: UserRole.CUSTOMER,
+        referralCode: 'CUNQ02',
+        referredBy: referrerB._id,
+      });
+      const pendingB = await Referral.create({
+        referrerId: referrerB._id,
+        refereeId: refereeB._id,
+        referredEmail: refereeB.email,
+        code: 'CUNQ01',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+      });
+      const orderB = await Order.create({
+        orderNumber: 'OX-RS-R8B-01',
+        userId: refereeB._id,
+        orderItems: [dummyOrderItem()],
+        subtotal: 5100,
+        totalAmount: 5100,
+        shippingAddress: dummyAddress(refereeB.name),
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PAID,
+        courier: Courier.TCS,
+      });
+
+      let uniqConflictCalls = 0;
+      (Coupon as unknown as { create: unknown }).create = async () => {
+        uniqConflictCalls++;
+        throw Object.assign(
+          new Error(
+            'E11000 duplicate key error collection: coupons index: assignedUserId_referral_reward_unique'
+          ),
+          { code: 11000, keyPattern: { assignedUserId: 1, isReferralReward: 1 } }
+        );
+      };
+
+      try {
+        const conflictRes = await completeReferralInternal(
+          refereeB._id.toString(),
+          orderB._id.toString()
+        );
+        const refBAfter = await Referral.findById(pendingB._id).lean();
+        const referrerBAfter = await User.findById(referrerB._id).lean();
+        const refereeBAfter = await User.findById(refereeB._id)
+          .select('referralLockVersion')
+          .lean();
+        const txsBAfter = await WalletTransaction.find({ userId: referrerB._id }).lean();
+
+        assert.equal(conflictRes.success, false);
+        assert.equal(conflictRes.manualReviewRequired, true);
+        assert.equal(uniqConflictCalls, 1, 'Must NOT retry code generation on user-uniqueness conflict');
+        assert.equal(refBAfter?.status, ReferralStatus.PENDING, 'Referral must roll back on TX abort');
+        assert.equal(referrerBAfter?.walletBalance, 0, 'Wallet balance must roll back on TX abort');
+        assert.equal(refereeBAfter?.referralLockVersion, 0, 'Lock version must roll back on TX abort');
+        assert.equal(txsBAfter.length, 0, 'WalletTransaction must roll back on TX abort');
+      } finally {
+        (Coupon as unknown as { create: unknown }).create = origCouponCreate;
+      }
+
+      passed++;
+      console.log('PASS R8: Real RS differentiates code_1 retry from assignedUserId_referral_reward_unique TX abort');
+    }
+
+    console.log(`\nReplica Set Summary: ${passed}/8 scenario suites passed`);
   } finally {
     activeAuthSession = null;
     if (mongoose.connection.readyState === 1) {

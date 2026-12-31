@@ -60,6 +60,7 @@ import {
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
+  ReferralStatus,
   UserRole,
 } from '../types';
 import { User } from '../models/User';
@@ -2670,13 +2671,20 @@ async function run(): Promise<void> {
       'executeStep007',
       'executeStep009',
       'executeStep010',
+      'executeStep011',
       'executeOrderStringPartialUniqueStep',
     ]) {
       assert.equal(privateSymbol in migrateMod, false, `Must not export private symbol ${privateSymbol}`);
     }
 
     assert.equal(Object.isFrozen(migrationRegistry), true, 'migrationRegistry array must be frozen');
-    assert.ok(migrationRegistry.length >= 10, 'Expected all registered migration metadata entries');
+    assert.ok(migrationRegistry.length >= 11, 'Expected all registered migration metadata entries');
+    const step011Meta = migrationRegistry.find(
+      (entry) => entry.name === '011_create_referral_reward_unique_indexes'
+    );
+    assert.ok(step011Meta, 'Expected 011_create_referral_reward_unique_indexes metadata entry');
+    assert.equal(step011Meta.hasDryRun, true);
+    assert.equal(step011Meta.hasDown, false);
     assert.throws(() => {
       (migrationRegistry as unknown as Array<unknown>).push({ name: 'fake' });
     }, TypeError);
@@ -2817,6 +2825,489 @@ async function run(): Promise<void> {
         cache.conn = null;
         cache.promise = null;
       }
+    }
+  });
+
+  await test('A21 (Stage B): Referral & Coupon schemas define all 4 partial unique indexes while preserving legacy lookup indexes', () => {
+    const refIndexes = Referral.schema.indexes();
+    const couponIndexes = Coupon.schema.indexes();
+
+    const refIdUniq = refIndexes.find(([, opts]) => opts.name === 'refereeId_approved_unique');
+    const emailUniq = refIndexes.find(([, opts]) => opts.name === 'referredEmail_approved_unique');
+    const orderUniq = refIndexes.find(([, opts]) => opts.name === 'orderId_approved_unique');
+    const couponUniq = couponIndexes.find(
+      ([, opts]) => opts.name === 'assignedUserId_referral_reward_unique'
+    );
+
+    assert.ok(refIdUniq, 'Missing refereeId_approved_unique on Referral');
+    assert.deepEqual(refIdUniq[0], { refereeId: 1 });
+    assert.equal(refIdUniq[1].unique, true);
+    assert.deepEqual(refIdUniq[1].partialFilterExpression, {
+      status: ReferralStatus.APPROVED,
+      refereeId: { $type: 'objectId' },
+    });
+
+    assert.ok(emailUniq, 'Missing referredEmail_approved_unique on Referral');
+    assert.deepEqual(emailUniq[0], { referredEmail: 1 });
+    assert.equal(emailUniq[1].unique, true);
+    assert.deepEqual(emailUniq[1].partialFilterExpression, {
+      status: ReferralStatus.APPROVED,
+      referredEmail: { $type: 'string' },
+    });
+
+    assert.ok(orderUniq, 'Missing orderId_approved_unique on Referral');
+    assert.deepEqual(orderUniq[0], { orderId: 1 });
+    assert.equal(orderUniq[1].unique, true);
+    assert.deepEqual(orderUniq[1].partialFilterExpression, {
+      status: ReferralStatus.APPROVED,
+      orderId: { $type: 'objectId' },
+    });
+
+    assert.ok(couponUniq, 'Missing assignedUserId_referral_reward_unique on Coupon');
+    assert.deepEqual(couponUniq[0], { assignedUserId: 1, isReferralReward: 1 });
+    assert.equal(couponUniq[1].unique, true);
+    assert.deepEqual(couponUniq[1].partialFilterExpression, {
+      isReferralReward: true,
+      assignedUserId: { $type: 'objectId' },
+    });
+
+    // Legacy / coexisting indexes preserved
+    assert.ok(
+      refIndexes.some(([k, o]) => k.referrerId === 1 && k.refereeId === 1 && o.unique === true),
+      'referrerId+refereeId unique index must remain intact'
+    );
+    assert.ok(
+      refIndexes.some(([k, o]) => k.referrerId === 1 && k.referredEmail === 1 && o.unique === true),
+      'referrerId+referredEmail unique index must remain intact'
+    );
+    assert.equal(Boolean(Referral.schema.path('refereeId')?.options?.index), true);
+    assert.equal(Boolean(Referral.schema.path('orderId')?.options?.index), true);
+    assert.equal(Boolean(Coupon.schema.path('assignedUserId')?.options?.index), true);
+  });
+
+  await test('A22 (Stage B): Step 011 coexists with refereeId_1/orderId_1/assignedUserId_1, respects dryRun, applies cleanly, and skips idempotently', async () => {
+    const origRefIndexes = Referral.collection.indexes;
+    const origRefCreateIndex = Referral.collection.createIndex;
+    const origRefDropIndex = Referral.collection.dropIndex;
+    const origRefCountDocs = Referral.countDocuments;
+    const origRefAggregate = Referral.aggregate;
+    const origRefDbDesc = Object.getOwnPropertyDescriptor(Referral.collection, 'db');
+
+    const origCouponIndexes = Coupon.collection.indexes;
+    const origCouponCreateIndex = Coupon.collection.createIndex;
+    const origCouponDropIndex = Coupon.collection.dropIndex;
+    const origCouponCountDocs = Coupon.countDocuments;
+    const origCouponAggregate = Coupon.aggregate;
+    const origCouponDbDesc = Object.getOwnPropertyDescriptor(Coupon.collection, 'db');
+
+    const createdIndexes: Array<{ col: string; name?: string; key: Record<string, unknown> }> = [];
+    let dropCalls = 0;
+
+    try {
+      const simpleListCollections = {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      };
+      Object.defineProperty(Referral.collection, 'db', {
+        value: simpleListCollections,
+        configurable: true,
+      });
+      Object.defineProperty(Coupon.collection, 'db', {
+        value: simpleListCollections,
+        configurable: true,
+      });
+
+      const baseRefIndexes = [
+        { name: '_id_', key: { _id: 1 } },
+        { name: 'refereeId_1', key: { refereeId: 1 }, unique: false },
+        { name: 'orderId_1', key: { orderId: 1 }, unique: false },
+        {
+          name: 'referrerId_1_refereeId_1',
+          key: { referrerId: 1, refereeId: 1 },
+          unique: true,
+          partialFilterExpression: { refereeId: { $type: 'objectId' } },
+        },
+      ];
+      const baseCouponIndexes = [
+        { name: '_id_', key: { _id: 1 } },
+        { name: 'code_1', key: { code: 1 }, unique: true },
+        { name: 'assignedUserId_1', key: { assignedUserId: 1 }, unique: false },
+      ];
+
+      let currentRefIndexes = [...baseRefIndexes];
+      let currentCouponIndexes = [...baseCouponIndexes];
+
+      Referral.collection.indexes = (async () => currentRefIndexes) as unknown as typeof Referral.collection.indexes;
+      Coupon.collection.indexes = (async () => currentCouponIndexes) as unknown as typeof Coupon.collection.indexes;
+      Referral.collection.createIndex = (async (key: Record<string, unknown>, opts?: { name?: string }) => {
+        createdIndexes.push({ col: 'referrals', name: opts?.name, key });
+        return opts?.name || 'created';
+      }) as unknown as typeof Referral.collection.createIndex;
+      Coupon.collection.createIndex = (async (key: Record<string, unknown>, opts?: { name?: string }) => {
+        createdIndexes.push({ col: 'coupons', name: opts?.name, key });
+        return opts?.name || 'created';
+      }) as unknown as typeof Coupon.collection.createIndex;
+      Referral.collection.dropIndex = (async () => {
+        dropCalls++;
+        return undefined;
+      }) as unknown as typeof Referral.collection.dropIndex;
+      Coupon.collection.dropIndex = (async () => {
+        dropCalls++;
+        return undefined;
+      }) as unknown as typeof Coupon.collection.dropIndex;
+
+      Referral.countDocuments = (async () => 0) as unknown as typeof Referral.countDocuments;
+      Coupon.countDocuments = (async () => 0) as unknown as typeof Coupon.countDocuments;
+      Referral.aggregate = (async () => []) as unknown as typeof Referral.aggregate;
+      Coupon.aggregate = (async () => []) as unknown as typeof Coupon.aggregate;
+
+      // 1. Dry-run writes nothing
+      await runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', true);
+      assert.equal(createdIndexes.length, 0);
+      assert.equal(dropCalls, 0);
+
+      // 2. Apply creates ONLY the 4 missing Stage B indexes
+      await runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', false);
+      assert.deepEqual(
+        createdIndexes.map((c) => `${c.col}:${c.name}`).sort(),
+        [
+          'coupons:assignedUserId_referral_reward_unique',
+          'referrals:orderId_approved_unique',
+          'referrals:refereeId_approved_unique',
+          'referrals:referredEmail_approved_unique',
+        ]
+      );
+      assert.equal(dropCalls, 0);
+
+      // 3. Re-run when all 4 indexes exist -> 0 createIndex calls
+      createdIndexes.length = 0;
+      currentRefIndexes = [
+        ...baseRefIndexes,
+        {
+          name: 'refereeId_approved_unique',
+          key: { refereeId: 1 },
+          unique: true,
+          partialFilterExpression: { status: ReferralStatus.APPROVED, refereeId: { $type: 'objectId' } },
+        } as unknown as (typeof baseRefIndexes)[0],
+        {
+          name: 'referredEmail_approved_unique',
+          key: { referredEmail: 1 },
+          unique: true,
+          partialFilterExpression: { status: ReferralStatus.APPROVED, referredEmail: { $type: 'string' } },
+        } as unknown as (typeof baseRefIndexes)[0],
+        {
+          name: 'orderId_approved_unique',
+          key: { orderId: 1 },
+          unique: true,
+          partialFilterExpression: { status: ReferralStatus.APPROVED, orderId: { $type: 'objectId' } },
+        } as unknown as (typeof baseRefIndexes)[0],
+      ];
+      currentCouponIndexes = [
+        ...baseCouponIndexes,
+        {
+          name: 'assignedUserId_referral_reward_unique',
+          key: { assignedUserId: 1, isReferralReward: 1 },
+          unique: true,
+          partialFilterExpression: { isReferralReward: true, assignedUserId: { $type: 'objectId' } },
+        } as unknown as (typeof baseCouponIndexes)[0],
+      ];
+      await runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', false);
+      assert.equal(createdIndexes.length, 0);
+      assert.equal(dropCalls, 0);
+    } finally {
+      if (origRefDbDesc) Object.defineProperty(Referral.collection, 'db', origRefDbDesc);
+      else delete (Referral.collection as unknown as Record<string, unknown>).db;
+      if (origCouponDbDesc) Object.defineProperty(Coupon.collection, 'db', origCouponDbDesc);
+      else delete (Coupon.collection as unknown as Record<string, unknown>).db;
+      Referral.collection.indexes = origRefIndexes;
+      Referral.collection.createIndex = origRefCreateIndex;
+      Referral.collection.dropIndex = origRefDropIndex;
+      Referral.countDocuments = origRefCountDocs;
+      Referral.aggregate = origRefAggregate;
+      Coupon.collection.indexes = origCouponIndexes;
+      Coupon.collection.createIndex = origCouponCreateIndex;
+      Coupon.collection.dropIndex = origCouponDropIndex;
+      Coupon.countDocuments = origCouponCountDocs;
+      Coupon.aggregate = origCouponAggregate;
+    }
+  });
+
+  await test('A23 (Stage B): Step 011 rejects non-simple collation and index conflicts fail-closed without createIndex/dropIndex', async () => {
+    const origRefIndexes = Referral.collection.indexes;
+    const origRefCreateIndex = Referral.collection.createIndex;
+    const origRefDropIndex = Referral.collection.dropIndex;
+    const origRefDbDesc = Object.getOwnPropertyDescriptor(Referral.collection, 'db');
+
+    const origCouponIndexes = Coupon.collection.indexes;
+    const origCouponCreateIndex = Coupon.collection.createIndex;
+    const origCouponDropIndex = Coupon.collection.dropIndex;
+    const origCouponDbDesc = Object.getOwnPropertyDescriptor(Coupon.collection, 'db');
+
+    let createCalls = 0;
+    let dropCalls = 0;
+
+    try {
+      Referral.collection.createIndex = (async () => {
+        createCalls++;
+        return 'created';
+      }) as unknown as typeof Referral.collection.createIndex;
+      Coupon.collection.createIndex = (async () => {
+        createCalls++;
+        return 'created';
+      }) as unknown as typeof Coupon.collection.createIndex;
+      Referral.collection.dropIndex = (async () => {
+        dropCalls++;
+        return undefined;
+      }) as unknown as typeof Referral.collection.dropIndex;
+      Coupon.collection.dropIndex = (async () => {
+        dropCalls++;
+        return undefined;
+      }) as unknown as typeof Coupon.collection.dropIndex;
+
+      // 1. Non-simple collection default collation on referrals fails closed
+      Object.defineProperty(Referral.collection, 'db', {
+        value: {
+          listCollections: () => ({ toArray: async () => [{ options: { collation: { locale: 'en', strength: 2 } } }] }),
+        },
+        configurable: true,
+      });
+      Object.defineProperty(Coupon.collection, 'db', {
+        value: {
+          listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+        },
+        configurable: true,
+      });
+      Referral.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof Referral.collection.indexes;
+      Coupon.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof Coupon.collection.indexes;
+
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', true),
+        /IndexOptionsConflict[\s\S]*default collation/i
+      );
+
+      // 2. Conflicting unique index on same key (e.g., unique refereeId without approved partial filter)
+      Object.defineProperty(Referral.collection, 'db', {
+        value: { listCollections: () => ({ toArray: async () => [{ options: {} }] }) },
+        configurable: true,
+      });
+      Referral.collection.indexes = (async () => [
+        { name: '_id_', key: { _id: 1 } },
+        { name: 'legacy_referee_unique', key: { refereeId: 1 }, unique: true },
+      ]) as unknown as typeof Referral.collection.indexes;
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', false),
+        /IndexOptionsConflict[\s\S]*legacy_referee_unique/i
+      );
+
+      // 3. Target name bound to wrong keys (IndexKeySpecsConflict)
+      Referral.collection.indexes = (async () => [
+        { name: '_id_', key: { _id: 1 } },
+        { name: 'refereeId_approved_unique', key: { referrerId: 1 }, unique: true },
+      ]) as unknown as typeof Referral.collection.indexes;
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', true),
+        /IndexKeySpecsConflict[\s\S]*refereeId_approved_unique/i
+      );
+
+      assert.equal(createCalls, 0);
+      assert.equal(dropCalls, 0);
+    } finally {
+      if (origRefDbDesc) Object.defineProperty(Referral.collection, 'db', origRefDbDesc);
+      else delete (Referral.collection as unknown as Record<string, unknown>).db;
+      if (origCouponDbDesc) Object.defineProperty(Coupon.collection, 'db', origCouponDbDesc);
+      else delete (Coupon.collection as unknown as Record<string, unknown>).db;
+      Referral.collection.indexes = origRefIndexes;
+      Referral.collection.createIndex = origRefCreateIndex;
+      Referral.collection.dropIndex = origRefDropIndex;
+      Coupon.collection.indexes = origCouponIndexes;
+      Coupon.collection.createIndex = origCouponCreateIndex;
+      Coupon.collection.dropIndex = origCouponDropIndex;
+    }
+  });
+
+  await test('A24 (Stage B): Step 011 preflight rejects duplicates, malformed/unnormalized emails, legacy Completed status, missing ledger & orphan coupons with zero PII leakage', async () => {
+    const origRefIndexes = Referral.collection.indexes;
+    const origRefCreateIndex = Referral.collection.createIndex;
+    const origRefCountDocs = Referral.countDocuments;
+    const origRefAggregate = Referral.aggregate;
+    const origRefDbDesc = Object.getOwnPropertyDescriptor(Referral.collection, 'db');
+
+    const origCouponIndexes = Coupon.collection.indexes;
+    const origCouponCreateIndex = Coupon.collection.createIndex;
+    const origCouponCountDocs = Coupon.countDocuments;
+    const origCouponAggregate = Coupon.aggregate;
+    const origCouponDbDesc = Object.getOwnPropertyDescriptor(Coupon.collection, 'db');
+
+    let createCalls = 0;
+
+    try {
+      const simpleListCollections = {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      };
+      Object.defineProperty(Referral.collection, 'db', {
+        value: simpleListCollections,
+        configurable: true,
+      });
+      Object.defineProperty(Coupon.collection, 'db', {
+        value: simpleListCollections,
+        configurable: true,
+      });
+      Referral.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof Referral.collection.indexes;
+      Coupon.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof Coupon.collection.indexes;
+      Referral.collection.createIndex = (async () => {
+        createCalls++;
+        return 'created';
+      }) as unknown as typeof Referral.collection.createIndex;
+      Coupon.collection.createIndex = (async () => {
+        createCalls++;
+        return 'created';
+      }) as unknown as typeof Coupon.collection.createIndex;
+
+      const setStubs = (opts: {
+        refCounts?: number[];
+        couponBadCount?: number;
+        refAggs?: unknown[][];
+        couponAggs?: unknown[][];
+      }) => {
+        let refCountCall = 0;
+        const refCounts = opts.refCounts ?? new Array(11).fill(0);
+        Referral.countDocuments = (async () => refCounts[refCountCall++] ?? 0) as unknown as typeof Referral.countDocuments;
+        Coupon.countDocuments = (async () => opts.couponBadCount ?? 0) as unknown as typeof Coupon.countDocuments;
+
+        let refAggCall = 0;
+        const refAggs = opts.refAggs ?? [[], [], [], [], []];
+        Referral.aggregate = (async () => refAggs[refAggCall++] ?? []) as unknown as typeof Referral.aggregate;
+
+        let couponAggCall = 0;
+        const couponAggs = opts.couponAggs ?? [[], []];
+        Coupon.aggregate = (async () => couponAggs[couponAggCall++] ?? []) as unknown as typeof Coupon.aggregate;
+      };
+
+      // 1. Legacy 'Completed' status count > 0
+      setStubs({ refCounts: [5, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0] });
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', true),
+        /legacy referral record\(s\) with status="Completed"/i
+      );
+
+      // 2. Unnormalized / mixed-case approved referredEmail
+      setStubs({ refCounts: [5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1] });
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', false),
+        /untrimmedOrMixedCase=1/i
+      );
+
+      // 3. Duplicate normalized email aggregation fails closed with emails redacted (zero PII)
+      setStubs({
+        refAggs: [[], [], [{ count: 2 }], [], []],
+      });
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', true),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.ok(/duplicate approved referredEmail/i.test(err.message));
+          assert.ok(/emails redacted/i.test(err.message));
+          return true;
+        }
+      );
+
+      // 4. Missing canonical wallet ledger on approved referral fails closed
+      setStubs({
+        refAggs: [[], [], [], [], [{ _id: new Types.ObjectId() }]],
+      });
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', true),
+        /missing canonical completed wallet credit/i
+      );
+
+      // 5. Orphan referral reward coupon fails closed without touching records
+      setStubs({
+        couponAggs: [[], [{ _id: new Types.ObjectId(), assignedUserId: new Types.ObjectId() }]],
+      });
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', false),
+        /orphan referral reward coupon\(s\)/i
+      );
+
+      assert.equal(createCalls, 0);
+    } finally {
+      if (origRefDbDesc) Object.defineProperty(Referral.collection, 'db', origRefDbDesc);
+      else delete (Referral.collection as unknown as Record<string, unknown>).db;
+      if (origCouponDbDesc) Object.defineProperty(Coupon.collection, 'db', origCouponDbDesc);
+      else delete (Coupon.collection as unknown as Record<string, unknown>).db;
+      Referral.collection.indexes = origRefIndexes;
+      Referral.collection.createIndex = origRefCreateIndex;
+      Referral.countDocuments = origRefCountDocs;
+      Referral.aggregate = origRefAggregate;
+      Coupon.collection.indexes = origCouponIndexes;
+      Coupon.collection.createIndex = origCouponCreateIndex;
+      Coupon.countDocuments = origCouponCountDocs;
+      Coupon.aggregate = origCouponAggregate;
+    }
+  });
+
+  await test('A25 (Stage B): Step 011 redacts PII in E11000 dup key messages and MongoDB URIs in createIndex errors', async () => {
+    const origRefIndexes = Referral.collection.indexes;
+    const origRefCreateIndex = Referral.collection.createIndex;
+    const origRefCountDocs = Referral.countDocuments;
+    const origRefAggregate = Referral.aggregate;
+    const origRefDbDesc = Object.getOwnPropertyDescriptor(Referral.collection, 'db');
+
+    const origCouponIndexes = Coupon.collection.indexes;
+    const origCouponCountDocs = Coupon.countDocuments;
+    const origCouponAggregate = Coupon.aggregate;
+    const origCouponDbDesc = Object.getOwnPropertyDescriptor(Coupon.collection, 'db');
+
+    try {
+      const simpleListCollections = {
+        listCollections: () => ({ toArray: async () => [{ options: {} }] }),
+      };
+      Object.defineProperty(Referral.collection, 'db', {
+        value: simpleListCollections,
+        configurable: true,
+      });
+      Object.defineProperty(Coupon.collection, 'db', {
+        value: simpleListCollections,
+        configurable: true,
+      });
+      Referral.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof Referral.collection.indexes;
+      Coupon.collection.indexes = (async () => [{ name: '_id_', key: { _id: 1 } }]) as unknown as typeof Coupon.collection.indexes;
+      Referral.countDocuments = (async () => 0) as unknown as typeof Referral.countDocuments;
+      Coupon.countDocuments = (async () => 0) as unknown as typeof Coupon.countDocuments;
+      Referral.aggregate = (async () => []) as unknown as typeof Referral.aggregate;
+      Coupon.aggregate = (async () => []) as unknown as typeof Coupon.aggregate;
+
+      Referral.collection.createIndex = (async () => {
+        throw Object.assign(
+          new Error(
+            'E11000 duplicate key error collection: ox.referrals index: referredEmail_approved_unique dup key: { referredEmail: "victim-pii@ox.test" } via mongodb+srv://u:secretPass@cluster.invalid/db?auth=tok'
+          ),
+          { code: 11000 }
+        );
+      }) as unknown as typeof Referral.collection.createIndex;
+
+      await assert.rejects(
+        () => runStepViaProtectedRunner('011_create_referral_reward_unique_indexes', false),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes('victim-pii@ox.test'), false);
+          assert.equal(err.message.includes('secretPass'), false);
+          assert.equal(err.message.includes('cluster.invalid'), false);
+          assert.ok(err.message.includes('dup key: [redacted]'));
+          return true;
+        }
+      );
+    } finally {
+      if (origRefDbDesc) Object.defineProperty(Referral.collection, 'db', origRefDbDesc);
+      else delete (Referral.collection as unknown as Record<string, unknown>).db;
+      if (origCouponDbDesc) Object.defineProperty(Coupon.collection, 'db', origCouponDbDesc);
+      else delete (Coupon.collection as unknown as Record<string, unknown>).db;
+      Referral.collection.indexes = origRefIndexes;
+      Referral.collection.createIndex = origRefCreateIndex;
+      Referral.countDocuments = origRefCountDocs;
+      Referral.aggregate = origRefAggregate;
+      Coupon.collection.indexes = origCouponIndexes;
+      Coupon.countDocuments = origCouponCountDocs;
+      Coupon.aggregate = origCouponAggregate;
     }
   });
 

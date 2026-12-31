@@ -108,6 +108,18 @@ const couponSchema = new Schema<ICoupon, CouponModelType>(
 
 // Compound Index for fast checkout validation
 couponSchema.index({ code: 1, isActive: 1, expiresAt: 1 });
+// Stage B: Enforce at most one referral reward coupon per assigned customer account
+couponSchema.index(
+  { assignedUserId: 1, isReferralReward: 1 },
+  {
+    unique: true,
+    name: 'assignedUserId_referral_reward_unique',
+    partialFilterExpression: {
+      isReferralReward: true,
+      assignedUserId: { $type: 'objectId' },
+    },
+  }
+);
 
 /**
  * Pre-save middleware: Force code uppercase

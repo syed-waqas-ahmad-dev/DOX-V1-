@@ -16,6 +16,7 @@ import {
   verifyExpectedMongoHost,
 } from './connect';
 import { randomUUID } from 'node:crypto';
+import { ReferralStatus, TransactionStatus } from '@/types';
 
 /**
  * Migration ledger document interface
@@ -537,6 +538,31 @@ const internalMigrationRegistry: InternalMigrationStep[] = [
       await executeStep010(true);
     },
   },
+  /* ==========================================================================
+     Step 011 — Referral Reward Database-Level Unique Partial Indexes
+     ==========================================================================
+     Additive only: creates ONLY the four partial unique indexes across
+     referrals (refereeId_approved_unique, referredEmail_approved_unique,
+     orderId_approved_unique) and coupons (assignedUserId_referral_reward_unique).
+     Never calls Referral.createIndexes() or Coupon.createIndexes(), never drops
+     existing refereeId_1 / orderId_1 / assignedUserId_1, and never logs PII.
+     Run only via explicit step selection:
+       1. Dry-run:
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=011_create_referral_reward_unique_indexes --dry-run --expected-db=<dbName> --expected-host=<host>
+       2. Apply:
+          NODE_ENV=production npx tsx scripts/run-migrations.ts --step=011_create_referral_reward_unique_indexes --confirm-production --expected-db=<dbName> --expected-host=<host>
+     ========================================================================== */
+  {
+    name: '011_create_referral_reward_unique_indexes',
+    description:
+      'Additively verify and create referral reward unique partial indexes on referrals and coupons with coexistence-aware conflict checks and PII-safe preflight',
+    up: async () => {
+      await executeStep011(false);
+    },
+    dryRun: async () => {
+      await executeStep011(true);
+    },
+  },
 ];
 
 /**
@@ -683,7 +709,8 @@ async function checkCollectionDefaultCollation(
         ) => { toArray: () => Promise<Array<{ options?: { collation?: unknown } }>> };
       };
     };
-  }
+  },
+  stepTag = '010'
 ): Promise<void> {
   const dbHandle =
     typeof collection.db?.listCollections === 'function'
@@ -694,7 +721,7 @@ async function checkCollectionDefaultCollation(
   const listCollections = dbHandle?.listCollections;
   if (!dbHandle || typeof listCollections !== 'function') {
     throw new Error(
-      `[010] [${collectionName}] Failed to inspect collection metadata for default collation (db.listCollections unavailable). No documents or indexes were modified.`
+      `[${stepTag}] [${collectionName}] Failed to inspect collection metadata for default collation (db.listCollections unavailable). No documents or indexes were modified.`
     );
   }
 
@@ -711,7 +738,7 @@ async function checkCollectionDefaultCollation(
       details.message.includes('ns does not exist');
     if (!isNamespaceMissing) {
       throw new Error(
-        `[010] [${collectionName}] Failed to inspect collection default collation: ${sanitizeMigrationErrorMessage(details.message)}`
+        `[${stepTag}] [${collectionName}] Failed to inspect collection default collation: ${sanitizeMigrationErrorMessage(details.message)}`
       );
     }
     collectionInfos = [];
@@ -727,14 +754,14 @@ async function checkCollectionDefaultCollation(
     (rawOptions === null || typeof rawOptions !== 'object' || Array.isArray(rawOptions))
   ) {
     throw new Error(
-      `[IndexOptionsConflict] [010] Collection "${collectionName}" returned malformed options metadata while checking default collation. Existing collection and indexes were NOT modified or dropped.`
+      `[IndexOptionsConflict] [${stepTag}] Collection "${collectionName}" returned malformed options metadata while checking default collation. Existing collection and indexes were NOT modified or dropped.`
     );
   }
   const defaultCollation = normalizeCollationSpec(rawOptions?.collation);
   const simpleCollation = stableJson({ locale: 'simple' });
   if (defaultCollation !== simpleCollation) {
     throw new Error(
-      `[IndexOptionsConflict] [010] Collection "${collectionName}" has non-simple default collation ${defaultCollation} (expected ${simpleCollation}). Step 010 will not create usageSlot indexes under non-simple string collation semantics. Existing collection and indexes were NOT modified or dropped.`
+      `[IndexOptionsConflict] [${stepTag}] Collection "${collectionName}" has non-simple default collation ${defaultCollation} (expected ${simpleCollation}). Step ${stepTag} will not create indexes under non-simple string collation semantics. Existing collection and indexes were NOT modified or dropped.`
     );
   }
 }
@@ -1318,6 +1345,599 @@ async function executeStep010(dryRun: boolean): Promise<void> {
         );
       }
       throw new Error(`[010][${collectionName}] createIndex("${spec.name}") failed: ${safeMessage}`);
+    }
+  }
+}
+
+interface Step011TargetSpec {
+  collectionName: string;
+  name: string;
+  key: Record<string, 1>;
+  partialFilterExpression: Record<string, unknown>;
+}
+
+function checkStep011CoexistenceConflicts(
+  collectionName: string,
+  existingIndexes: RawMongoIndexInfo[],
+  targetSpecs: Step011TargetSpec[]
+): { satisfiedNames: Set<string> } {
+  const simpleCollation = stableJson({ locale: 'simple' });
+  const satisfiedNames = new Set<string>();
+
+  for (const spec of targetSpecs) {
+    for (const existing of existingIndexes) {
+      if (existing.name === '_id_') continue;
+
+      const sameKeys = indexKeysEqual(existing.key, spec.key);
+      const sameName = existing.name === spec.name;
+
+      if (sameName && !sameKeys) {
+        throw new Error(
+          `[IndexKeySpecsConflict] [011] Collection "${collectionName}" already has index named "${spec.name}" on ${JSON.stringify(existing.key)} instead of expected ${JSON.stringify(spec.key)}. Existing index was NOT dropped; inspect and resolve manually before retrying.`
+        );
+      }
+
+      if (sameName && sameKeys) {
+        const mismatchReasons: string[] = [];
+        if (Boolean(existing.unique) !== true) {
+          mismatchReasons.push(`unique (existing=${Boolean(existing.unique)}, expected=true)`);
+        }
+        if (Boolean(existing.sparse) !== false) {
+          mismatchReasons.push(`sparse (existing=${Boolean(existing.sparse)}, expected=false)`);
+        }
+        if (typeof existing.expireAfterSeconds === 'number') {
+          mismatchReasons.push(
+            `expireAfterSeconds (existing=${String(existing.expireAfterSeconds)}, expected=undefined)`
+          );
+        }
+        if (
+          stableJson(existing.partialFilterExpression ?? null) !==
+          stableJson(spec.partialFilterExpression)
+        ) {
+          mismatchReasons.push('partialFilterExpression differs');
+        }
+        if (normalizeCollationSpec(existing.collation) !== simpleCollation) {
+          mismatchReasons.push(
+            `collation (existing=${normalizeCollationSpec(existing.collation)}, expected=${simpleCollation})`
+          );
+        }
+        if (mismatchReasons.length > 0) {
+          throw new Error(
+            `[IndexOptionsConflict] [011] Collection "${collectionName}" index "${spec.name}" on ${JSON.stringify(spec.key)} conflicts with expected options: ${mismatchReasons.join('; ')}. Existing index was NOT dropped; inspect and resolve manually before retrying.`
+          );
+        }
+        satisfiedNames.add(spec.name);
+        continue;
+      }
+
+      // Different index name on identical keys:
+      // Allow coexisting non-unique lookup indexes (e.g., refereeId_1, orderId_1),
+      // while checking any unique index on the same key for option compatibility.
+      if (sameKeys && Boolean(existing.unique) === true) {
+        const mismatchReasons: string[] = [];
+        if (Boolean(existing.sparse) !== false) {
+          mismatchReasons.push(`sparse (existing=${Boolean(existing.sparse)}, expected=false)`);
+        }
+        if (typeof existing.expireAfterSeconds === 'number') {
+          mismatchReasons.push(
+            `expireAfterSeconds (existing=${String(existing.expireAfterSeconds)}, expected=undefined)`
+          );
+        }
+        if (
+          stableJson(existing.partialFilterExpression ?? null) !==
+          stableJson(spec.partialFilterExpression)
+        ) {
+          mismatchReasons.push('partialFilterExpression differs');
+        }
+        if (normalizeCollationSpec(existing.collation) !== simpleCollation) {
+          mismatchReasons.push(
+            `collation (existing=${normalizeCollationSpec(existing.collation)}, expected=${simpleCollation})`
+          );
+        }
+        if (mismatchReasons.length > 0) {
+          throw new Error(
+            `[IndexOptionsConflict] [011] Collection "${collectionName}" conflicting unique index "${String(existing.name || '(unnamed)')}" on ${JSON.stringify(spec.key)}: ${mismatchReasons.join('; ')}. Existing index was NOT dropped; inspect and resolve manually before retrying.`
+          );
+        }
+        satisfiedNames.add(spec.name);
+      }
+    }
+  }
+
+  return { satisfiedNames };
+}
+
+async function executeStep011(dryRun: boolean): Promise<void> {
+  const [{ Referral }, { Coupon }, { WalletTransaction }] = await Promise.all([
+    import('@/models/Referral'),
+    import('@/models/Coupon'),
+    import('@/models/WalletTransaction'),
+  ]);
+
+  const referralsCollectionName = Referral.collection.collectionName || 'referrals';
+  const couponsCollectionName = Coupon.collection.collectionName || 'coupons';
+  const walletCollectionName = WalletTransaction.collection.collectionName || 'wallet_transactions';
+
+  const referralSpecs: Step011TargetSpec[] = [
+    {
+      collectionName: referralsCollectionName,
+      name: 'refereeId_approved_unique',
+      key: { refereeId: 1 },
+      partialFilterExpression: {
+        status: ReferralStatus.APPROVED,
+        refereeId: { $type: 'objectId' },
+      },
+    },
+    {
+      collectionName: referralsCollectionName,
+      name: 'referredEmail_approved_unique',
+      key: { referredEmail: 1 },
+      partialFilterExpression: {
+        status: ReferralStatus.APPROVED,
+        referredEmail: { $type: 'string' },
+      },
+    },
+    {
+      collectionName: referralsCollectionName,
+      name: 'orderId_approved_unique',
+      key: { orderId: 1 },
+      partialFilterExpression: {
+        status: ReferralStatus.APPROVED,
+        orderId: { $type: 'objectId' },
+      },
+    },
+  ];
+
+  const couponSpecs: Step011TargetSpec[] = [
+    {
+      collectionName: couponsCollectionName,
+      name: 'assignedUserId_referral_reward_unique',
+      key: { assignedUserId: 1, isReferralReward: 1 },
+      partialFilterExpression: {
+        isReferralReward: true,
+        assignedUserId: { $type: 'objectId' },
+      },
+    },
+  ];
+
+  // 1. Verify simple default collation and coexistence-aware index conflicts on both collections
+  await checkCollectionDefaultCollation(referralsCollectionName, Referral.collection, '011');
+  await checkCollectionDefaultCollation(couponsCollectionName, Coupon.collection, '011');
+
+  const [existingReferralIndexes, existingCouponIndexes] = await Promise.all([
+    listExistingIndexesSafe(referralsCollectionName, Referral.collection),
+    listExistingIndexesSafe(couponsCollectionName, Coupon.collection),
+  ]);
+
+  const { satisfiedNames: satisfiedReferralNames } = checkStep011CoexistenceConflicts(
+    referralsCollectionName,
+    existingReferralIndexes,
+    referralSpecs
+  );
+  const { satisfiedNames: satisfiedCouponNames } = checkStep011CoexistenceConflicts(
+    couponsCollectionName,
+    existingCouponIndexes,
+    couponSpecs
+  );
+
+  // 2. Read-only integrity & anomaly preflight (never prints PII or raw values; never modifies records)
+  type ReferralCountFilter = Parameters<typeof Referral.countDocuments>[0];
+  type CouponCountFilter = Parameters<typeof Coupon.countDocuments>[0];
+
+  let totalReferrals = 0;
+  let approvedReferrals = 0;
+  let legacyCompletedCount = 0;
+  let invalidStatusCount = 0;
+  let approvedMissingOrNullRefereeIdCount = 0;
+  let approvedMalformedRefereeIdCount = 0;
+  let approvedMissingOrNullOrderIdCount = 0;
+  let approvedMalformedOrderIdCount = 0;
+  let approvedMalformedNonStringEmailCount = 0;
+  let approvedEmptyOrWhitespaceEmailCount = 0;
+  let approvedUnnormalizedEmailCount = 0;
+  let invalidCouponAssignedUserCount = 0;
+
+  try {
+    [
+      totalReferrals,
+      approvedReferrals,
+      legacyCompletedCount,
+      invalidStatusCount,
+      approvedMissingOrNullRefereeIdCount,
+      approvedMalformedRefereeIdCount,
+      approvedMissingOrNullOrderIdCount,
+      approvedMalformedOrderIdCount,
+      approvedMalformedNonStringEmailCount,
+      approvedEmptyOrWhitespaceEmailCount,
+      approvedUnnormalizedEmailCount,
+      invalidCouponAssignedUserCount,
+    ] = await Promise.all([
+      Referral.countDocuments({}),
+      Referral.countDocuments({ status: ReferralStatus.APPROVED }),
+      Referral.countDocuments({ status: 'Completed' } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: { $nin: [...Object.values(ReferralStatus), 'Completed'] },
+      } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: ReferralStatus.APPROVED,
+        $or: [{ refereeId: { $exists: false } }, { refereeId: null }],
+      } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: ReferralStatus.APPROVED,
+        refereeId: { $exists: true, $ne: null },
+        $expr: {
+          $or: [
+            { $isArray: '$refereeId' },
+            { $ne: [{ $type: '$refereeId' }, 'objectId'] },
+          ],
+        },
+      } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: ReferralStatus.APPROVED,
+        $or: [{ orderId: { $exists: false } }, { orderId: null }],
+      } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: ReferralStatus.APPROVED,
+        orderId: { $exists: true, $ne: null },
+        $expr: {
+          $or: [
+            { $isArray: '$orderId' },
+            { $ne: [{ $type: '$orderId' }, 'objectId'] },
+          ],
+        },
+      } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: ReferralStatus.APPROVED,
+        referredEmail: { $exists: true, $ne: null },
+        $expr: {
+          $or: [
+            { $isArray: '$referredEmail' },
+            { $ne: [{ $type: '$referredEmail' }, 'string'] },
+          ],
+        },
+      } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: ReferralStatus.APPROVED,
+        referredEmail: { $exists: true, $ne: null },
+        $expr: {
+          $cond: {
+            if: {
+              $and: [
+                { $not: [{ $isArray: '$referredEmail' }] },
+                { $eq: [{ $type: '$referredEmail' }, 'string'] },
+              ],
+            },
+            then: { $regexMatch: { input: '$referredEmail', regex: /^\s*$/ } },
+            else: false,
+          },
+        },
+      } as unknown as ReferralCountFilter),
+      Referral.countDocuments({
+        status: ReferralStatus.APPROVED,
+        referredEmail: { $exists: true, $ne: null },
+        $expr: {
+          $cond: {
+            if: {
+              $and: [
+                { $not: [{ $isArray: '$referredEmail' }] },
+                { $eq: [{ $type: '$referredEmail' }, 'string'] },
+              ],
+            },
+            then: {
+              $ne: [
+                '$referredEmail',
+                { $toLower: { $trim: { input: '$referredEmail' } } },
+              ],
+            },
+            else: false,
+          },
+        },
+      } as unknown as ReferralCountFilter),
+      Coupon.countDocuments({
+        isReferralReward: true,
+        $expr: {
+          $or: [
+            { $isArray: '$assignedUserId' },
+            { $ne: [{ $type: '$assignedUserId' }, 'objectId'] },
+          ],
+        },
+      } as unknown as CouponCountFilter),
+    ]);
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    throw new Error(
+      `[011] Preflight integrity count failed: ${sanitizeMigrationErrorMessage(details.message)}`
+    );
+  }
+
+  if (legacyCompletedCount > 0) {
+    throw new Error(
+      `[011] Cannot create referral partial unique indexes on ${referralsCollectionName}: found ${legacyCompletedCount} legacy referral record(s) with status="Completed" (excluded from status="${ReferralStatus.APPROVED}" partial filters). Reconcile manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (invalidStatusCount > 0) {
+    throw new Error(
+      `[011] Cannot create referral partial unique indexes on ${referralsCollectionName}: found ${invalidStatusCount} record(s) with non-standard status values. Reconcile manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (approvedMissingOrNullRefereeIdCount > 0 || approvedMalformedRefereeIdCount > 0) {
+    throw new Error(
+      `[011] Cannot create referral unique indexes on ${referralsCollectionName}: found ${approvedMissingOrNullRefereeIdCount} approved record(s) with missing/null refereeId and ${approvedMalformedRefereeIdCount} with malformed non-ObjectId refereeId. Reconcile manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (approvedMissingOrNullOrderIdCount > 0 || approvedMalformedOrderIdCount > 0) {
+    throw new Error(
+      `[011] Cannot create referral unique indexes on ${referralsCollectionName}: found ${approvedMissingOrNullOrderIdCount} approved record(s) missing orderId and ${approvedMalformedOrderIdCount} with malformed non-ObjectId orderId. Reconcile manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (
+    approvedMalformedNonStringEmailCount > 0 ||
+    approvedEmptyOrWhitespaceEmailCount > 0 ||
+    approvedUnnormalizedEmailCount > 0
+  ) {
+    throw new Error(
+      `[011] Cannot create "referredEmail_approved_unique" on ${referralsCollectionName}: found email normalization/type anomalies on approved records (nonString=${approvedMalformedNonStringEmailCount}, emptyOrWhitespace=${approvedEmptyOrWhitespaceEmailCount}, untrimmedOrMixedCase=${approvedUnnormalizedEmailCount}). Normalize or reconcile manually before retrying; no documents or indexes were modified.`
+    );
+  }
+  if (invalidCouponAssignedUserCount > 0) {
+    throw new Error(
+      `[011] Cannot create "assignedUserId_referral_reward_unique" on ${couponsCollectionName}: found ${invalidCouponAssignedUserCount} referral reward coupon(s) with missing/null/malformed assignedUserId. Reconcile manually before retrying; no documents or indexes were modified.`
+    );
+  }
+
+  // 3. Duplicate & orphan/missing-ledger read-only aggregations (zero PII logged)
+  let duplicateRefereeIdGroups: Array<{ _id: unknown; count: number }> = [];
+  let duplicateExactEmailGroups: Array<{ count: number }> = [];
+  let duplicateNormalizedEmailGroups: Array<{ count: number }> = [];
+  let duplicateOrderIdGroups: Array<{ _id: unknown; count: number }> = [];
+  let missingCanonicalLedgerDocs: Array<{ _id: unknown }> = [];
+  let duplicateRewardCouponGroups: Array<{ _id: unknown; count: number }> = [];
+  let orphanRewardCouponDocs: Array<{ _id: unknown; assignedUserId?: unknown }> = [];
+
+  try {
+    [
+      duplicateRefereeIdGroups,
+      duplicateExactEmailGroups,
+      duplicateNormalizedEmailGroups,
+      duplicateOrderIdGroups,
+      missingCanonicalLedgerDocs,
+      duplicateRewardCouponGroups,
+      orphanRewardCouponDocs,
+    ] = await Promise.all([
+      Referral.aggregate<{ _id: unknown; count: number }>([
+        {
+          $match: {
+            status: ReferralStatus.APPROVED,
+            refereeId: { $type: 'objectId' },
+          },
+        },
+        { $group: { _id: '$refereeId', count: { $sum: 1 } } },
+        { $match: { count: { $gt: 1 } } },
+        { $limit: 5 },
+      ]),
+      Referral.aggregate<{ count: number }>([
+        {
+          $match: {
+            status: ReferralStatus.APPROVED,
+            referredEmail: { $type: 'string' },
+          },
+        },
+        { $group: { _id: '$referredEmail', count: { $sum: 1 } } },
+        { $match: { count: { $gt: 1 } } },
+        { $project: { _id: 0, count: 1 } },
+        { $limit: 5 },
+      ]),
+      Referral.aggregate<{ count: number }>([
+        {
+          $match: {
+            status: ReferralStatus.APPROVED,
+            referredEmail: { $type: 'string' },
+          },
+        },
+        {
+          $group: {
+            _id: { $toLower: { $trim: { input: '$referredEmail' } } },
+            count: { $sum: 1 },
+          },
+        },
+        { $match: { count: { $gt: 1 } } },
+        { $project: { _id: 0, count: 1 } },
+        { $limit: 5 },
+      ]),
+      Referral.aggregate<{ _id: unknown; count: number }>([
+        {
+          $match: {
+            status: ReferralStatus.APPROVED,
+            orderId: { $type: 'objectId' },
+          },
+        },
+        { $group: { _id: '$orderId', count: { $sum: 1 } } },
+        { $match: { count: { $gt: 1 } } },
+        { $limit: 5 },
+      ]),
+      Referral.aggregate<{ _id: unknown }>([
+        { $match: { status: ReferralStatus.APPROVED } },
+        {
+          $addFields: {
+            _expectedRefId: { $concat: ['REF-', { $toString: '$_id' }] },
+          },
+        },
+        {
+          $lookup: {
+            from: walletCollectionName,
+            let: { rId: '$referrerId', expRef: '$_expectedRefId' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ['$userId', '$$rId'] },
+                      { $eq: ['$referenceId', '$$expRef'] },
+                      { $eq: ['$type', 'credit'] },
+                      { $eq: ['$status', TransactionStatus.COMPLETED] },
+                    ],
+                  },
+                },
+              },
+              { $limit: 1 },
+            ],
+            as: '_matchedCredit',
+          },
+        },
+        { $match: { _matchedCredit: { $size: 0 } } },
+        { $project: { _id: 1 } },
+        { $limit: 5 },
+      ]),
+      Coupon.aggregate<{ _id: unknown; count: number }>([
+        {
+          $match: {
+            isReferralReward: true,
+            assignedUserId: { $type: 'objectId' },
+          },
+        },
+        { $group: { _id: '$assignedUserId', count: { $sum: 1 } } },
+        { $match: { count: { $gt: 1 } } },
+        { $limit: 5 },
+      ]),
+      Coupon.aggregate<{ _id: unknown; assignedUserId?: unknown }>([
+        {
+          $match: {
+            isReferralReward: true,
+            assignedUserId: { $type: 'objectId' },
+          },
+        },
+        {
+          $lookup: {
+            from: referralsCollectionName,
+            let: { uId: '$assignedUserId' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ['$refereeId', '$$uId'] },
+                      { $eq: ['$status', ReferralStatus.APPROVED] },
+                    ],
+                  },
+                },
+              },
+              { $limit: 1 },
+            ],
+            as: '_approvedRefs',
+          },
+        },
+        { $match: { _approvedRefs: { $size: 0 } } },
+        { $project: { _id: 1, assignedUserId: 1 } },
+        { $limit: 5 },
+      ]),
+    ]);
+  } catch (err: unknown) {
+    const details = extractMongoErrorDetails(err);
+    throw new Error(
+      `[011] Preflight duplicate/reconciliation aggregation failed: ${sanitizeMigrationErrorMessage(details.message)}`
+    );
+  }
+
+  if (duplicateRefereeIdGroups.length > 0) {
+    throw new Error(
+      `[011] Cannot create "refereeId_approved_unique" on ${referralsCollectionName}: found ${duplicateRefereeIdGroups.length}+ duplicate approved refereeId group(s) (sample refereeId=${formatSafeObjectIdForLog(duplicateRefereeIdGroups[0]?._id)}, count=${duplicateRefereeIdGroups[0]?.count ?? 0}). Reconcile duplicates manually before retrying; no documents were modified.`
+    );
+  }
+  if (duplicateExactEmailGroups.length > 0 || duplicateNormalizedEmailGroups.length > 0) {
+    const sampleCount =
+      duplicateExactEmailGroups[0]?.count ?? duplicateNormalizedEmailGroups[0]?.count ?? 0;
+    throw new Error(
+      `[011] Cannot create "referredEmail_approved_unique" on ${referralsCollectionName}: found ${Math.max(duplicateExactEmailGroups.length, duplicateNormalizedEmailGroups.length)}+ duplicate approved referredEmail group(s) (sample count=${sampleCount}; emails redacted). Reconcile duplicates manually before retrying; no documents were modified.`
+    );
+  }
+  if (duplicateOrderIdGroups.length > 0) {
+    throw new Error(
+      `[011] Cannot create "orderId_approved_unique" on ${referralsCollectionName}: found ${duplicateOrderIdGroups.length}+ duplicate approved orderId group(s) (sample orderId=${formatSafeObjectIdForLog(duplicateOrderIdGroups[0]?._id)}, count=${duplicateOrderIdGroups[0]?.count ?? 0}). Reconcile duplicates manually before retrying; no documents were modified.`
+    );
+  }
+  if (missingCanonicalLedgerDocs.length > 0) {
+    throw new Error(
+      `[011] Preflight reconciliation gate failed on ${referralsCollectionName}: found ${missingCanonicalLedgerDocs.length}+ approved referral(s) missing canonical completed wallet credit (sample referralId=${formatSafeObjectIdForLog(missingCanonicalLedgerDocs[0]?._id)}). Reconcile ambiguous reward records manually before creating unique indexes; no documents were modified.`
+    );
+  }
+  if (duplicateRewardCouponGroups.length > 0) {
+    throw new Error(
+      `[011] Cannot create "assignedUserId_referral_reward_unique" on ${couponsCollectionName}: found ${duplicateRewardCouponGroups.length}+ duplicate referral reward coupon group(s) (sample userId=${formatSafeObjectIdForLog(duplicateRewardCouponGroups[0]?._id)}, count=${duplicateRewardCouponGroups[0]?.count ?? 0}). Reconcile duplicate coupons manually before retrying; no documents were modified.`
+    );
+  }
+  if (orphanRewardCouponDocs.length > 0) {
+    throw new Error(
+      `[011] Preflight reconciliation gate failed on ${couponsCollectionName}: found ${orphanRewardCouponDocs.length}+ orphan referral reward coupon(s) without a matching approved referral (sample couponId=${formatSafeObjectIdForLog(orphanRewardCouponDocs[0]?._id)}). Reconcile orphan reward coupons manually before creating unique indexes; no documents were modified.`
+    );
+  }
+
+  const missingReferralSpecs = referralSpecs.filter((s) => !satisfiedReferralNames.has(s.name));
+  const missingCouponSpecs = couponSpecs.filter((s) => !satisfiedCouponNames.has(s.name));
+  const pendingNames = [
+    ...missingReferralSpecs.map((s) => s.name),
+    ...missingCouponSpecs.map((s) => s.name),
+  ];
+
+  if (dryRun) {
+    console.log(
+      `[dry-run][011] ${referralsCollectionName}/${couponsCollectionName}: totalReferrals=${totalReferrals}, approvedReferrals=${approvedReferrals}, duplicates=0, malformedOrMissing=0, orphanCoupons=0, pendingCreate=${pendingNames.length > 0 ? pendingNames.join(', ') : 'none'}`
+    );
+    return;
+  }
+
+  if (pendingNames.length === 0) {
+    return;
+  }
+
+  // 4. Create ONLY missing target indexes sequentially via collection.createIndex (never createIndexes())
+  const createTasks: Array<{
+    spec: Step011TargetSpec;
+    createFn: (
+      key: Record<string, 1>,
+      opts: { unique: true; partialFilterExpression: Record<string, unknown>; name: string }
+    ) => Promise<unknown>;
+  }> = [
+    ...missingReferralSpecs.map((spec) => ({
+      spec,
+      createFn: Referral.collection.createIndex.bind(Referral.collection),
+    })),
+    ...missingCouponSpecs.map((spec) => ({
+      spec,
+      createFn: Coupon.collection.createIndex.bind(Coupon.collection),
+    })),
+  ];
+
+  for (const task of createTasks) {
+    const { spec, createFn } = task;
+    try {
+      await createFn(spec.key, {
+        unique: true,
+        partialFilterExpression: spec.partialFilterExpression,
+        name: spec.name,
+      });
+    } catch (err: unknown) {
+      const details = extractMongoErrorDetails(err);
+      const safeMessage = sanitizeMigrationErrorMessage(details.message);
+      if (details.code === 11000 || details.message.includes('E11000')) {
+        throw new Error(
+          `[011] Duplicate key error (E11000) creating "${spec.name}" on ${spec.collectionName}: ${safeMessage}. Resolve duplicate documents manually before retrying; no documents were deleted.`
+        );
+      }
+      if (
+        details.code === 85 ||
+        details.code === 86 ||
+        details.codeName === 'IndexOptionsConflict' ||
+        details.codeName === 'IndexKeySpecsConflict' ||
+        details.message.includes('IndexOptionsConflict') ||
+        details.message.includes('IndexKeySpecsConflict')
+      ) {
+        throw new Error(
+          `[011] Index conflict (${details.codeName || details.code || 'IndexOptionsConflict'}) creating "${spec.name}" on ${spec.collectionName}: ${safeMessage}. Inspect db.${spec.collectionName}.getIndexes() before retrying.`
+        );
+      }
+      throw new Error(
+        `[011][${spec.collectionName}] createIndex("${spec.name}") failed: ${safeMessage}`
+      );
     }
   }
 }

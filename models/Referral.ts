@@ -86,6 +86,39 @@ referralSchema.index(
   { referrerId: 1, referredEmail: 1 },
   { unique: true, partialFilterExpression: { referredEmail: { $type: 'string' } } }
 );
+referralSchema.index(
+  { refereeId: 1 },
+  {
+    unique: true,
+    name: 'refereeId_approved_unique',
+    partialFilterExpression: {
+      status: ReferralStatus.APPROVED,
+      refereeId: { $type: 'objectId' },
+    },
+  }
+);
+referralSchema.index(
+  { referredEmail: 1 },
+  {
+    unique: true,
+    name: 'referredEmail_approved_unique',
+    partialFilterExpression: {
+      status: ReferralStatus.APPROVED,
+      referredEmail: { $type: 'string' },
+    },
+  }
+);
+referralSchema.index(
+  { orderId: 1 },
+  {
+    unique: true,
+    name: 'orderId_approved_unique',
+    partialFilterExpression: {
+      status: ReferralStatus.APPROVED,
+      orderId: { $type: 'objectId' },
+    },
+  }
+);
 
 export const Referral: ReferralModelType =
   (models.Referral as ReferralModelType) ||

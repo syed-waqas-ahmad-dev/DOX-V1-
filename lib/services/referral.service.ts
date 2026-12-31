@@ -479,20 +479,7 @@ export async function completeReferralInternal(
         async (activeSession) => {
           const currentSession = session || activeSession;
 
-          // 1. Validate referee user exists and is active
-          const referee = await User.findById(cleanUserId)
-            .select('_id email name referredBy isDeleted isActive')
-            .session(currentSession || null)
-            .lean();
-          if (!referee || referee.isDeleted || referee.isActive === false) {
-            return {
-              success: false,
-              rewardAmount: 0,
-              reason: 'Referred customer account was not found or is inactive.',
-            };
-          }
-
-          // 2. Validate order exists, belongs to referee, and is strictly DELIVERED + PAID
+          // 1. Validate order exists, belongs to referee, and is strictly DELIVERED + PAID
           const order = await Order.findById(cleanOrderId)
             .select('_id userId status paymentStatus orderNumber')
             .session(currentSession || null)
@@ -501,15 +488,40 @@ export async function completeReferralInternal(
             return { success: false, rewardAmount: 0, reason: 'Order not found.' };
           }
 
-          const orderEligibility = isOrderEligibleForReferralReward(
-            order,
-            referee._id.toString()
-          );
+          const orderEligibility = isOrderEligibleForReferralReward(order, cleanUserId);
           if (!orderEligibility.eligible) {
             return {
               success: false,
               rewardAmount: 0,
               reason: orderEligibility.reason,
+            };
+          }
+
+          // 2. Serialize all concurrent referral claims for this referee inside the TX
+          // by acquiring a document write lock on the referee's User record (without touching __v)
+          // BEFORE reading APPROVED/PENDING Referral records.
+          const referee = await User.findOneAndUpdate(
+            {
+              _id: cleanUserId,
+              isDeleted: { $ne: true },
+              isActive: { $ne: false },
+            },
+            {
+              $inc: { referralLockVersion: 1 },
+            },
+            {
+              new: true,
+              session: currentSession || undefined,
+            }
+          )
+            .select('_id email name referredBy isDeleted isActive')
+            .lean();
+
+          if (!referee || referee.isDeleted || referee.isActive === false) {
+            return {
+              success: false,
+              rewardAmount: 0,
+              reason: 'Referred customer account was not found or is inactive.',
             };
           }
 
@@ -750,6 +762,7 @@ export async function completeReferralInternal(
               $or: pendingOrConditions,
               status: ReferralStatus.PENDING,
             })
+              .sort({ createdAt: 1 })
               .session(currentSession || null)
               .lean();
 
@@ -885,7 +898,11 @@ export async function completeReferralInternal(
             couponCode,
           };
         },
-        { existingSession: session, allowStandaloneFallback: process.env.NODE_ENV !== 'production' }
+        {
+          existingSession: session,
+          allowStandaloneFallback: process.env.NODE_ENV !== 'production',
+          maxRetries: 6,
+        }
       );
 
     for (let attempt = 0; attempt < 3; attempt++) {

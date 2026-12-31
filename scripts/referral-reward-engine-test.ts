@@ -81,6 +81,8 @@ interface SyntheticUserRec {
   walletBalance: number;
   referralCode?: string;
   referredBy?: Types.ObjectId | null;
+  referralLockVersion?: number;
+  __v?: number;
 }
 
 interface SyntheticOrderRec {
@@ -319,6 +321,12 @@ async function run(): Promise<void> {
     const before = { ...target };
     const inc = (update.$inc as Record<string, number> | undefined) || {};
     target.walletBalance += inc.walletBalance || 0;
+    if (typeof inc.referralLockVersion === 'number') {
+      target.referralLockVersion = (target.referralLockVersion || 0) + inc.referralLockVersion;
+    }
+    if (typeof inc.__v === 'number') {
+      target.__v = (target.__v || 0) + inc.__v;
+    }
     return makeChain(options?.returnDocument === 'before' ? before : { ...target });
   };
 
@@ -843,6 +851,86 @@ async function run(): Promise<void> {
         walletTxs.length === 1 &&
         coupons.length === 0,
       'Blocks second reward even if referee.referredBy points to a different referrer'
+    );
+
+    // Dual-pending cross-referrer claims against two orders with concurrent Promise.all
+    resetDb();
+    const pair2 = seedPair();
+    const secondReferrerId = new Types.ObjectId();
+    users.set(secondReferrerId.toString(), {
+      _id: secondReferrerId,
+      name: 'Second Referrer',
+      email: 'ref-b@oxshoes.pk',
+      role: UserRole.CUSTOMER,
+      isActive: true,
+      isDeleted: false,
+      walletBalance: 0,
+      referralCode: 'REFB200',
+    });
+    const refereeObj = users.get(pair2.refereeId.toString())!;
+    refereeObj.referredBy = null;
+    refereeObj.__v = 0;
+    refereeObj.referralLockVersion = 0;
+
+    referrals.push(
+      {
+        _id: new Types.ObjectId(),
+        referrerId: pair2.referrerId,
+        refereeId: pair2.refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      },
+      {
+        _id: new Types.ObjectId(),
+        referrerId: secondReferrerId,
+        refereeId: null,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'REFB200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      }
+    );
+    const oA = new Types.ObjectId();
+    const oB = new Types.ObjectId();
+    orders.set(oA.toString(), {
+      _id: oA,
+      orderNumber: 'OX-CR-A',
+      userId: pair2.refereeId,
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+      totalAmount: 4200,
+    });
+    orders.set(oB.toString(), {
+      _id: oB,
+      orderNumber: 'OX-CR-B',
+      userId: pair2.refereeId,
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+      totalAmount: 4300,
+    });
+    const [resA, resB] = await Promise.all([
+      completeReferralInternal(pair2.refereeId.toString(), oA.toString()),
+      completeReferralInternal(pair2.refereeId.toString(), oB.toString()),
+    ]);
+    const totalWalletAwarded =
+      users.get(pair2.referrerId.toString())!.walletBalance +
+      users.get(secondReferrerId.toString())!.walletBalance;
+    const approvedCount = referrals.filter((r) => r.status === ReferralStatus.APPROVED).length;
+    assert(
+      [resA.success, resB.success].filter(Boolean).length === 1 &&
+        totalWalletAwarded === 200 &&
+        approvedCount === 1 &&
+        walletTxs.length === 1 &&
+        coupons.length === 1 &&
+        (refereeObj.__v ?? 0) === 0 &&
+        (refereeObj.referralLockVersion ?? 0) >= 1,
+      'Concurrent dual-pending cross-referrer claims award exactly once and serialize via referralLockVersion without mutating __v'
     );
   }
 

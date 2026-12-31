@@ -334,6 +334,7 @@ export interface IUser {
   referredBy?: Types.ObjectId | string;
   isActive?: boolean;
   tokenVersion?: number;
+  referralLockVersion?: number;
   isDeleted: boolean;
   deletedAt?: Date | null;
   createdAt: Date;

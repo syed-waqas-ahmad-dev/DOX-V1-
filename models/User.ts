@@ -173,6 +173,11 @@ const userSchema = new Schema<IUser, UserModelType, IUserMethods>(
       type: Number,
       default: 0,
     },
+    referralLockVersion: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
     isDeleted: {
       type: Boolean,
       default: false,

@@ -4,8 +4,9 @@
  * Strict TypeScript: ZERO `any`.
  */
 
-import type { ICoupon, IOrderItem } from '@/types';
+import type { ICoupon } from '@/types';
 import { CouponType } from '@/types';
+import { calculateCouponDiscount } from './pricing';
 
 export interface CouponValidationResult {
   valid: boolean;
@@ -94,18 +95,24 @@ export function validateCouponRules(
     }
   }
 
-  // Compute discount
-  let discountAmount = 0;
+  // Reject invalid percentage coupon configurations (below 0, above 100, or non-finite)
   if (coupon.type === CouponType.PERCENTAGE) {
-    discountAmount = Math.round((subtotal * coupon.value) / 100);
-    if (coupon.maxDiscountAmount && coupon.maxDiscountAmount > 0) {
-      discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
+    if (
+      typeof coupon.value !== 'number' ||
+      !Number.isFinite(coupon.value) ||
+      coupon.value < 0 ||
+      coupon.value > 100
+    ) {
+      return {
+        valid: false,
+        message: 'Invalid coupon configuration: percentage discount must be between 0 and 100.',
+        discountAmount: 0,
+      };
     }
-  } else if (coupon.type === CouponType.FIXED) {
-    discountAmount = Math.min(subtotal, coupon.value);
-  } else if (coupon.type === CouponType.FREE_SHIPPING) {
-    discountAmount = 0; // Handled in shipping line item
   }
+
+  // Compute discount using shared pricing calculation (guaranteed 0 <= discount <= subtotal)
+  const discountAmount = calculateCouponDiscount(subtotal, coupon);
 
   return {
     valid: true,

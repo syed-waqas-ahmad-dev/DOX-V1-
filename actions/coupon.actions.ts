@@ -260,7 +260,11 @@ export async function updateCoupon(
       return errorResponse('Invalid coupon ID.');
     }
 
-    const doc = await Coupon.findByIdAndUpdate(couponId, { $set: safeUpdates }, { new: true }).lean();
+    const doc = await Coupon.findByIdAndUpdate(
+      couponId,
+      { $set: safeUpdates },
+      { new: true, runValidators: true }
+    ).lean();
     if (!doc) {
       return errorResponse('Coupon not found.');
     }

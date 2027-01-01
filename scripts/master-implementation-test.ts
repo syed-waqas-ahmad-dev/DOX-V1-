@@ -53,6 +53,8 @@ import {
 } from '../lib/delivery-lifecycle';
 import { matchesIdempotencyRequestIntent } from '../lib/order-idempotency';
 import { checkoutOrderSchema } from '../lib/validators';
+import { calculateCouponDiscount, calculateOrderTotals } from '../lib/pricing';
+import { validateCouponRules } from '../lib/coupon-validator';
 import {
   CodCollectionStatus,
   CouponType,
@@ -65,6 +67,7 @@ import {
   PaymentStatus,
   ReferralStatus,
   UserRole,
+  type ICoupon,
 } from '../types';
 import { User } from '../models/User';
 import { Product } from '../models/Product';
@@ -5981,6 +5984,658 @@ async function run(): Promise<void> {
       } finally {
         mockNextAuthSession = origSession;
         MockDb.getUserById = origGetUserById;
+      }
+    });
+
+    const makeCouponFixture = (overrides: Partial<ICoupon> = {}): ICoupon =>
+      ({
+        _id: new Types.ObjectId(),
+        code: 'TESTCOUPON',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        minOrderAmount: 0,
+        maxDiscountAmount: null,
+        usageLimit: 100,
+        usedCount: 0,
+        perUserLimit: 1,
+        applicableCategories: [],
+        applicableBrands: [],
+        isFirstOrderOnly: false,
+        isReferralReward: false,
+        assignedUserId: null,
+        startsAt: new Date(Date.now() - 60_000),
+        expiresAt: new Date(Date.now() + 86_400_000),
+        isActive: true,
+        ...overrides,
+      }) as unknown as ICoupon;
+
+    await test('I1: 100% percentage coupon is valid in schema, validator, and pricing (discount === subtotal, GST === 0)', async () => {
+      const coupon = makeCouponFixture({ code: 'PCT100', type: CouponType.PERCENTAGE, value: 100 });
+      await new Coupon(coupon).validate();
+
+      const check = validateCouponRules(coupon, 3500);
+      assert.equal(check.valid, true);
+      assert.equal(check.discountAmount, 3500);
+
+      const totals = calculateOrderTotals([{ price: 3500, quantity: 1 }], 'Lahore', 800, coupon);
+      assert.equal(totals.subtotal, 3500);
+      assert.equal(totals.discountAmount, 3500);
+      assert.equal(totals.taxAmount, 0);
+      assert.equal(totals.totalAmount, totals.shippingCharges);
+    });
+
+    await test('I2: 101% percentage coupon rejected by schema, validator, and yields 0 in pricing', async () => {
+      const coupon = makeCouponFixture({ code: 'PCT101', type: CouponType.PERCENTAGE, value: 101 });
+      await assert.rejects(() => new Coupon(coupon).validate(), /between 0 and 100|Percentage/i);
+
+      const check = validateCouponRules(coupon, 3500);
+      assert.equal(check.valid, false);
+      assert.equal(check.discountAmount, 0);
+
+      assert.equal(calculateCouponDiscount(3500, coupon), 0);
+    });
+
+    await test('I3: 150% percentage coupon rejected by schema, validator, and yields 0 in pricing', async () => {
+      const coupon = makeCouponFixture({ code: 'PCT150', type: CouponType.PERCENTAGE, value: 150 });
+      await assert.rejects(() => new Coupon(coupon).validate(), /between 0 and 100|Percentage/i);
+
+      const check = validateCouponRules(coupon, 3500);
+      assert.equal(check.valid, false);
+      assert.equal(check.discountAmount, 0);
+
+      assert.equal(calculateCouponDiscount(3500, coupon), 0);
+    });
+
+    await test('I4: Negative percentage coupon rejected by schema, validator, and yields 0 in pricing', async () => {
+      const coupon = makeCouponFixture({ code: 'PCTNEG', type: CouponType.PERCENTAGE, value: -10 });
+      await assert.rejects(() => new Coupon(coupon).validate());
+
+      const check = validateCouponRules(coupon, 3500);
+      assert.equal(check.valid, false);
+      assert.equal(check.discountAmount, 0);
+
+      assert.equal(calculateCouponDiscount(3500, coupon), 0);
+    });
+
+    await test('I5: Non-finite percentage coupons (NaN, Infinity, -Infinity) rejected by schema, validator, and yield 0 in pricing', async () => {
+      for (const badVal of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const coupon = makeCouponFixture({ code: 'PCTNONFIN', type: CouponType.PERCENTAGE, value: badVal });
+        await assert.rejects(() => new Coupon(coupon).validate());
+
+        const check = validateCouponRules(coupon, 3500);
+        assert.equal(check.valid, false, `Expected validator rejection for ${badVal}`);
+        assert.equal(check.discountAmount, 0);
+
+        assert.equal(calculateCouponDiscount(3500, coupon), 0);
+      }
+    });
+
+    await test('I6: Maximum discount cap (maxDiscountAmount) enforced across validator and pricing', () => {
+      const coupon = makeCouponFixture({
+        code: 'PCTCAP',
+        type: CouponType.PERCENTAGE,
+        value: 50,
+        maxDiscountAmount: 1000,
+      });
+      const check = validateCouponRules(coupon, 4000);
+      assert.equal(check.valid, true);
+      assert.equal(check.discountAmount, 1000);
+
+      const totals = calculateOrderTotals([{ price: 4000, quantity: 1 }], 'Lahore', 800, coupon);
+      assert.equal(totals.discountAmount, 1000);
+      assert.equal(totals.taxAmount, Math.round(3000 * 0.17));
+    });
+
+    await test('I7: Percentage discount never exceeds eligible subtotal (including odd/boundary values)', () => {
+      for (const subtotal of [0, 1, 99, 333, 1999, 5000]) {
+        for (const pct of [0, 33.33, 50, 99.99, 100]) {
+          const coupon = makeCouponFixture({ type: CouponType.PERCENTAGE, value: pct });
+          const d = calculateCouponDiscount(subtotal, coupon);
+          assert.ok(d >= 0 && d <= subtotal, `discount ${d} out of [0, ${subtotal}] for ${pct}%`);
+          const v = validateCouponRules(coupon, subtotal);
+          assert.equal(v.valid, true);
+          assert.equal(v.discountAmount, d);
+        }
+      }
+    });
+
+    await test('I8: Fixed coupon exceeding subtotal is capped at subtotal and schema still allows FIXED > 100', async () => {
+      const fixedCoupon = makeCouponFixture({ code: 'FIX5000', type: CouponType.FIXED, value: 5000 });
+      await new Coupon(fixedCoupon).validate();
+
+      const check = validateCouponRules(fixedCoupon, 3000);
+      assert.equal(check.valid, true);
+      assert.equal(check.discountAmount, 3000);
+
+      const totals = calculateOrderTotals([{ price: 3000, quantity: 1 }], 'Lahore', 800, fixedCoupon);
+      assert.equal(totals.discountAmount, 3000);
+      assert.equal(totals.taxAmount, 0);
+      assert.equal(totals.totalAmount, totals.shippingCharges);
+    });
+
+    await test('I9: Free-shipping coupon behavior remains unchanged (0 discount, 0 shipping when eligible)', async () => {
+      const shipCoupon = makeCouponFixture({
+        code: 'FREESHIP',
+        type: CouponType.FREE_SHIPPING,
+        value: 0,
+        minOrderAmount: 1000,
+      });
+      await new Coupon(shipCoupon).validate();
+
+      const check = validateCouponRules(shipCoupon, 3000);
+      assert.equal(check.valid, true);
+      assert.equal(check.discountAmount, 0);
+
+      const withoutCoupon = calculateOrderTotals([{ price: 3000, quantity: 1 }], 'Bajaur', 800, null);
+      const withCoupon = calculateOrderTotals([{ price: 3000, quantity: 1 }], 'Bajaur', 800, shipCoupon);
+      assert.ok(withoutCoupon.shippingCharges > 0);
+      assert.equal(withCoupon.shippingCharges, 0);
+      assert.equal(withCoupon.discountAmount, 0);
+    });
+
+    await test('I10: MockDb and MongoDB checkout pricing & invalid-percentage rejection match, and Coupon pre-update rejects >100%', async () => {
+      const origSession = mockNextAuthSession;
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origGetClient = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+      const origStartSession = mongoose.startSession;
+      const origCouponFindOne = Coupon.findOne;
+      const origCouponFindOneAndUpdate = Coupon.findOneAndUpdate;
+      const origProductFind = Product.find;
+      const origProductFindById = Product.findById;
+      const origProductFindOneAndUpdate = Product.findOneAndUpdate;
+      const origOrderFindOne = Order.findOne;
+      const origOrderCount = Order.countDocuments;
+      const origOrderCreate = Order.create;
+      const origUsageCount = CouponUsage.countDocuments;
+      const origUsageFind = CouponUsage.find;
+      const origUsageCreate = CouponUsage.create;
+      const origNextAuthSecret = process.env.NEXTAUTH_SECRET;
+      process.env.NEXTAUTH_SECRET = 'offline-test-only-signing-key-32-bytes';
+
+      try {
+        // Test pre-update hook rejects invalid combined & partial percentage updates
+        const origModelExists = Coupon.exists;
+        await assert.rejects(
+          () => Coupon.updateOne({ _id: new Types.ObjectId() }, { $set: { type: CouponType.PERCENTAGE, value: 150 } }),
+          /between 0 and 100/i
+        );
+        Coupon.exists = (() => ({
+          session: async () => ({ _id: new Types.ObjectId() }),
+        })) as unknown as typeof Coupon.exists;
+        await assert.rejects(
+          () => Coupon.updateOne({ _id: new Types.ObjectId() }, { $set: { value: 120 } }),
+          /between 0 and 100/i
+        );
+        await assert.rejects(
+          () => Coupon.updateOne({ _id: new Types.ObjectId() }, { $set: { type: CouponType.PERCENTAGE } }),
+          /between 0 and 100/i
+        );
+        Coupon.exists = origModelExists;
+
+        // Compare MockDb checkout vs MongoDB checkout pricing & rejection
+        const prodSku = `I10-SKU-${Date.now()}`;
+        const mockProd = MockDb.addProduct({
+          name: 'I10 Test Shoe',
+          slug: `i10-shoe-${Date.now()}`,
+          description: 'Test',
+          category: 'men',
+          brand: 'ox',
+          price: 3500,
+          stock: 20,
+          weight: 800,
+          images: [],
+          sizes: ['41'],
+          colors: ['Black'],
+          sku: prodSku,
+          variants: [{ size: '41', color: 'Black', sku: prodSku, stock: 20, price: 3500 }],
+          isActive: true,
+        });
+
+        const scenarios: Array<{ code: string; type: CouponType; value: number; maxDiscountAmount?: number; expectOk: boolean }> = [
+          { code: `I10P100`, type: CouponType.PERCENTAGE, value: 100, expectOk: true },
+          { code: `I10PCAP`, type: CouponType.PERCENTAGE, value: 50, maxDiscountAmount: 1000, expectOk: true },
+          { code: `I10FIX`, type: CouponType.FIXED, value: 5000, expectOk: true },
+          { code: `I10SHIP`, type: CouponType.FREE_SHIPPING, value: 0, expectOk: true },
+          { code: `I10BAD101`, type: CouponType.PERCENTAGE, value: 101, expectOk: false },
+          { code: `I10BAD150`, type: CouponType.PERCENTAGE, value: 150, expectOk: false },
+          { code: `I10BADNEG`, type: CouponType.PERCENTAGE, value: -5, expectOk: false },
+          { code: `I10BADNAN`, type: CouponType.PERCENTAGE, value: Number.NaN, expectOk: false },
+        ];
+
+        for (const sc of scenarios) {
+          MockDb.addCoupon({
+            code: sc.code,
+            type: sc.type,
+            value: sc.value,
+            minOrderAmount: 0,
+            maxDiscountAmount: sc.maxDiscountAmount,
+            usageLimit: 100,
+            usedCount: 0,
+            perUserLimit: 10,
+            applicableCategories: [],
+            applicableBrands: [],
+            isFirstOrderOnly: false,
+            startsAt: new Date(Date.now() - 60_000),
+            expiresAt: new Date(Date.now() + 86_400_000),
+            isActive: true,
+          });
+        }
+
+        const expectedPricing = (sc: (typeof scenarios)[number]) =>
+          calculateOrderTotals([{ price: 3500, quantity: 1 }], 'Bajaur', 800, {
+            type: sc.type,
+            value: sc.value,
+            minOrderAmount: 0,
+            maxDiscountAmount: sc.maxDiscountAmount,
+          });
+
+        const baseCheckout = (code: string, suffix: string) => ({
+          items: [
+            {
+              productId: mockProd._id.toString(),
+              variantSku: prodSku,
+              size: '41',
+              color: 'Black',
+              quantity: 1,
+            },
+          ],
+          checkoutData: {
+            shippingAddress: {
+              fullName: 'I10 Buyer',
+              phone: '+923001234599',
+              address: 'Khar',
+              street: 'Khar',
+              city: 'Bajaur',
+              postalCode: '18500',
+            },
+            guestEmail: `i10-${suffix}@ox.test`,
+            paymentMethod: PaymentMethod.COD,
+            couponCode: code,
+            idempotencyKey: `idem-i10-${suffix}-${Date.now()}`,
+          },
+        });
+
+        // 1. MockDb checkout results
+        mockNextAuthSession = null;
+        delete process.env.MONGODB_URI;
+        Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
+
+        const mockResults = new Map<string, { ok: boolean; discountAmount?: number; taxAmount?: number; shippingCharges?: number; totalAmount?: number }>();
+        for (const sc of scenarios) {
+          const res = await orderActions.createOrder(baseCheckout(sc.code, `mock-${sc.code}`));
+          assert.equal(res.success, sc.expectOk, `MockDb ${sc.code} expected success=${sc.expectOk}`);
+          if (res.success) {
+            const ord = res.data.order;
+            const exp = expectedPricing(sc);
+            assert.equal(ord.discountAmount, exp.discountAmount);
+            assert.equal(ord.taxAmount, exp.taxAmount);
+            assert.equal(ord.shippingCharges, exp.shippingCharges);
+            assert.equal(ord.totalAmount, exp.totalAmount);
+            mockResults.set(sc.code, {
+              ok: true,
+              discountAmount: ord.discountAmount,
+              taxAmount: ord.taxAmount,
+              shippingCharges: ord.shippingCharges,
+              totalAmount: ord.totalAmount,
+            });
+          } else {
+            mockResults.set(sc.code, { ok: false });
+          }
+        }
+
+        // 2. MongoDB checkout results (mocked transaction)
+        resetTransactionTopologyCache();
+        process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+        Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+        Object.defineProperty(mongoose.connection, 'getClient', {
+          value: () => ({
+            topology: {
+              description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+            },
+          }),
+          configurable: true,
+        });
+        mongoose.startSession = (async () => {
+          let active = false;
+          return {
+            inTransaction: () => active,
+            startTransaction: () => {
+              active = true;
+            },
+            commitTransaction: async () => {
+              active = false;
+            },
+            abortTransaction: async () => {
+              active = false;
+            },
+            endSession: async () => undefined,
+          };
+        }) as unknown as typeof mongoose.startSession;
+
+        const dbProduct = {
+          _id: mockProd._id,
+          name: 'I10 Test Shoe',
+          price: 3500,
+          stock: 20,
+          weight: 800,
+          category: 'men',
+          brand: 'ox',
+          images: [],
+          sku: prodSku,
+          variants: [{ _id: new Types.ObjectId(), size: '41', color: 'Black', sku: prodSku, stock: 20 }],
+          isActive: true,
+        };
+        Product.find = (async () => [dbProduct]) as unknown as typeof Product.find;
+        Product.findById = (() => ({
+          session: () => ({ lean: async () => dbProduct }),
+          lean: async () => dbProduct,
+        })) as unknown as typeof Product.findById;
+        Product.findOneAndUpdate = (async () => ({ ...dbProduct })) as unknown as typeof Product.findOneAndUpdate;
+        Order.findOne = (() => ({ lean: async () => null })) as unknown as typeof Order.findOne;
+        Order.countDocuments = (async () => 0) as unknown as typeof Order.countDocuments;
+        Order.create = (async (docs: Array<Record<string, unknown>>) => [
+          { _id: new Types.ObjectId(), ...docs[0] },
+        ]) as unknown as typeof Order.create;
+        CouponUsage.countDocuments = (async () => 0) as unknown as typeof CouponUsage.countDocuments;
+        CouponUsage.find = (() => ({
+          select: () => ({
+            session: () => ({ lean: async () => [] }),
+          }),
+        })) as unknown as typeof CouponUsage.find;
+        CouponUsage.create = (async (docs: Array<Record<string, unknown>>) => [
+          { _id: new Types.ObjectId(), ...docs[0] },
+        ]) as unknown as typeof CouponUsage.create;
+
+        for (const sc of scenarios) {
+          const couponDoc = makeCouponFixture({
+            code: sc.code,
+            type: sc.type,
+            value: sc.value,
+            maxDiscountAmount: sc.maxDiscountAmount,
+            perUserLimit: 10,
+          });
+          Coupon.findOne = (async () => couponDoc) as unknown as typeof Coupon.findOne;
+          Coupon.findOneAndUpdate = (async () => couponDoc) as unknown as typeof Coupon.findOneAndUpdate;
+
+          const res = await orderActions.createOrder(baseCheckout(sc.code, `db-${sc.code}`));
+          assert.equal(res.success, sc.expectOk, `MongoDB ${sc.code} expected success=${sc.expectOk}`);
+          const mockRes = mockResults.get(sc.code);
+          assert.equal(res.success, mockRes?.ok);
+          if (res.success && mockRes?.ok) {
+            const ord = res.data.order;
+            assert.equal(ord.discountAmount, mockRes.discountAmount, `discount mismatch for ${sc.code}`);
+            assert.equal(ord.taxAmount, mockRes.taxAmount, `tax mismatch for ${sc.code}`);
+            assert.equal(ord.shippingCharges, mockRes.shippingCharges, `shipping mismatch for ${sc.code}`);
+            assert.equal(ord.totalAmount, mockRes.totalAmount, `total mismatch for ${sc.code}`);
+          }
+        }
+      } finally {
+        mockNextAuthSession = origSession;
+        delete process.env.MONGODB_URI;
+        if (origNextAuthSecret === undefined) delete process.env.NEXTAUTH_SECRET;
+        else process.env.NEXTAUTH_SECRET = origNextAuthSecret;
+        Coupon.findOne = origCouponFindOne;
+        Coupon.findOneAndUpdate = origCouponFindOneAndUpdate;
+        Product.find = origProductFind;
+        Product.findById = origProductFindById;
+        Product.findOneAndUpdate = origProductFindOneAndUpdate;
+        Order.findOne = origOrderFindOne;
+        Order.countDocuments = origOrderCount;
+        Order.create = origOrderCreate;
+        CouponUsage.countDocuments = origUsageCount;
+        CouponUsage.find = origUsageFind;
+        CouponUsage.create = origUsageCreate;
+        mongoose.startSession = origStartSession;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+        resetTransactionTopologyCache();
+      }
+    });
+
+    await test('I11: Coupon update-path integrity (FIXED/PERCENTAGE partial, direct, findByIdAndUpdate, runValidators, unsafe ops, pipeline, updateMany, usedCount $inc)', async () => {
+      const origSession = mockNextAuthSession;
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origUserFindById = User.findById;
+      const origCouponExists = Coupon.exists;
+      const origCouponFindOne = Coupon.findOne;
+      const origCouponFindByIdAndUpdate = Coupon.findByIdAndUpdate;
+      const origColUpdateOne = Coupon.collection.updateOne;
+      const origColUpdateMany = Coupon.collection.updateMany;
+      const origColFindOneAndUpdate = Coupon.collection.findOneAndUpdate;
+
+      const adminId = new Types.ObjectId().toHexString();
+      const fixedId = new Types.ObjectId();
+      const pctId = new Types.ObjectId();
+      const badFixedId = new Types.ObjectId();
+      const mixedDocs: Array<Record<string, unknown>> = [
+        { _id: fixedId, code: 'FIX1', type: CouponType.FIXED, value: 300, isActive: true, usedCount: 0 },
+        { _id: pctId, code: 'PCT1', type: CouponType.PERCENTAGE, value: 20, isActive: true, usedCount: 0 },
+        { _id: badFixedId, code: 'FIX2', type: CouponType.FIXED, value: 500, isActive: true, usedCount: 0 },
+      ];
+
+      let existsCalls = 0;
+      let findOneCalls = 0;
+      let lastUpdateOneFilter: Record<string, unknown> | null = null;
+      let lastUpdateManyFilter: Record<string, unknown> | null = null;
+      let lastFindOneAndUpdateFilter: Record<string, unknown> | null = null;
+
+      const matchesSimplePredicate = (doc: Record<string, unknown>, cond: Record<string, unknown>): boolean => {
+        for (const [k, v] of Object.entries(cond)) {
+          if (k === '$and' && Array.isArray(v)) {
+            if (!v.every((sub) => matchesSimplePredicate(doc, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (k === '$nor' && Array.isArray(v)) {
+            if (v.some((sub) => matchesSimplePredicate(doc, sub as Record<string, unknown>))) return false;
+            continue;
+          }
+          if (v && typeof v === 'object' && !(v instanceof Types.ObjectId)) {
+            const ops = v as Record<string, unknown>;
+            const dv = doc[k];
+            if ('$in' in ops && Array.isArray(ops.$in) && !ops.$in.includes(dv)) return false;
+            if ('$ne' in ops && dv === ops.$ne) return false;
+            if ('$type' in ops && ops.$type === 'number' && typeof dv !== 'number') return false;
+            if ('$gte' in ops && (typeof dv !== 'number' || !Number.isFinite(dv) || dv < (ops.$gte as number))) return false;
+            if ('$lte' in ops && (typeof dv !== 'number' || !Number.isFinite(dv) || dv > (ops.$lte as number))) return false;
+            continue;
+          }
+          if (v instanceof Types.ObjectId && doc[k] instanceof Types.ObjectId) {
+            if (!(doc[k] as Types.ObjectId).equals(v)) return false;
+            continue;
+          }
+          if (doc[k] !== v) return false;
+        }
+        return true;
+      };
+
+      try {
+        process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+        Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+
+        Coupon.exists = ((filter: Record<string, unknown>) => ({
+          session: async () => {
+            existsCalls++;
+            const hit = mixedDocs.find((d) => matchesSimplePredicate(d, filter));
+            return hit ? { _id: hit._id } : null;
+          },
+        })) as unknown as typeof Coupon.exists;
+        Coupon.findOne = (() => {
+          findOneCalls++;
+          throw new Error('Coupon.findOne should not be called by pre-update hook');
+        }) as unknown as typeof Coupon.findOne;
+
+        Coupon.collection.updateOne = (async (filter: Record<string, unknown>) => {
+          lastUpdateOneFilter = filter;
+          return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedCount: 0, upsertedId: null };
+        }) as unknown as typeof Coupon.collection.updateOne;
+        Coupon.collection.updateMany = (async (filter: Record<string, unknown>) => {
+          lastUpdateManyFilter = filter;
+          return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedCount: 0, upsertedId: null };
+        }) as unknown as typeof Coupon.collection.updateMany;
+        Coupon.collection.findOneAndUpdate = (async (filter: Record<string, unknown>) => {
+          lastFindOneAndUpdateFilter = filter;
+          return { _id: fixedId, type: CouponType.FIXED, value: 300, usedCount: 1 };
+        }) as unknown as typeof Coupon.collection.findOneAndUpdate;
+
+        // 1. Existing FIXED coupon: value-only update (> 100) allowed via $set & direct, with atomic $ne PERCENTAGE guard
+        lastUpdateOneFilter = null;
+        await Coupon.updateOne({ _id: fixedId }, { $set: { value: 750 } });
+        assert.ok(lastUpdateOneFilter !== null);
+        assert.ok('$and' in (lastUpdateOneFilter as Record<string, unknown>), 'Expected $and atomic guard on FIXED value-only $set update');
+        assert.deepEqual(((lastUpdateOneFilter as Record<string, unknown>).$and as unknown[])[1], { type: { $ne: CouponType.PERCENTAGE } });
+
+        lastUpdateOneFilter = null;
+        await Coupon.updateOne({ _id: fixedId }, { value: 800 });
+        assert.ok(lastUpdateOneFilter !== null && '$and' in (lastUpdateOneFilter as Record<string, unknown>));
+
+        // 2. Existing PERCENTAGE coupon: value-only update to 101 rejected via $set, direct, and findByIdAndUpdate
+        await assert.rejects(
+          () => Coupon.updateOne({ _id: pctId }, { $set: { value: 101 } }),
+          /between 0 and 100/i
+        );
+        await assert.rejects(
+          () => Coupon.updateOne({ _id: pctId }, { value: 101 }),
+          /between 0 and 100/i
+        );
+        await assert.rejects(
+          () => Coupon.findByIdAndUpdate(pctId, { $set: { value: 101 } }, { new: true, runValidators: true }),
+          /between 0 and 100/i
+        );
+
+        // 3. Existing PERCENTAGE coupon: change type to FIXED allowed via $set & direct with ZERO DB lookup
+        const beforePctToFix = existsCalls;
+        await Coupon.updateOne({ _id: pctId }, { $set: { type: CouponType.FIXED } });
+        await Coupon.updateOne({ _id: pctId }, { type: CouponType.FIXED });
+        assert.equal(existsCalls, beforePctToFix, 'PERCENTAGE -> FIXED must not trigger exists() lookup');
+
+        // 4. FIXED -> FIXED with value > 100 allowed
+        await Coupon.updateOne({ _id: fixedId }, { $set: { type: CouponType.FIXED, value: 900 } });
+
+        // 5. Existing FIXED (value 500) -> PERCENTAGE rejected via $set & direct
+        await assert.rejects(
+          () => Coupon.updateOne({ _id: badFixedId }, { $set: { type: CouponType.PERCENTAGE } }),
+          /between 0 and 100/i
+        );
+        await assert.rejects(
+          () => Coupon.updateOne({ _id: badFixedId }, { type: CouponType.PERCENTAGE }),
+          /between 0 and 100/i
+        );
+
+        // 6. Unsafe update operators targeting type or value rejected with ZERO DB reads
+        const beforeUnsafe = existsCalls;
+        const unsafeUpdates: Array<Record<string, unknown>> = [
+          { $inc: { value: 200 } },
+          { $mul: { value: 10 } },
+          { $min: { value: 50 } },
+          { $max: { value: 500 } },
+          { $unset: { value: '' } },
+          { $unset: { type: '' } },
+          { $setOnInsert: { value: 150 } },
+          { $setOnInsert: { type: CouponType.PERCENTAGE } },
+          { $rename: { value: 'oldValue' } },
+          { $rename: { otherField: 'value' } },
+          { $rename: { type: 'oldType' } },
+          { $rename: { otherField: 'type' } },
+        ];
+        for (const badUpdate of unsafeUpdates) {
+          await assert.rejects(
+            () => Coupon.updateOne({ _id: pctId }, badUpdate),
+            /Unsupported coupon update operator/i,
+            `Expected rejection for ${JSON.stringify(badUpdate)}`
+          );
+        }
+        assert.equal(existsCalls, beforeUnsafe, 'Unsafe operators must be rejected without DB reads');
+
+        // 7. Aggregation-pipeline updates rejected with ZERO DB reads
+        const beforePipe = existsCalls;
+        const pipelineUpdates: Array<Array<Record<string, unknown>>> = [
+          [{ $set: { value: 150 } }],
+          [{ $set: { type: CouponType.PERCENTAGE } }],
+          [{ $set: { isActive: false } }],
+        ];
+        for (const pipe of pipelineUpdates) {
+          assert.throws(
+            () => Coupon.updateOne({ _id: pctId }, pipe),
+            /updatePipeline/i
+          );
+          await assert.rejects(
+            () => Coupon.updateOne({ _id: pctId }, pipe, { updatePipeline: true }),
+            /Aggregation-pipeline updates are not permitted/i
+          );
+          await assert.rejects(
+            () => Coupon.updateMany({ isActive: true }, pipe, { updatePipeline: true }),
+            /Aggregation-pipeline updates are not permitted/i
+          );
+        }
+        assert.equal(existsCalls, beforePipe, 'Pipeline updates must be rejected without DB reads');
+
+        // 8. Mixed-document updateMany cannot bypass bounds (and preserves caller's type filter via $and)
+        await assert.rejects(
+          () => Coupon.updateMany({ isActive: true, type: { $in: [CouponType.FIXED, CouponType.PERCENTAGE] } }, { $set: { value: 150 } }),
+          /between 0 and 100/i
+        );
+        await assert.rejects(
+          () => Coupon.updateMany({ isActive: true }, { $set: { type: CouponType.PERCENTAGE } }),
+          /between 0 and 100/i
+        );
+
+        // Single-valid updateMany (only FIXED docs) passes and applies $and atomic guard
+        lastUpdateManyFilter = null;
+        await Coupon.updateMany({ _id: fixedId }, { $set: { value: 450 } });
+        assert.ok(lastUpdateManyFilter !== null && '$and' in (lastUpdateManyFilter as Record<string, unknown>));
+
+        // 9. Checkout { $inc: { usedCount: 1 } } passes through unmocked pre-update hook with ZERO exists/findOne reads
+        const beforeUsedCount = existsCalls;
+        lastFindOneAndUpdateFilter = null;
+        await Coupon.findOneAndUpdate(
+          { _id: pctId, isActive: true },
+          { $inc: { usedCount: 1 } },
+          { returnDocument: 'after' }
+        );
+        assert.equal(existsCalls, beforeUsedCount, 'usedCount $inc must not trigger exists() lookup');
+        assert.equal(findOneCalls, 0, 'usedCount $inc must not trigger findOne() lookup');
+        assert.ok(lastFindOneAndUpdateFilter !== null && !('$and' in (lastFindOneAndUpdateFilter as Record<string, unknown>)));
+
+        // 10. updateCoupon admin server action passes runValidators: true to Coupon.findByIdAndUpdate
+        mockNextAuthSession = {
+          user: { id: adminId, role: UserRole.SUPER_ADMIN, name: 'SA', email: 'sa@ox.test', isEmailVerified: true },
+        };
+        User.findById = (() => ({
+          select: () => ({
+            lean: async () => ({
+              _id: new Types.ObjectId(adminId),
+              role: UserRole.SUPER_ADMIN,
+              isActive: true,
+              isDeleted: false,
+              tokenVersion: 0,
+            }),
+          }),
+        })) as unknown as typeof User.findById;
+
+        let capturedOptions: Record<string, unknown> | undefined;
+        Coupon.findByIdAndUpdate = ((_id: unknown, _update: unknown, options: Record<string, unknown>) => {
+          capturedOptions = options;
+          return { lean: async () => ({ _id: fixedId, code: 'FIX1', type: CouponType.FIXED, value: 400 }) };
+        }) as unknown as typeof Coupon.findByIdAndUpdate;
+
+        const couponActions = await import('../actions/coupon.actions');
+        const updateRes = await couponActions.updateCoupon(fixedId.toHexString(), { value: 400 });
+        assert.equal(updateRes.success, true, 'updateCoupon should succeed for valid FIXED value update');
+        assert.equal(capturedOptions?.runValidators, true, 'updateCoupon must pass runValidators: true');
+      } finally {
+        mockNextAuthSession = origSession;
+        User.findById = origUserFindById;
+        Coupon.exists = origCouponExists;
+        Coupon.findOne = origCouponFindOne;
+        Coupon.findByIdAndUpdate = origCouponFindByIdAndUpdate;
+        Coupon.collection.updateOne = origColUpdateOne;
+        Coupon.collection.updateMany = origColUpdateMany;
+        Coupon.collection.findOneAndUpdate = origColFindOneAndUpdate;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        delete process.env.MONGODB_URI;
       }
     });
   } finally {

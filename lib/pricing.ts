@@ -54,25 +54,43 @@ export function calculateCouponDiscount(
   subtotal: number,
   coupon?: Pick<ICoupon, 'type' | 'value' | 'maxDiscountAmount' | 'minOrderAmount'> | null
 ): number {
-  if (!coupon || subtotal < (coupon.minOrderAmount || 0)) {
+  const safeSubtotal =
+    typeof subtotal === 'number' && Number.isFinite(subtotal) ? Math.max(0, subtotal) : 0;
+  if (!coupon || safeSubtotal < (coupon.minOrderAmount || 0)) {
     return 0;
   }
 
   let discount = 0;
 
   if (coupon.type === CouponType.PERCENTAGE) {
-    discount = Math.round((subtotal * coupon.value) / 100);
-    if (coupon.maxDiscountAmount && coupon.maxDiscountAmount > 0) {
+    if (
+      typeof coupon.value !== 'number' ||
+      !Number.isFinite(coupon.value) ||
+      coupon.value < 0 ||
+      coupon.value > 100
+    ) {
+      return 0;
+    }
+    discount = Math.round((safeSubtotal * coupon.value) / 100);
+    if (
+      typeof coupon.maxDiscountAmount === 'number' &&
+      Number.isFinite(coupon.maxDiscountAmount) &&
+      coupon.maxDiscountAmount > 0
+    ) {
       discount = Math.min(discount, coupon.maxDiscountAmount);
     }
+    discount = Math.min(discount, safeSubtotal);
   } else if (coupon.type === CouponType.FIXED) {
-    discount = Math.min(subtotal, coupon.value);
+    if (typeof coupon.value !== 'number' || !Number.isFinite(coupon.value) || coupon.value < 0) {
+      return 0;
+    }
+    discount = Math.min(safeSubtotal, coupon.value);
   } else if (coupon.type === CouponType.FREE_SHIPPING) {
     // Free shipping handles the shipping line item, not the subtotal discount directly
     discount = 0;
   }
 
-  return Math.max(0, discount);
+  return Math.max(0, Math.min(safeSubtotal, discount));
 }
 
 export function calculateOrderTotals(

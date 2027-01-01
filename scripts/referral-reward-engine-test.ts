@@ -79,6 +79,9 @@ interface SyntheticUserRec {
   isActive: boolean;
   isDeleted: boolean;
   walletBalance: number;
+  phone?: string;
+  isEmailVerified?: boolean;
+  addresses?: Array<{ phone?: string }>;
   referralCode?: string;
   referredBy?: Types.ObjectId | null;
   referralLockVersion?: number;
@@ -92,6 +95,7 @@ interface SyntheticOrderRec {
   status: OrderStatus;
   paymentStatus: PaymentStatus;
   totalAmount: number;
+  shippingAddress?: { phone?: string };
 }
 
 interface SyntheticReferralRec {
@@ -186,6 +190,11 @@ function matchesCondition(doc: Record<string, unknown>, cond: Record<string, unk
         if (typeof actual !== 'number' || actual < Number(opObj.$gte)) return false;
         continue;
       }
+      if ('$exists' in opObj) {
+        const exists = actual !== undefined;
+        if (Boolean(opObj.$exists) !== exists) return false;
+        continue;
+      }
     }
     if (actual === undefined || actual === null) {
       if (expected !== null && expected !== undefined) return false;
@@ -222,6 +231,7 @@ async function run(): Promise<void> {
   const { approveReferral, completeReferral, cancelReferral } = await import(
     '../actions/referral.actions'
   );
+  const { registerUser } = await import('../actions/auth.actions');
   const { MockDb } = await import('../lib/db/mock-store');
 
   // Stateful in-memory DB backing Mongoose models
@@ -336,6 +346,35 @@ async function run(): Promise<void> {
     }
     return makeChain(options?.returnDocument === 'before' ? before : { ...target });
   };
+  UserModel.create = async (doc: Partial<SyntheticUserRec>) => {
+    const email = typeof doc.email === 'string' ? doc.email.toLowerCase().trim() : '';
+    const dupEmail = Array.from(users.values()).some((u) => u.email.toLowerCase().trim() === email);
+    if (dupEmail) {
+      throw makeDuplicateKeyError('users index: email_1', { email: 1 });
+    }
+    if (doc.referralCode) {
+      const dupCode = Array.from(users.values()).some((u) => u.referralCode === doc.referralCode);
+      if (dupCode) {
+        throw makeDuplicateKeyError('users index: referralCode_1', { referralCode: 1 });
+      }
+    }
+    const created: SyntheticUserRec = {
+      _id: doc._id instanceof Types.ObjectId ? doc._id : new Types.ObjectId(),
+      name: doc.name || '',
+      email,
+      phone: doc.phone,
+      role: doc.role || UserRole.CUSTOMER,
+      isActive: doc.isActive !== false,
+      isDeleted: Boolean(doc.isDeleted),
+      isEmailVerified: Boolean(doc.isEmailVerified),
+      walletBalance: doc.walletBalance ?? 0,
+      referralCode: doc.referralCode,
+      referredBy: doc.referredBy ?? null,
+      addresses: doc.addresses || [],
+    };
+    users.set(created._id.toString(), created);
+    return { ...created };
+  };
 
   const OrderModel = Order as unknown as Record<string, unknown>;
   OrderModel.findById = (id: string) => {
@@ -347,6 +386,12 @@ async function run(): Promise<void> {
       matchesCondition(o as unknown as Record<string, unknown>, filter)
     );
     return makeChain(found ? { ...found } : null);
+  };
+  OrderModel.find = (filter: Record<string, unknown> = {}) => {
+    const matched = Array.from(orders.values())
+      .filter((o) => matchesCondition(o as unknown as Record<string, unknown>, filter))
+      .map((o) => ({ ...o }));
+    return makeChain(matched);
   };
 
   const ReferralModel = Referral as unknown as Record<string, unknown>;
@@ -633,9 +678,11 @@ async function run(): Promise<void> {
       _id: referrerId,
       name: 'Referrer Khan',
       email: 'referrer@oxshoes.pk',
+      phone: '+923001111111',
       role: UserRole.CUSTOMER,
       isActive: true,
       isDeleted: false,
+      isEmailVerified: true,
       walletBalance: 0,
       referralCode: 'KHAN200',
     });
@@ -643,9 +690,11 @@ async function run(): Promise<void> {
       _id: refereeId,
       name: 'Referee Ali',
       email: 'referee@oxshoes.pk',
+      phone: '+923002222222',
       role: UserRole.CUSTOMER,
       isActive: true,
       isDeleted: false,
+      isEmailVerified: true,
       walletBalance: 0,
       referredBy: referrerId,
     });
@@ -2445,6 +2494,318 @@ async function run(): Promise<void> {
         walletTxs[2].status === TransactionStatus.PENDING,
       'cancelReferralInternal cancels only pending wallet credit matching referrer userId + canonical REF-${id} + type credit'
     );
+  }
+
+  // =========================================================================
+  // TEST 10: Referral Eligibility & Self-Referral Protection
+  // =========================================================================
+  {
+    Object.defineProperty(mongoose.connection, 'readyState', {
+      configurable: true,
+      get: () => 1,
+    });
+
+    // 10A: Unverified referee email -> NO reward
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      users.get(refereeId.toString())!.isEmailVerified = false;
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-UNVER-01',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5000,
+        shippingAddress: { phone: '+923009998888' },
+      });
+      referrals.push({
+        _id: new Types.ObjectId(),
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const res = await completeReferralInternal(refereeId.toString(), orderId.toString());
+      assert(
+        !res.success &&
+          /verified/i.test(res.reason || '') &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.PENDING &&
+          walletTxs.length === 0 &&
+          coupons.length === 0,
+        'Blocks referral payout when referee isEmailVerified is false'
+      );
+    }
+
+    // 10B: Same normalized phone -> NO reward (fail safe, stays PENDING)
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      users.get(refereeId.toString())!.phone = '+923001111111';
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-SAMEPH-01',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5000,
+        shippingAddress: { phone: '+923008887777' },
+      });
+      referrals.push({
+        _id: new Types.ObjectId(),
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const res = await completeReferralInternal(refereeId.toString(), orderId.toString());
+      assert(
+        !res.success &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.PENDING &&
+          walletTxs.length === 0 &&
+          coupons.length === 0,
+        'Blocks referral payout when referrer and referee share the same normalized phone'
+      );
+    }
+
+    // 10C: Different phone formatting resolving to the same number (completion + email-only + signup)
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      users.get(referrerId.toString())!.phone = '0300-1111111';
+      users.get(refereeId.toString())!.phone = '+92 300 1111111';
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-FMTPH-01',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5000,
+        shippingAddress: { phone: '+923007776666' },
+      });
+      referrals.push({
+        _id: new Types.ObjectId(),
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const compRes = await completeReferralInternal(refereeId.toString(), orderId.toString());
+      assert(
+        !compRes.success &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.PENDING &&
+          coupons.length === 0,
+        'Blocks referral payout when differently formatted phones normalize to the same number'
+      );
+
+      // Email-only pending referral branch (referredBy = null)
+      users.get(refereeId.toString())!.referredBy = null;
+      const emailOnlyRes = await completeReferralInternal(refereeId.toString(), orderId.toString());
+      assert(
+        !emailOnlyRes.success &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.PENDING &&
+          coupons.length === 0,
+        'Blocks email-only pending referral payout when differently formatted phones match'
+      );
+
+      // Signup-time check via registerUser against legacy-formatted referrer phone
+      const signupRes = await registerUser({
+        name: 'Alt Format User',
+        email: 'altformat@oxshoes.pk',
+        phone: '+923001111111',
+        password: 'StrongPassword123!',
+        referralCode: 'KHAN200',
+      });
+      const createdAlt = Array.from(users.values()).find((u) => u.email === 'altformat@oxshoes.pk');
+      const altRefRows = referrals.filter((r) => r.referredEmail === 'altformat@oxshoes.pk');
+      assert(
+        signupRes.success &&
+          Boolean(createdAlt) &&
+          !createdAlt?.referredBy &&
+          altRefRows.length === 0,
+        'registerUser blocks self-referral attribution when differently formatted phones normalize equally'
+      );
+    }
+
+    // 10D: Google OAuth referrer with missing User.phone and matching order shipping phone
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      // Simulate Google OAuth referrer with no User.phone and one prior order carrying shippingAddress.phone
+      users.get(referrerId.toString())!.phone = undefined;
+      users.get(referrerId.toString())!.addresses = [];
+      const priorReferrerOrderId = new Types.ObjectId();
+      orders.set(priorReferrerOrderId.toString(), {
+        _id: priorReferrerOrderId,
+        orderNumber: 'OX-OAUTH-PREV',
+        userId: referrerId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 4500,
+        shippingAddress: { phone: '0321-5556666' },
+      });
+      const refereeOrderId = new Types.ObjectId();
+      orders.set(refereeOrderId.toString(), {
+        _id: refereeOrderId,
+        orderNumber: 'OX-OAUTH-REF',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5500,
+        shippingAddress: { phone: '+923215556666' },
+      });
+      referrals.push({
+        _id: new Types.ObjectId(),
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const res = await completeReferralInternal(refereeId.toString(), refereeOrderId.toString());
+      assert(
+        !res.success &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.PENDING &&
+          walletTxs.length === 0 &&
+          coupons.length === 0,
+        'Blocks reward when Google OAuth referrer lacks User.phone but prior order shipping phone matches referee order shipping phone'
+      );
+
+      // Missing phone on referrer with no addresses and no prior orders -> handles safely without blocking legitimate referral
+      orders.delete(priorReferrerOrderId.toString());
+      const safeRes = await completeReferralInternal(refereeId.toString(), refereeOrderId.toString());
+      assert(
+        safeRes.success &&
+          users.get(referrerId.toString())!.walletBalance === 200 &&
+          referrals[0].status === ReferralStatus.APPROVED &&
+          coupons.length === 1,
+        'Allows legitimate verified referral when Google OAuth referrer has no phone on file anywhere'
+      );
+    }
+
+    // 10E: Inactive referrer code rejected at signup
+    resetDb();
+    {
+      const { referrerId } = seedPair();
+      users.get(referrerId.toString())!.isActive = false;
+
+      const res = await registerUser({
+        name: 'Blocked Signup',
+        email: 'blockedref@oxshoes.pk',
+        phone: '+923003334444',
+        password: 'StrongPassword123!',
+        referralCode: 'KHAN200',
+      });
+      const created = Array.from(users.values()).find((u) => u.email === 'blockedref@oxshoes.pk');
+      assert(
+        !res.success &&
+          /active/i.test(res.error || '') &&
+          !created &&
+          referrals.length === 0,
+        'registerUser rejects referral codes belonging to inactive referrers'
+      );
+    }
+
+    // 10F: Duplicate pending Referral (E11000) handled safely during registration
+    resetDb();
+    {
+      const { referrerId } = seedPair();
+      const existingPendingId = new Types.ObjectId();
+      referrals.push({
+        _id: existingPendingId,
+        referrerId,
+        refereeId: null,
+        orderId: null,
+        referredEmail: 'dupnew@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const res = await registerUser({
+        name: 'Duplicate Pending Referee',
+        email: 'dupnew@oxshoes.pk',
+        phone: '+923004445555',
+        password: 'StrongPassword123!',
+        referralCode: 'KHAN200',
+      });
+      const created = Array.from(users.values()).find((u) => u.email === 'dupnew@oxshoes.pk');
+      const matchingRefs = referrals.filter((r) => r.referredEmail === 'dupnew@oxshoes.pk');
+      assert(
+        res.success &&
+          Boolean(created) &&
+          matchingRefs.length === 1 &&
+          matchingRefs[0]._id.toString() === existingPendingId.toString() &&
+          matchingRefs[0].refereeId?.toString() === created?._id.toString(),
+        'registerUser handles duplicate pending Referral E11000 safely and backfills refereeId'
+      );
+    }
+
+    // 10G: Legitimate verified referral with distinct phones succeeds normally
+    resetDb();
+    {
+      const { referrerId, refereeId } = seedPair();
+      const orderId = new Types.ObjectId();
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-LEGIT-10G',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 5000,
+        shippingAddress: { phone: '+923006665555' },
+      });
+      referrals.push({
+        _id: new Types.ObjectId(),
+        referrerId,
+        refereeId,
+        orderId: null,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.PENDING,
+        completedAt: null,
+      });
+
+      const res = await completeReferralInternal(refereeId.toString(), orderId.toString());
+      assert(
+        res.success &&
+          res.rewardAmount === 200 &&
+          users.get(referrerId.toString())!.walletBalance === 200 &&
+          referrals[0].status === ReferralStatus.APPROVED &&
+          coupons.length === 1 &&
+          coupons[0].assignedUserId?.toString() === refereeId.toString(),
+        'Legitimate verified referral with distinct phones still credits PKR 200 and issues single coupon'
+      );
+    }
   }
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);

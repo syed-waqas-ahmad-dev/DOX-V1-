@@ -15,6 +15,7 @@ import { Coupon } from '@/models/Coupon';
 import { Order } from '@/models/Order';
 import { addCreditInternal, executeWithOptionalTransaction } from './wallet.service';
 import { MockDb } from '@/lib/db/mock-store';
+import { sanitizePakistaniPhone } from '@/lib/sanitize';
 import {
   TransactionStatus,
   ReferralStatus,
@@ -207,6 +208,92 @@ function isOrderEligibleForReferralReward(order: {
   }
   return { eligible: true };
 }
+
+function normalizePhoneForComparison(phone: unknown): string {
+  if (typeof phone !== 'string' || !phone.trim()) return '';
+  return sanitizePakistaniPhone(phone).trim();
+}
+
+const MAX_REFERRER_ORDER_PHONE_LOOKUP = 20;
+
+/**
+ * Checks whether the referee's account phone or order shipping phone matches any
+ * known normalized phone belonging to the referrer (account phone, saved address
+ * phones, or — when the referrer has no phone on their User record, such as Google
+ * OAuth sign-ups — shipping phones from prior orders placed by the referrer).
+ *
+ * Policy note: A match may indicate either self-referral or a shared household/family
+ * phone number. This intentionally fails safely by withholding the automatic reward
+ * without flagging or penalizing either account as proven fraud.
+ */
+async function detectPotentialSelfReferralByPhone(params: {
+  referrerUser: {
+    _id: Types.ObjectId | string;
+    phone?: unknown;
+    addresses?: Array<{ phone?: unknown }> | null;
+  };
+  refereePhone?: unknown;
+  orderShippingPhone?: unknown;
+  session?: mongoose.ClientSession | null;
+}): Promise<boolean> {
+  const normalizedRefereePhone = normalizePhoneForComparison(params.refereePhone);
+  const normalizedShippingPhone = normalizePhoneForComparison(params.orderShippingPhone);
+
+  // If neither referee account nor order shipping address has a phone, skip safely.
+  if (!normalizedRefereePhone && !normalizedShippingPhone) {
+    return false;
+  }
+
+  const referrerPhones = new Set<string>();
+  const primaryReferrerPhone = normalizePhoneForComparison(params.referrerUser.phone);
+  if (primaryReferrerPhone) {
+    referrerPhones.add(primaryReferrerPhone);
+  }
+
+  if (Array.isArray(params.referrerUser.addresses)) {
+    for (const addr of params.referrerUser.addresses) {
+      const normalizedAddrPhone = normalizePhoneForComparison(addr?.phone);
+      if (normalizedAddrPhone) {
+        referrerPhones.add(normalizedAddrPhone);
+      }
+    }
+  }
+
+  // Fallback for referrers without phone on their User record (e.g., Google OAuth accounts):
+  // inspect shipping phone numbers from prior orders placed by the referrer if available.
+  if (referrerPhones.size === 0 && typeof Order.find === 'function') {
+    const referrerOrders = await Order.find({ userId: params.referrerUser._id })
+      .select('shippingAddress.phone')
+      .limit(MAX_REFERRER_ORDER_PHONE_LOOKUP)
+      .session(params.session || null)
+      .lean();
+    if (Array.isArray(referrerOrders)) {
+      for (const priorOrder of referrerOrders) {
+        const priorPhone = normalizePhoneForComparison(
+          (priorOrder as { shippingAddress?: { phone?: unknown } })?.shippingAddress?.phone
+        );
+        if (priorPhone) {
+          referrerPhones.add(priorPhone);
+        }
+      }
+    }
+  }
+
+  if (referrerPhones.size === 0) {
+    return false;
+  }
+
+  if (normalizedRefereePhone && referrerPhones.has(normalizedRefereePhone)) {
+    return true;
+  }
+  if (normalizedShippingPhone && referrerPhones.has(normalizedShippingPhone)) {
+    return true;
+  }
+  return false;
+}
+
+const SHARED_PHONE_HOLD_REASON =
+  'Potential self-referral or shared phone detected; referral reward was not issued automatically.';
 
 function completeReferralMockDb(
   cleanUserId: string,
@@ -660,7 +747,7 @@ export async function completeReferralInternal(
 
           // 1. Validate order exists, belongs to referee, and is strictly DELIVERED + PAID
           const order = await Order.findById(cleanOrderId)
-            .select('_id userId status paymentStatus orderNumber')
+            .select('_id userId status paymentStatus orderNumber shippingAddress.phone')
             .session(currentSession || null)
             .lean();
           if (!order) {
@@ -693,7 +780,7 @@ export async function completeReferralInternal(
               session: currentSession || undefined,
             }
           )
-            .select('_id email name referredBy isDeleted isActive')
+            .select('_id email name referredBy isDeleted isActive isEmailVerified phone')
             .lean();
 
           if (!referee || referee.isDeleted || referee.isActive === false) {
@@ -899,6 +986,20 @@ export async function completeReferralInternal(
             };
           }
 
+          // 4b. Require referee email verification before any new referral reward payout.
+          // Checked after step 3/3b/4 so historical APPROVED replays and audit checks are never masked.
+          if (referee.isEmailVerified !== true) {
+            return {
+              success: false,
+              rewardAmount: 0,
+              reason: 'Referred customer email must be verified before awarding referral rewards.',
+            };
+          }
+
+          const orderShippingPhone = (
+            order as { shippingAddress?: { phone?: unknown } }
+          ).shippingAddress?.phone;
+
           // 5. Claim an eligible PENDING referral (or create for active non-self referredBy)
           let referralRecord: {
             _id: string | Types.ObjectId;
@@ -918,7 +1019,7 @@ export async function completeReferralInternal(
             }
 
             const referrerUser = await User.findById(referee.referredBy)
-              .select('_id referralCode isDeleted isActive')
+              .select('_id referralCode isDeleted isActive phone addresses.phone')
               .session(currentSession || null)
               .lean();
             if (!referrerUser || referrerUser.isDeleted || referrerUser.isActive === false) {
@@ -926,6 +1027,20 @@ export async function completeReferralInternal(
                 success: false,
                 rewardAmount: 0,
                 reason: 'Referrer account is inactive or unavailable.',
+              };
+            }
+
+            const hasPhoneMatch = await detectPotentialSelfReferralByPhone({
+              referrerUser,
+              refereePhone: referee.phone,
+              orderShippingPhone,
+              session: currentSession,
+            });
+            if (hasPhoneMatch) {
+              return {
+                success: false,
+                rewardAmount: 0,
+                reason: SHARED_PHONE_HOLD_REASON,
               };
             }
 
@@ -1021,7 +1136,7 @@ export async function completeReferralInternal(
             }
 
             const referrerUser = await User.findById(pendingByEmail.referrerId)
-              .select('_id isDeleted isActive')
+              .select('_id isDeleted isActive phone addresses.phone')
               .session(currentSession || null)
               .lean();
             if (!referrerUser || referrerUser.isDeleted || referrerUser.isActive === false) {
@@ -1029,6 +1144,20 @@ export async function completeReferralInternal(
                 success: false,
                 rewardAmount: 0,
                 reason: 'Referrer account is inactive or unavailable.',
+              };
+            }
+
+            const hasPhoneMatch = await detectPotentialSelfReferralByPhone({
+              referrerUser,
+              refereePhone: referee.phone,
+              orderShippingPhone,
+              session: currentSession,
+            });
+            if (hasPhoneMatch) {
+              return {
+                success: false,
+                rewardAmount: 0,
+                reason: SHARED_PHONE_HOLD_REASON,
               };
             }
 

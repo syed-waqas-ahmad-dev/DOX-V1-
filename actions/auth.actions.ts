@@ -18,6 +18,7 @@ import { Types } from 'mongoose';
 import { cookies, headers } from 'next/headers';
 import { rateLimit, extractClientIp } from '@/lib/rate-limit';
 import { isResendConfigured, sendEmailVerificationEmail } from '@/lib/email';
+import { sanitizePakistaniPhone } from '@/lib/sanitize';
 import {
   createVerificationToken,
   getCanonicalAppUrl,
@@ -37,17 +38,31 @@ function generateCryptoReferralCode(length = 4): string {
   return `USR-${code}`;
 }
 
-function isReferralCodeDuplicateError(err: unknown): boolean {
+function isDuplicateKeyError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const candidate = err as {
     code?: number;
     message?: string;
+    cause?: { code?: number; message?: string };
+    errorResponse?: { code?: number; errmsg?: string };
+  };
+  return (
+    candidate.code === 11000 ||
+    candidate.cause?.code === 11000 ||
+    candidate.errorResponse?.code === 11000 ||
+    (typeof candidate.message === 'string' && candidate.message.includes('E11000')) ||
+    (typeof candidate.cause?.message === 'string' && candidate.cause.message.includes('E11000')) ||
+    (typeof candidate.errorResponse?.errmsg === 'string' &&
+      candidate.errorResponse.errmsg.includes('E11000'))
+  );
+}
+
+function isReferralCodeDuplicateError(err: unknown): boolean {
+  if (!isDuplicateKeyError(err)) return false;
+  const candidate = err as {
+    message?: string;
     keyPattern?: Record<string, unknown>;
   };
-  const isDup =
-    candidate.code === 11000 ||
-    (typeof candidate.message === 'string' && candidate.message.includes('E11000'));
-  if (!isDup) return false;
   if (candidate.keyPattern && 'referralCode' in candidate.keyPattern) return true;
   return typeof candidate.message === 'string' && candidate.message.includes('referralCode');
 }
@@ -107,9 +122,26 @@ export async function registerUser(input: SignupInput): Promise<ActionResult<Pic
     if (refCodeToUse) {
       referrerDoc = await User.findOne({ referralCode: refCodeToUse });
       if (referrerDoc) {
+        if (referrerDoc.isActive === false || referrerDoc.isDeleted === true) {
+          return errorResponse('This referral code is no longer active.');
+        }
+
+        const normalizedReferrerPhone =
+          typeof referrerDoc.phone === 'string' && referrerDoc.phone.trim()
+            ? sanitizePakistaniPhone(referrerDoc.phone).trim()
+            : '';
+        const normalizedApplicantPhone =
+          typeof validated.phone === 'string' && validated.phone.trim()
+            ? sanitizePakistaniPhone(validated.phone).trim()
+            : '';
+
         const isSelfReferral =
           referrerDoc.email.toLowerCase().trim() === cleanEmail ||
-          (validated.phone && referrerDoc.phone && referrerDoc.phone.trim() === validated.phone.trim());
+          Boolean(
+            normalizedApplicantPhone &&
+              normalizedReferrerPhone &&
+              normalizedReferrerPhone === normalizedApplicantPhone
+          );
 
         if (!isSelfReferral) {
           referredBy = referrerDoc._id;
@@ -150,15 +182,36 @@ export async function registerUser(input: SignupInput): Promise<ActionResult<Pic
 
     // Create pending Referral record so referrer can see who registered
     if (referrerDoc) {
-      await Referral.create({
-        referrerId: referrerDoc._id,
-        refereeId: newUser._id,
-        referredEmail: newUser.email,
-        referredName: newUser.name,
-        code: refCodeToUse,
-        rewardAmount: 200,
-        status: ReferralStatus.PENDING,
-      });
+      try {
+        await Referral.create({
+          referrerId: referrerDoc._id,
+          refereeId: newUser._id,
+          referredEmail: newUser.email,
+          referredName: newUser.name,
+          code: refCodeToUse,
+          rewardAmount: 200,
+          status: ReferralStatus.PENDING,
+        });
+      } catch (referralErr: unknown) {
+        if (isDuplicateKeyError(referralErr)) {
+          // Safe handling when a pending email-only or duplicate Referral record already exists
+          try {
+            await Referral.findOneAndUpdate(
+              {
+                referrerId: referrerDoc._id,
+                referredEmail: newUser.email,
+                status: ReferralStatus.PENDING,
+                $or: [{ refereeId: null }, { refereeId: { $exists: false } }],
+              },
+              { $set: { refereeId: newUser._id } }
+            );
+          } catch {
+            // Non-fatal: registration succeeded and existing Referral row remains intact
+          }
+        } else {
+          throw referralErr;
+        }
+      }
     }
 
     let message = 'Welcome to OX Shoes! Account created successfully.';

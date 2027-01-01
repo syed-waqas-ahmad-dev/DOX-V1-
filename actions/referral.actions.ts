@@ -547,7 +547,7 @@ export async function cancelReferral(
       return errorResponse(`Order not found: "${cleanId}" does not match any existing record.`);
     }
 
-    const result = await cancelReferralInternal(cleanId);
+    const result = await cancelReferralInternal(cleanId, undefined, auth.userId || undefined);
 
     if (result.success) {
       try {

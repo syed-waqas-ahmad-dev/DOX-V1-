@@ -2041,11 +2041,13 @@ export async function updateOrderStatus(
       let restockedOrderDoc: unknown = null;
       const isCancelOrReturn =
         cleanUpdates.status === OrderStatus.CANCELLED || cleanUpdates.status === OrderStatus.RETURNED;
-
       const existingOrderDoc = await Order.findById(orderId).session(dbSession).lean();
       if (!existingOrderDoc) {
         return errorResponse('Order not found.');
       }
+      const isFullRefundOfDeliveredOrder =
+        existingOrderDoc.status === OrderStatus.DELIVERED &&
+        cleanUpdates.paymentStatus === PaymentStatus.REFUNDED;
       if (
         cleanUpdates.status !== undefined &&
         !canTransitionOrderStatus(existingOrderDoc.status, cleanUpdates.status)
@@ -2208,6 +2210,10 @@ export async function updateOrderStatus(
         return errorResponse(
           'Order was updated concurrently by another operation. Please refresh and try again.'
         );
+      }
+
+      if (!isCancelOrReturn && isFullRefundOfDeliveredOrder) {
+        await cancelReferralInternal(orderId, dbSession, auth.userId || undefined);
       }
 
       return successResponse(JSON.parse(JSON.stringify(updated)) as IOrder);

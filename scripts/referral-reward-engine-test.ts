@@ -125,6 +125,7 @@ interface SyntheticCouponRec {
   value: number;
   isReferralReward: boolean;
   assignedUserId: Types.ObjectId | null;
+  isActive?: boolean;
 }
 
 interface StoreSnapshot {
@@ -215,8 +216,12 @@ async function run(): Promise<void> {
   const { WalletTransaction } = await import('../models/WalletTransaction');
   const { Coupon } = await import('../models/Coupon');
   const { resetTransactionTopologyCache } = await import('../lib/services/wallet.service');
-  const { completeReferralInternal } = await import('../lib/services/referral.service');
-  const { approveReferral, completeReferral } = await import('../actions/referral.actions');
+  const { completeReferralInternal, cancelReferralInternal } = await import(
+    '../lib/services/referral.service'
+  );
+  const { approveReferral, completeReferral, cancelReferral } = await import(
+    '../actions/referral.actions'
+  );
   const { MockDb } = await import('../lib/db/mock-store');
 
   // Stateful in-memory DB backing Mongoose models
@@ -352,10 +357,25 @@ async function run(): Promise<void> {
     return makeChain(matched);
   };
   ReferralModel.findOne = (filter: Record<string, unknown> = {}) => {
-    const found = referrals.find((r) =>
+    const idx = referrals.findIndex((r) =>
       matchesCondition(r as unknown as Record<string, unknown>, filter)
     );
-    return makeChain(found ? { ...found } : null);
+    if (idx === -1) return makeChain(null);
+    const doc = {
+      ...referrals[idx],
+      save: async function (this: SyntheticReferralRec) {
+        const currentIdx = referrals.findIndex((r) => String(r._id) === String(this._id));
+        if (currentIdx !== -1) {
+          const { save: _ignore, ...persisted } = this as SyntheticReferralRec & {
+            save?: unknown;
+          };
+          void _ignore;
+          referrals[currentIdx] = { ...persisted };
+        }
+        return this;
+      },
+    };
+    return makeChain(doc);
   };
   const assertStageBReferralPartialUniques = (
     candidate: {
@@ -526,6 +546,18 @@ async function run(): Promise<void> {
     }
     return Array.isArray(docs) ? created : created[0];
   };
+  WalletTxModel.findOneAndUpdate = (
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>
+  ) => {
+    const idx = walletTxs.findIndex((t) =>
+      matchesCondition(t as unknown as Record<string, unknown>, filter)
+    );
+    if (idx === -1) return makeChain(null);
+    const patch = (update.$set as Record<string, unknown> | undefined) || update;
+    walletTxs[idx] = { ...walletTxs[idx], ...patch };
+    return makeChain({ ...walletTxs[idx] });
+  };
 
   const CouponModel = Coupon as unknown as Record<string, unknown>;
   CouponModel.find = (filter: Record<string, unknown> = {}) => {
@@ -565,6 +597,7 @@ async function run(): Promise<void> {
         value: Number(d.value ?? 10),
         isReferralReward: Boolean(d.isReferralReward),
         assignedUserId: (d.assignedUserId as Types.ObjectId) || null,
+        isActive: d.isActive !== undefined ? Boolean(d.isActive) : true,
       };
       coupons.push(rec);
       created.push({ ...rec });
@@ -572,6 +605,20 @@ async function run(): Promise<void> {
     return Array.isArray(docs) ? created : created[0];
   };
   CouponModel.create = defaultCouponCreateImpl;
+  CouponModel.updateMany = (
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>
+  ) => {
+    const setObj = (update.$set as Record<string, unknown> | undefined) || {};
+    let modifiedCount = 0;
+    for (let i = 0; i < coupons.length; i++) {
+      if (matchesCondition(coupons[i] as unknown as Record<string, unknown>, filter)) {
+        coupons[i] = { ...coupons[i], ...setObj };
+        modifiedCount++;
+      }
+    }
+    return makeChain({ acknowledged: true, matchedCount: modifiedCount, modifiedCount });
+  };
 
   resetTransactionTopologyCache();
 
@@ -2255,6 +2302,149 @@ async function run(): Promise<void> {
     );
 
     activeSessionUser = null;
+  }
+
+  // =========================================================================
+  // TEST 8D: cancelReferral & cancelReferralInternal — coupon deactivation,
+  //          canonical REF- pending tx cancellation, and actorId propagation
+  // =========================================================================
+  {
+    Object.defineProperty(mongoose.connection, 'readyState', {
+      configurable: true,
+      get: () => 1,
+    });
+    resetDb();
+    const { referrerId, refereeId, adminId } = seedPair();
+    const otherUserId = new Types.ObjectId();
+    const orderId = new Types.ObjectId();
+    orders.set(orderId.toString(), {
+      _id: orderId,
+      orderNumber: 'OX-CANCEL-TEST-1',
+      userId: refereeId,
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+      totalAmount: 4500,
+    });
+    const compRes = await completeReferralInternal(refereeId.toString(), orderId.toString());
+    assert(
+      compRes.success &&
+        users.get(referrerId.toString())!.walletBalance === 200 &&
+        coupons.length === 1 &&
+        coupons[0].isActive === true,
+      'Cancel test setup: referral approved, PKR 200 credited, active reward coupon issued'
+    );
+
+    // Seed an unrelated active reward coupon for another user (must stay active)
+    coupons.push({
+      _id: new Types.ObjectId(),
+      code: 'FRIEND10-OTHER',
+      type: CouponType.PERCENTAGE,
+      value: 10,
+      isReferralReward: true,
+      assignedUserId: otherUserId,
+      isActive: true,
+    });
+
+    // Call public cancelReferral Server Action as authenticated SUPER_ADMIN
+    activeSessionUser = { user: { id: adminId.toString(), role: UserRole.SUPER_ADMIN } };
+    const cancelRes = await cancelReferral(orderId.toString());
+    activeSessionUser = null;
+
+    const refereeCoupon = coupons.find((c) => String(c.assignedUserId) === refereeId.toString());
+    const otherCoupon = coupons.find((c) => String(c.assignedUserId) === otherUserId.toString());
+    const clawbackTx = walletTxs.find((t) => t.type === 'debit');
+
+    assert(
+      cancelRes.success &&
+        cancelRes.data?.cancelled === true &&
+        referrals[0].status === ReferralStatus.CANCELLED &&
+        users.get(referrerId.toString())!.walletBalance === 0 &&
+        refereeCoupon?.isActive === false &&
+        otherCoupon?.isActive === true &&
+        Boolean(clawbackTx?.description.includes(`(Actor: ${adminId.toString()})`)),
+      'cancelReferral claws back PKR 200, deactivates referee referral coupon only, and records authenticated actorId'
+    );
+
+    // Idempotent retry does not double-clawback
+    const retryRes = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+    assert(
+      retryRes.success &&
+        retryRes.alreadyCancelled === true &&
+        users.get(referrerId.toString())!.walletBalance === 0 &&
+        walletTxs.filter((t) => t.type === 'debit').length === 1,
+      'cancelReferralInternal retry is idempotent with zero duplicate clawbacks'
+    );
+  }
+
+  // Canonical REF- pending wallet transaction cancellation (and raw/wrong-user non-match)
+  {
+    resetDb();
+    const { referrerId, refereeId } = seedPair();
+    const orderId = new Types.ObjectId();
+    const refId = new Types.ObjectId();
+    const otherUserId = new Types.ObjectId();
+    orders.set(orderId.toString(), {
+      _id: orderId,
+      orderNumber: 'OX-CANCEL-PENDING-1',
+      userId: refereeId,
+      status: OrderStatus.CANCELLED,
+      paymentStatus: PaymentStatus.PENDING,
+      totalAmount: 3000,
+    });
+    referrals.push({
+      _id: refId,
+      referrerId,
+      refereeId,
+      orderId,
+      referredEmail: 'referee@oxshoes.pk',
+      code: 'KHAN200',
+      rewardAmount: 200,
+      status: ReferralStatus.PENDING,
+      completedAt: null,
+    });
+    // Canonical pending credit -> MUST become CANCELLED
+    walletTxs.push({
+      _id: new Types.ObjectId(),
+      userId: referrerId,
+      amount: 200,
+      type: 'credit',
+      description: 'Pending canonical credit',
+      referenceId: `REF-${refId.toString()}`,
+      balanceAfter: 200,
+      status: TransactionStatus.PENDING,
+    });
+    // Non-canonical raw refId -> MUST remain PENDING
+    walletTxs.push({
+      _id: new Types.ObjectId(),
+      userId: referrerId,
+      amount: 200,
+      type: 'credit',
+      description: 'Non-canonical raw reference',
+      referenceId: refId.toString(),
+      balanceAfter: 200,
+      status: TransactionStatus.PENDING,
+    });
+    // Canonical refId but wrong userId -> MUST remain PENDING
+    walletTxs.push({
+      _id: new Types.ObjectId(),
+      userId: otherUserId,
+      amount: 200,
+      type: 'credit',
+      description: 'Wrong user canonical ref',
+      referenceId: `REF-${refId.toString()}`,
+      balanceAfter: 200,
+      status: TransactionStatus.PENDING,
+    });
+
+    const res = await cancelReferralInternal(orderId.toString());
+    assert(
+      res.success &&
+        referrals[0].status === ReferralStatus.CANCELLED &&
+        walletTxs[0].status === TransactionStatus.CANCELLED &&
+        walletTxs[1].status === TransactionStatus.PENDING &&
+        walletTxs[2].status === TransactionStatus.PENDING,
+      'cancelReferralInternal cancels only pending wallet credit matching referrer userId + canonical REF-${id} + type credit'
+    );
   }
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);

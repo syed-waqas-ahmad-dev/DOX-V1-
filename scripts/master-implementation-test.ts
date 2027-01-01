@@ -66,6 +66,7 @@ import {
   PaymentMethod,
   PaymentStatus,
   ReferralStatus,
+  TransactionStatus,
   UserRole,
   type ICoupon,
 } from '../types';
@@ -5453,7 +5454,12 @@ async function run(): Promise<void> {
       }) as unknown as typeof Order.findOneAndUpdate;
       Referral.findOne = (() => {
         referralReads++;
-        return { session: () => ({ lean: async () => null }) };
+        const chain = {
+          lean: async () => null,
+          then: (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
+            Promise.resolve(null).then(resolve, reject),
+        };
+        return { session: () => chain };
       }) as unknown as typeof Referral.findOne;
       DeliveryAssignment.updateMany = (async () => {
         assignmentUpdates++;
@@ -6636,6 +6642,209 @@ async function run(): Promise<void> {
         if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
         else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
         delete process.env.MONGODB_URI;
+      }
+    });
+
+    await test('I12: Delivered-order full REFUNDED triggers referral clawback + coupon deactivation + actorId; PARTIALLY_REFUNDED does not', async () => {
+      const orderId = new Types.ObjectId();
+      const adminId = new Types.ObjectId().toHexString();
+      const referrerId = new Types.ObjectId();
+      const refereeId = new Types.ObjectId();
+      const refId = new Types.ObjectId();
+
+      const origSession = mockNextAuthSession;
+      const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+      const origGetClient = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+      const origStartSession = mongoose.startSession;
+      const origUserFindById = User.findById;
+      const origUserFindOneAndUpdate = User.findOneAndUpdate;
+      const origOrderFindById = Order.findById;
+      const origOrderFindOneAndUpdate = Order.findOneAndUpdate;
+      const origReferralFindOne = Referral.findOne;
+      const origWalletTxFindOne = WalletTransaction.findOne;
+      const origWalletTxCreate = WalletTransaction.create;
+      const origWalletTxFindOneAndUpdate = WalletTransaction.findOneAndUpdate;
+      const origCouponUpdateMany = Coupon.updateMany;
+      const origNotifCreate = Notification.create;
+
+      let dbOrder: Record<string, unknown> = {
+        _id: orderId,
+        orderNumber: 'OX-2026-I1201',
+        userId: refereeId,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+        isRestocked: false,
+        orderItems: [],
+        version: 1,
+      };
+      let referrerBalance = 200;
+      let refStatus: ReferralStatus = ReferralStatus.APPROVED;
+      let couponActive = true;
+      let cancelReads = 0;
+      let pendingCancelledFilter: Record<string, unknown> | null = null;
+      let createdClawbackDesc = '';
+      let couponUpdateFilter: Record<string, unknown> | null = null;
+      let couponUpdatePayload: Record<string, unknown> | null = null;
+      let walletTxCallCount = 0;
+
+      const makeThenable = <T>(val: T) => ({
+        select: () => makeThenable(val),
+        session: () => makeThenable(val),
+        lean: async () => val,
+        then: <R1 = T, R2 = never>(
+          onFulfilled?: ((v: T) => R1 | PromiseLike<R1>) | null,
+          onRejected?: ((e: unknown) => R2 | PromiseLike<R2>) | null
+        ) => Promise.resolve(val).then(onFulfilled, onRejected),
+      });
+
+      resetTransactionTopologyCache();
+      process.env.MONGODB_URI = 'mongodb://offline-mock.invalid/test';
+      mockNextAuthSession = {
+        user: { id: adminId, role: UserRole.SUPER_ADMIN, name: 'I12 SA', email: 'i12sa@ox.test', isEmailVerified: true },
+      };
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+        configurable: true,
+      });
+      mongoose.startSession = (async () => {
+        let active = false;
+        return {
+          inTransaction: () => active,
+          startTransaction: () => {
+            active = true;
+          },
+          commitTransaction: async () => {
+            active = false;
+          },
+          abortTransaction: async () => {
+            active = false;
+          },
+          endSession: async () => undefined,
+        };
+      }) as unknown as typeof mongoose.startSession;
+
+      User.findById = ((id: unknown) => {
+        if (String(id) === adminId) {
+          return makeThenable({
+            _id: new Types.ObjectId(adminId),
+            role: UserRole.SUPER_ADMIN,
+            isDeleted: false,
+            isActive: true,
+          });
+        }
+        return makeThenable({ _id: referrerId, walletBalance: referrerBalance });
+      }) as unknown as typeof User.findById;
+      User.findOneAndUpdate = ((_filter: Record<string, unknown>, update: { $inc?: { walletBalance?: number } }) => {
+        const before = referrerBalance;
+        referrerBalance += Number(update.$inc?.walletBalance ?? 0);
+        return makeThenable({ _id: referrerId, walletBalance: before });
+      }) as unknown as typeof User.findOneAndUpdate;
+      Order.findById = (() => makeThenable({ ...dbOrder })) as unknown as typeof Order.findById;
+      Order.findOneAndUpdate = ((
+        filter: Record<string, unknown>,
+        update: { $set?: Record<string, unknown>; $inc?: { version?: number } }
+      ) => {
+        if (filter.status !== dbOrder.status || filter.paymentStatus !== dbOrder.paymentStatus) {
+          return makeThenable(null);
+        }
+        if (update.$set) dbOrder = { ...dbOrder, ...update.$set };
+        if (update.$inc?.version) dbOrder = { ...dbOrder, version: Number(dbOrder.version ?? 0) + update.$inc.version };
+        return makeThenable({ ...dbOrder });
+      }) as unknown as typeof Order.findOneAndUpdate;
+      Referral.findOne = (() => {
+        cancelReads++;
+        const doc = {
+          _id: refId,
+          referrerId,
+          refereeId,
+          orderId,
+          rewardAmount: 200,
+          status: refStatus,
+          save: async function (this: { status: ReferralStatus }) {
+            refStatus = this.status;
+            return this;
+          },
+        };
+        return makeThenable(doc);
+      }) as unknown as typeof Referral.findOne;
+      WalletTransaction.findOne = (() => makeThenable(null)) as unknown as typeof WalletTransaction.findOne;
+      WalletTransaction.create = (async (docs: Array<{ description?: string }>) => {
+        walletTxCallCount++;
+        createdClawbackDesc = String(docs[0]?.description || '');
+        return [{ _id: new Types.ObjectId(), ...docs[0] }];
+      }) as unknown as typeof WalletTransaction.create;
+      WalletTransaction.findOneAndUpdate = ((filter: Record<string, unknown>) => {
+        pendingCancelledFilter = filter;
+        return makeThenable(null);
+      }) as unknown as typeof WalletTransaction.findOneAndUpdate;
+      Coupon.updateMany = ((filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        couponUpdateFilter = filter;
+        couponUpdatePayload = update;
+        couponActive = false;
+        return makeThenable({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
+      }) as unknown as typeof Coupon.updateMany;
+      Notification.create = (async () => ({ _id: new Types.ObjectId() })) as unknown as typeof Notification.create;
+
+      try {
+        // 1. PARTIALLY_REFUNDED on DELIVERED must NOT trigger referral clawback
+        const partialRes = await orderActions.updateOrderStatus(orderId.toHexString(), {
+          paymentStatus: PaymentStatus.PARTIALLY_REFUNDED,
+        });
+        assert.equal(partialRes.success, true);
+        assert.equal(cancelReads, 0, 'PARTIALLY_REFUNDED must not invoke cancelReferralInternal');
+        assert.equal(refStatus, ReferralStatus.APPROVED);
+        assert.equal(referrerBalance, 200);
+        assert.equal(couponActive, true);
+        assert.equal(walletTxCallCount, 0);
+
+        // 2. Full REFUNDED on DELIVERED MUST claw back, deactivate coupon, use canonical REF-, and record actorId
+        const fullRes = await orderActions.updateOrderStatus(orderId.toHexString(), {
+          paymentStatus: PaymentStatus.REFUNDED,
+        });
+        assert.equal(fullRes.success, true);
+        assert.equal(dbOrder.paymentStatus, PaymentStatus.REFUNDED);
+        assert.equal(cancelReads, 1, 'Full REFUNDED on DELIVERED must invoke cancelReferralInternal once');
+        assert.equal(refStatus, ReferralStatus.CANCELLED);
+        assert.equal(referrerBalance, 0);
+        assert.equal(couponActive, false);
+        assert.equal(walletTxCallCount, 1);
+        assert.ok(createdClawbackDesc.includes(`(Actor: ${adminId})`), 'Clawback description must include authenticated actorId');
+        assert.deepEqual(couponUpdateFilter, {
+          assignedUserId: refereeId,
+          isReferralReward: true,
+          isActive: true,
+        });
+        assert.deepEqual(couponUpdatePayload, { $set: { isActive: false } });
+        assert.deepEqual(pendingCancelledFilter, {
+          userId: referrerId,
+          referenceId: `REF-${refId.toString()}`,
+          type: 'credit',
+          status: TransactionStatus.PENDING,
+        });
+      } finally {
+        mockNextAuthSession = origSession;
+        delete process.env.MONGODB_URI;
+        User.findById = origUserFindById;
+        User.findOneAndUpdate = origUserFindOneAndUpdate;
+        Order.findById = origOrderFindById;
+        Order.findOneAndUpdate = origOrderFindOneAndUpdate;
+        Referral.findOne = origReferralFindOne;
+        WalletTransaction.findOne = origWalletTxFindOne;
+        WalletTransaction.create = origWalletTxCreate;
+        WalletTransaction.findOneAndUpdate = origWalletTxFindOneAndUpdate;
+        Coupon.updateMany = origCouponUpdateMany;
+        Notification.create = origNotifCreate;
+        mongoose.startSession = origStartSession;
+        if (origReadyState) Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+        if (origGetClient) Object.defineProperty(mongoose.connection, 'getClient', origGetClient);
+        else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+        resetTransactionTopologyCache();
       }
     });
   } finally {

@@ -1435,9 +1435,29 @@ export async function cancelReferralInternal(
         }
       }
 
-      // 3. Cancel pending transaction if it exists (Idempotent)
+      // 2b. Deactivate any active referral reward coupon issued to the referee on an approved referral.
+      // Runs before flipping Referral.status to CANCELLED so failures abort the transaction or retry cleanly.
+      if (wasApproved && referral.refereeId) {
+        await Coupon.updateMany(
+          {
+            assignedUserId: referral.refereeId,
+            isReferralReward: true,
+            isActive: true,
+          },
+          { $set: { isActive: false } },
+          { session: currentSession || undefined }
+        );
+      }
+
+      // 3. Cancel pending canonical wallet credit transaction if it exists (Idempotent)
+      const canonicalReferenceId = buildCanonicalReferralReferenceId(referral._id.toString());
       await WalletTransaction.findOneAndUpdate(
-        { referenceId: referral._id.toString(), status: TransactionStatus.PENDING },
+        {
+          userId: referral.referrerId,
+          referenceId: canonicalReferenceId,
+          type: 'credit',
+          status: TransactionStatus.PENDING,
+        },
         { status: TransactionStatus.CANCELLED },
         { session: currentSession || undefined }
       );

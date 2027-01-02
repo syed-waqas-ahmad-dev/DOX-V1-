@@ -4683,6 +4683,466 @@ async function runMatrix() {
         delete process.env.NEXTAUTH_SECRET;
       }
     }
+
+    // -------------------------------------------------------------------------
+    // SUITE 15: Admin Account Integrity (Role Allowlist, Soft Delete & Durable AuditLog)
+    // -------------------------------------------------------------------------
+    console.log('\n--- Suite 15: Admin Account Integrity ---');
+    const { CreateAdminSchema } = await import('../lib/validators/manage-admins');
+    const prevUserCreate15 = (User as unknown as Record<string, unknown>).create;
+    const prevUserFindOne15 = (User as unknown as Record<string, unknown>).findOne;
+    const prevUserFindById15 = (User as unknown as Record<string, unknown>).findById;
+    const prevUserFindOneAndUpdate15 = (User as unknown as Record<string, unknown>).findOneAndUpdate;
+    const prevUserFindByIdAndDelete15 = (User as unknown as Record<string, unknown>).findByIdAndDelete;
+    const prevAuditCreate15 = (AuditLog as unknown as Record<string, unknown>).create;
+    const prevTopo15 = simulatedTopologyType;
+
+    try {
+      simulatedReadyState = 1;
+      simulatedTopologyType = 'REPLICA_SET';
+      process.env.MONGODB_URI = 'mongodb://offline-stub.invalid:27017/test';
+      currentSession = {
+        user: {
+          id: IDS.superAdmin,
+          role: UserRole.SUPER_ADMIN,
+          email: 'super@oxshoes.pk',
+        },
+      };
+
+      const capturedCreatedUsers: Array<Record<string, unknown>> = [];
+      const capturedAudits: Array<Record<string, unknown>> = [];
+      let hardDeleteCalls = 0;
+      let lastSoftDeleteFilter: Record<string, unknown> | null = null;
+      let lastSoftDeleteUpdate: Record<string, unknown> | null = null;
+      let simulateRoleEscalationBeforeUpdate = false;
+      let filterBlockedEscalatedTarget = false;
+      let suite15FailAudit = false;
+      let suite15AuditAttempts = 0;
+
+      const s15AdminId = new Types.ObjectId().toHexString();
+      const s15ManagerId = new Types.ObjectId().toHexString();
+      const s15CustomerId = new Types.ObjectId().toHexString();
+      const s15RiderId = new Types.ObjectId().toHexString();
+
+      const seedS15Target = (id: string, role: UserRole, email: string, dept: Department | null = null) => {
+        syntheticUsers.set(id, {
+          _id: id,
+          name: `Target ${role}`,
+          email,
+          role,
+          department: dept,
+          permissions: role === UserRole.MANAGER ? ['orders:read'] : ['orders:read', 'products:read'],
+          walletBalance: 0,
+          isActive: true,
+          isDeleted: false,
+          tokenVersion: 2,
+          addresses: [],
+        });
+      };
+      seedS15Target(s15AdminId, UserRole.ADMIN, 's15-admin@oxshoes.pk', null);
+      seedS15Target(s15ManagerId, UserRole.MANAGER, 's15-manager@oxshoes.pk', Department.ORDERS);
+      seedS15Target(s15CustomerId, UserRole.CUSTOMER, 's15-customer@oxshoes.pk', null);
+      seedS15Target(s15RiderId, UserRole.RIDER, 's15-rider@oxshoes.pk', null);
+
+      (User as unknown as Record<string, unknown>).findByIdAndDelete = async () => {
+        hardDeleteCalls++;
+        throw new Error('User.findByIdAndDelete MUST NEVER be called by deleteAdmin');
+      };
+
+      (User as unknown as Record<string, unknown>).findOne = (filter: Record<string, unknown>) => {
+        const email = String(filter?.email || '');
+        const existing = Array.from(syntheticUsers.values()).find(
+          (u) => u.email === email && !u.isDeleted
+        );
+        return makeChainQuery(existing || null);
+      };
+
+      (User as unknown as Record<string, unknown>).findById = (id: unknown) => {
+        const found = syntheticUsers.get(String(id)) || null;
+        return makeChainQuery(found && !found.isDeleted ? found : null);
+      };
+
+      (User as unknown as Record<string, unknown>).create = async (
+        docs: Record<string, unknown> | Array<Record<string, unknown>>,
+        opts?: { session?: unknown }
+      ) => {
+        assert(Boolean(opts?.session), 'User.create in createAdmin must run inside a DB session');
+        const list = Array.isArray(docs) ? docs : [docs];
+        const created = list.map((d) => {
+          const id = new Types.ObjectId().toHexString();
+          const rec = {
+            _id: id,
+            name: String(d.name || ''),
+            email: String(d.email || ''),
+            role: d.role as UserRole,
+            department: (d.department as Department | null) ?? null,
+            permissions: Array.isArray(d.permissions) ? (d.permissions as string[]) : [],
+            walletBalance: 0,
+            isActive: d.isActive !== false,
+            isDeleted: Boolean(d.isDeleted),
+            tokenVersion: typeof d.tokenVersion === 'number' ? d.tokenVersion : 0,
+            addresses: [],
+          };
+          syntheticUsers.set(id, rec);
+          capturedCreatedUsers.push(rec);
+          return rec;
+        });
+        return Array.isArray(docs) ? created : created[0];
+      };
+
+      (User as unknown as Record<string, unknown>).findOneAndUpdate = (
+        filter: Record<string, unknown>,
+        update: Record<string, unknown>,
+        opts?: { returnDocument?: string; session?: unknown }
+      ) => {
+        assert(Boolean(opts?.session), 'User.findOneAndUpdate in deleteAdmin must run inside a DB session');
+        lastSoftDeleteFilter = filter;
+        lastSoftDeleteUpdate = update;
+
+        const andClause = Array.isArray(filter.$and)
+          ? (filter.$and as Array<Record<string, unknown>>)
+          : [];
+        const targetIdClause = andClause.find(
+          (c) =>
+            c._id !== undefined &&
+            (typeof c._id !== 'object' || c._id instanceof Types.ObjectId)
+        );
+        const neActorClause = andClause.find(
+          (c) =>
+            c._id !== null &&
+            typeof c._id === 'object' &&
+            !(c._id instanceof Types.ObjectId) &&
+            '$ne' in (c._id as Record<string, unknown>)
+        );
+        const targetId = targetIdClause ? String(targetIdClause._id) : '';
+        const excludedActorId = neActorClause
+          ? String((neActorClause._id as Record<string, unknown>).$ne)
+          : '';
+        const allowedRoles =
+          filter.role && typeof filter.role === 'object' && Array.isArray((filter.role as Record<string, unknown>).$in)
+            ? ((filter.role as Record<string, unknown>).$in as string[])
+            : [];
+
+        const rec = syntheticUsers.get(targetId);
+        if (!rec) return makeChainQuery(null);
+
+        if (simulateRoleEscalationBeforeUpdate) {
+          rec.role = UserRole.SUPER_ADMIN;
+        }
+
+        if (
+          targetId === excludedActorId ||
+          !allowedRoles.includes(rec.role) ||
+          rec.isDeleted
+        ) {
+          if (simulateRoleEscalationBeforeUpdate && rec.role === UserRole.SUPER_ADMIN) {
+            filterBlockedEscalatedTarget = true;
+          }
+          return makeChainQuery(null);
+        }
+
+        const beforeCopy = { ...rec };
+        const setFields = (update.$set || {}) as Record<string, unknown>;
+        const incFields = (update.$inc || {}) as Record<string, unknown>;
+        if ('isDeleted' in setFields) rec.isDeleted = Boolean(setFields.isDeleted);
+        if ('isActive' in setFields) rec.isActive = Boolean(setFields.isActive);
+        if ('deletedAt' in setFields) {
+          (rec as unknown as { deletedAt?: unknown }).deletedAt = setFields.deletedAt;
+        }
+        if (typeof incFields.tokenVersion === 'number') {
+          rec.tokenVersion = (typeof rec.tokenVersion === 'number' ? rec.tokenVersion : 0) + incFields.tokenVersion;
+        }
+        return makeChainQuery(opts?.returnDocument === 'before' ? beforeCopy : rec);
+      };
+
+      (AuditLog as unknown as Record<string, unknown>).create = async (
+        docs: Record<string, unknown> | Array<Record<string, unknown>>,
+        opts?: { session?: unknown }
+      ) => {
+        suite15AuditAttempts++;
+        assert(Boolean(opts?.session), 'AuditLog.create must run inside the same DB session');
+        if (suite15FailAudit) {
+          throw new Error('Simulated Suite 15 AuditLog write failure');
+        }
+        const list = Array.isArray(docs) ? docs : [docs];
+        for (const d of list) {
+          capturedAudits.push(d);
+        }
+        return list.map((d) => ({ _id: new Types.ObjectId(), ...d }));
+      };
+
+      // 15.1: Zod & createAdmin allow ADMIN and MANAGER; reject CUSTOMER, RIDER, SUPER_ADMIN
+      const badCustSchema = CreateAdminSchema.safeParse({
+        name: 'Bad Cust',
+        email: 'badcust@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.CUSTOMER,
+        department: null,
+        permissions: [],
+      });
+      const badRiderSchema = CreateAdminSchema.safeParse({
+        name: 'Bad Rider',
+        email: 'badrider@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.RIDER,
+        department: null,
+        permissions: [],
+      });
+      const badSuperSchema = CreateAdminSchema.safeParse({
+        name: 'Bad Super',
+        email: 'badsuper@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.SUPER_ADMIN,
+        department: null,
+        permissions: [],
+      });
+
+      const createCustRes = await createAdmin({
+        name: 'Bad Cust',
+        email: 'badcust@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.CUSTOMER as unknown as UserRole.ADMIN,
+        department: null,
+        permissions: [],
+      });
+      const createRiderRes = await createAdmin({
+        name: 'Bad Rider',
+        email: 'badrider@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.RIDER as unknown as UserRole.ADMIN,
+        department: null,
+        permissions: [],
+      });
+      const createSuperRes = await createAdmin({
+        name: 'Bad Super',
+        email: 'badsuper@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.SUPER_ADMIN as unknown as UserRole.ADMIN,
+        department: null,
+        permissions: [],
+      });
+
+      assert(
+        !badCustSchema.success &&
+          !badRiderSchema.success &&
+          !badSuperSchema.success &&
+          !createCustRes.success &&
+          !createRiderRes.success &&
+          !createSuperRes.success &&
+          capturedCreatedUsers.length === 0 &&
+          capturedAudits.length === 0,
+        'CreateAdminSchema and createAdmin reject CUSTOMER, RIDER, and SUPER_ADMIN roles'
+      );
+
+      // 15.2: ADMIN and MANAGER creation succeed with durable AuditLog (no password stored)
+      const createAdminOk = await createAdmin({
+        name: 'New Ops Admin',
+        email: 'new-ops-admin@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.ADMIN,
+        department: null,
+        permissions: ['orders:read'],
+      });
+      const adminAudit = capturedAudits[capturedAudits.length - 1];
+      const adminAuditAfter = ((adminAudit?.changes as Record<string, unknown>)?.after || {}) as Record<string, unknown>;
+
+      const createMgrOk = await createAdmin({
+        name: 'New Orders Mgr',
+        email: 'new-orders-mgr@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.MANAGER,
+        department: Department.ORDERS,
+        permissions: ['orders:read', 'orders:update_status'],
+      });
+      const mgrAudit = capturedAudits[capturedAudits.length - 1];
+      const mgrAuditAfter = ((mgrAudit?.changes as Record<string, unknown>)?.after || {}) as Record<string, unknown>;
+
+      assert(
+        createAdminOk.success &&
+          adminAudit?.action === 'CREATE_ADMIN' &&
+          adminAudit?.entity === 'User' &&
+          String(adminAudit?.adminId) === IDS.superAdmin &&
+          adminAuditAfter.role === UserRole.ADMIN &&
+          adminAuditAfter.email === 'new-ops-admin@oxshoes.pk' &&
+          !('password' in adminAuditAfter) &&
+          createMgrOk.success &&
+          mgrAudit?.action === 'CREATE_ADMIN' &&
+          mgrAuditAfter.role === UserRole.MANAGER &&
+          mgrAuditAfter.department === Department.ORDERS &&
+          !('password' in mgrAuditAfter),
+        'createAdmin allows ADMIN and MANAGER and writes durable AuditLog records without password'
+      );
+
+      // 15.3: AuditLog failure aborts createAdmin transaction (no orphaned admin)
+      suite15FailAudit = true;
+      const auditsBeforeFailCreate = capturedAudits.length;
+      const createAuditFailRes = await createAdmin({
+        name: 'Rollback Admin',
+        email: 'rollback-admin@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.ADMIN,
+        department: null,
+        permissions: ['orders:read'],
+      });
+      suite15FailAudit = false;
+      const rollbackAdminPersisted = Array.from(syntheticUsers.values()).some(
+        (u) => u.email === 'rollback-admin@oxshoes.pk'
+      );
+      assert(
+        !createAuditFailRes.success &&
+          !rollbackAdminPersisted &&
+          capturedAudits.length === auditsBeforeFailCreate,
+        'createAdmin aborts transaction when AuditLog creation fails without leaving admin persisted'
+      );
+
+      // 15.4: deleteAdmin blocks self-delete, SUPER_ADMIN, CUSTOMER, and RIDER
+      const selfDelRes = await deleteAdmin(IDS.superAdmin);
+      const superDelRes = await deleteAdmin(IDS.secondSuperAdmin);
+      const custDelRes = await deleteAdmin(s15CustomerId);
+      const riderDelRes = await deleteAdmin(s15RiderId);
+      assert(
+        !selfDelRes.success &&
+          !superDelRes.success &&
+          !custDelRes.success &&
+          !riderDelRes.success &&
+          !syntheticUsers.get(IDS.superAdmin)?.isDeleted &&
+          !syntheticUsers.get(IDS.secondSuperAdmin)?.isDeleted &&
+          !syntheticUsers.get(s15CustomerId)?.isDeleted &&
+          !syntheticUsers.get(s15RiderId)?.isDeleted &&
+          hardDeleteCalls === 0,
+        'deleteAdmin blocks self-deletion, SUPER_ADMIN, CUSTOMER, and RIDER targets'
+      );
+
+      // 15.5: deleteAdmin soft-deletes ADMIN & MANAGER atomically with tokenVersion++ and AuditLog
+      const auditsBeforeDel = capturedAudits.length;
+      const delAdminRes = await deleteAdmin(s15AdminId);
+      const delAdminRec = syntheticUsers.get(s15AdminId) as Record<string, unknown> | undefined;
+      const delAdminAudit = capturedAudits[capturedAudits.length - 1];
+      const delAdminBefore = ((delAdminAudit?.changes as Record<string, unknown>)?.before || {}) as Record<string, unknown>;
+      const delAdminAfter = ((delAdminAudit?.changes as Record<string, unknown>)?.after || {}) as Record<string, unknown>;
+      const capturedFilter = lastSoftDeleteFilter as Record<string, unknown> | null;
+      const capturedUpdate = lastSoftDeleteUpdate as Record<string, unknown> | null;
+      const delSet = (capturedUpdate?.$set || {}) as Record<string, unknown>;
+      const delInc = (capturedUpdate?.$inc || {}) as Record<string, unknown>;
+
+      const delMgrRes = await deleteAdmin(s15ManagerId);
+      const delMgrRec = syntheticUsers.get(s15ManagerId) as Record<string, unknown> | undefined;
+
+      assert(
+        delAdminRes.success &&
+          delMgrRes.success &&
+          hardDeleteCalls === 0 &&
+          delAdminRec?.isDeleted === true &&
+          delAdminRec?.isActive === false &&
+          delAdminRec?.deletedAt instanceof Date &&
+          delAdminRec?.tokenVersion === 3 &&
+          delMgrRec?.isDeleted === true &&
+          delMgrRec?.isActive === false &&
+          delMgrRec?.tokenVersion === 3 &&
+          delSet.isDeleted === true &&
+          delSet.isActive === false &&
+          delSet.deletedAt instanceof Date &&
+          delInc.tokenVersion === 1 &&
+          Array.isArray(capturedFilter?.$and) &&
+          capturedAudits.length === auditsBeforeDel + 2 &&
+          delAdminAudit?.action === 'DELETE_ADMIN' &&
+          delAdminAudit?.entity === 'User' &&
+          String(delAdminAudit?.adminId) === IDS.superAdmin &&
+          delAdminBefore.email === 's15-admin@oxshoes.pk' &&
+          delAdminBefore.role === UserRole.ADMIN &&
+          delAdminBefore.tokenVersion === 2 &&
+          delAdminAfter.isDeleted === true &&
+          delAdminAfter.isActive === false &&
+          delAdminAfter.tokenVersion === 3,
+        'deleteAdmin performs atomic soft deletion with tokenVersion increment and durable AuditLog without findByIdAndDelete'
+      );
+
+      // 15.6: AuditLog failure aborts deleteAdmin transaction (target remains active)
+      const s15AuditFailId = new Types.ObjectId().toHexString();
+      seedS15Target(s15AuditFailId, UserRole.ADMIN, 's15-audit-fail@oxshoes.pk', null);
+      suite15FailAudit = true;
+      const auditsBeforeFailDel = capturedAudits.length;
+      const attemptsBeforeFailDel = suite15AuditAttempts;
+      const delAuditFailRes = await deleteAdmin(s15AuditFailId);
+      suite15FailAudit = false;
+      const afterFailDelRec = syntheticUsers.get(s15AuditFailId);
+      assert(
+        !delAuditFailRes.success &&
+          suite15AuditAttempts === attemptsBeforeFailDel + 1 &&
+          afterFailDelRec?.isDeleted === false &&
+          afterFailDelRec?.isActive === true &&
+          afterFailDelRec?.tokenVersion === 2 &&
+          capturedAudits.length === auditsBeforeFailDel,
+        'deleteAdmin aborts transaction when AuditLog creation fails leaving target admin active'
+      );
+
+      // 15.7: Atomic filter blocks deletion if target role changes to SUPER_ADMIN mid-operation
+      const s15RaceId = new Types.ObjectId().toHexString();
+      seedS15Target(s15RaceId, UserRole.ADMIN, 's15-race@oxshoes.pk', null);
+      simulateRoleEscalationBeforeUpdate = true;
+      filterBlockedEscalatedTarget = false;
+      const auditsBeforeRace = capturedAudits.length;
+      const raceDelRes = await deleteAdmin(s15RaceId);
+      simulateRoleEscalationBeforeUpdate = false;
+      const afterRaceRec = syntheticUsers.get(s15RaceId);
+      assert(
+        !raceDelRes.success &&
+          filterBlockedEscalatedTarget &&
+          afterRaceRec?.isDeleted === false &&
+          afterRaceRec?.isActive === true &&
+          afterRaceRec?.tokenVersion === 2 &&
+          capturedAudits.length === auditsBeforeRace,
+        'Atomic deleteAdmin filter prevents deletion when target role escalates to SUPER_ADMIN concurrently'
+      );
+
+      // 15.8: Fails safely without standalone non-atomic writes when transactions unavailable
+      const s15StandaloneId = new Types.ObjectId().toHexString();
+      seedS15Target(s15StandaloneId, UserRole.ADMIN, 's15-standalone@oxshoes.pk', null);
+      simulatedTopologyType = 'STANDALONE';
+      const auditsBeforeStandalone = capturedAudits.length;
+      const standaloneCreateRes = await createAdmin({
+        name: 'Standalone Admin',
+        email: 'standalone-admin@oxshoes.pk',
+        password: 'ValidPassword123',
+        role: UserRole.ADMIN,
+        department: null,
+        permissions: ['orders:read'],
+      });
+      const standaloneDelRes = await deleteAdmin(s15StandaloneId);
+      simulatedTopologyType = 'REPLICA_SET';
+      assert(
+        !standaloneCreateRes.success &&
+          /transaction support is required/i.test(standaloneCreateRes.error || '') &&
+          !standaloneDelRes.success &&
+          /transaction support is required/i.test(standaloneDelRes.error || '') &&
+          !syntheticUsers.get(s15StandaloneId)?.isDeleted &&
+          capturedAudits.length === auditsBeforeStandalone,
+        'createAdmin and deleteAdmin fail safely when MongoDB transaction support is unavailable'
+      );
+
+      // 15.9: Static check — no findByIdAndDelete, no console AUDIT, no wallet.service import
+      const manageAdminsSrc = fs.readFileSync(
+        path.join(process.cwd(), 'app/admin/manage-admins/actions.ts'),
+        'utf8'
+      );
+      assert(
+        !manageAdminsSrc.includes('findByIdAndDelete') &&
+          !manageAdminsSrc.includes("console.log('AUDIT:") &&
+          !manageAdminsSrc.includes('wallet.service'),
+        'manage-admins actions contain no findByIdAndDelete, no console-only AUDIT logs, and no wallet.service import'
+      );
+    } finally {
+      simulatedTopologyType = prevTopo15;
+      (User as unknown as Record<string, unknown>).create = prevUserCreate15;
+      (User as unknown as Record<string, unknown>).findOne = prevUserFindOne15;
+      (User as unknown as Record<string, unknown>).findById = prevUserFindById15;
+      (User as unknown as Record<string, unknown>).findOneAndUpdate = prevUserFindOneAndUpdate15;
+      (User as unknown as Record<string, unknown>).findByIdAndDelete = prevUserFindByIdAndDelete15;
+      (AuditLog as unknown as Record<string, unknown>).create = prevAuditCreate15;
+      simulatedReadyState = 0;
+      delete process.env.MONGODB_URI;
+      currentSession = null;
+    }
   } finally {
     (process.env as Record<string, string | undefined>).NODE_ENV = 'test';
     delete process.env.MONGODB_URI;

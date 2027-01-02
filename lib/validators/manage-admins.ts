@@ -6,7 +6,11 @@ export const CreateAdminSchema = z.object({
   name: z.string().trim().min(1, 'Full Name is required'),
   email: z.string().trim().toLowerCase().email('Please enter a valid email address'),
   password: z.string().min(8, 'Password must be at least 8 characters long'),
-  role: z.nativeEnum(UserRole).default(UserRole.ADMIN),
+  role: z
+    .enum([UserRole.ADMIN, UserRole.MANAGER], {
+      message: 'Role must be either admin or manager.',
+    })
+    .default(UserRole.ADMIN),
   department: z.nativeEnum(Department).nullable().optional().default(null),
   permissions: z.array(z.enum([...ADMIN_PERMISSIONS] as [AdminPermission, ...AdminPermission[]])).default([]),
 }).refine((data) => {

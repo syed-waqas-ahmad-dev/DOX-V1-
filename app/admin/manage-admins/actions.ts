@@ -8,20 +8,122 @@
  * Strict TypeScript: ZERO `any`.
  */
 
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { verifySuperAdminAuth } from '@/lib/auth-guard';
 import { connectToDatabase, isDatabaseConnected } from '@/lib/db/connect';
 import { User } from '@/models/User';
+import { AuditLog } from '@/models/AuditLog';
 import bcrypt from 'bcryptjs';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { CreateAdminSchema, type CreateAdminInput } from '@/lib/validators/manage-admins';
 import { UserRole } from '@/types';
-import { handleActionError } from '@/lib/error-handler';
+import { AppError, handleActionError } from '@/lib/error-handler';
 
 export type { CreateAdminInput } from '@/lib/validators/manage-admins';
 
 const DeleteAdminSchema = z.string().trim().min(1, 'Admin ID is required');
+const MANAGEABLE_ADMIN_ROLES: readonly [UserRole.ADMIN, UserRole.MANAGER] = [
+  UserRole.ADMIN,
+  UserRole.MANAGER,
+];
+
+interface MongoTopologyDescriptionLike {
+  type?: string;
+  logicalSessionTimeoutMinutes?: number | null;
+}
+
+interface MongoClientLike {
+  topology?: {
+    description?: MongoTopologyDescriptionLike;
+  };
+}
+
+interface HelloCommandResponse {
+  setName?: string;
+  msg?: string;
+  isWritablePrimary?: boolean;
+  ismaster?: boolean;
+  logicalSessionTimeoutMinutes?: number | null;
+}
+
+async function supportsAdminTransactions(): Promise<boolean> {
+  if (!mongoose.connection || mongoose.connection.readyState !== 1) {
+    return false;
+  }
+
+  const client =
+    typeof mongoose.connection.getClient === 'function'
+      ? (mongoose.connection.getClient() as unknown as MongoClientLike)
+      : null;
+
+  const description = client?.topology?.description;
+  const rawType = description?.type;
+
+  if (
+    rawType === 'ReplicaSetWithPrimary' ||
+    rawType === 'Sharded' ||
+    rawType === 'LoadBalanced'
+  ) {
+    return description?.logicalSessionTimeoutMinutes !== null;
+  }
+
+  if (rawType === 'ReplicaSetNoPrimary') {
+    return false;
+  }
+
+  try {
+    const admin = mongoose.connection.db?.admin?.();
+    if (!admin || typeof admin.command !== 'function') {
+      return false;
+    }
+    const hello = (await admin.command({ hello: 1 })) as HelloCommandResponse;
+    const isReplOrMongos = Boolean(hello?.setName || hello?.msg === 'isdbgrid');
+    const hasLogicalSessions =
+      hello?.logicalSessionTimeoutMinutes !== null &&
+      hello?.logicalSessionTimeoutMinutes !== undefined;
+    const isWritable =
+      hello?.isWritablePrimary === true ||
+      hello?.ismaster === true ||
+      hello?.msg === 'isdbgrid';
+
+    return isReplOrMongos && hasLogicalSessions && isWritable;
+  } catch {
+    return false;
+  }
+}
+
+async function runInAdminAuditTransaction<T extends { success: boolean; error?: string }>(
+  operation: (session: mongoose.ClientSession) => Promise<T>
+): Promise<T> {
+  const txSupported = await supportsAdminTransactions();
+  if (!txSupported) {
+    throw new AppError(
+      'Database transaction support is required for administrator account changes. No changes were applied.'
+    );
+  }
+
+  const session = await mongoose.startSession();
+  try {
+    session.startTransaction();
+    const result = await operation(session);
+    if (!result.success) {
+      if (session.inTransaction()) {
+        await session.abortTransaction().catch(() => null);
+      }
+      return result;
+    }
+    await session.commitTransaction();
+    return result;
+  } catch (err: unknown) {
+    if (session.inTransaction()) {
+      await session.abortTransaction().catch(() => null);
+    }
+    throw err;
+  } finally {
+    await session.endSession().catch(() => null);
+  }
+}
 
 export interface AdminUserItem {
   _id: string;
@@ -35,8 +137,7 @@ export interface AdminUserItem {
 
 /**
  * Server Action: Retrieves the list of administrators.
- * Access restricted strictly to session role === 'super_admin'.
- * No UserRole enum used.
+ * Access restricted strictly to live DB-verified super_admin.
  */
 export async function getAdminsList(): Promise<{
   success: boolean;
@@ -61,7 +162,7 @@ export async function getAdminsList(): Promise<{
       };
     }
 
-    // Query admin, super_admin, and manager accounts
+    // Query active admin, super_admin, and manager accounts
     const adminRoles = [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.MANAGER];
     const admins = await User.find({
       role: { $in: adminRoles },
@@ -105,18 +206,11 @@ export async function getAdminsList(): Promise<{
 }
 
 /**
- * Server Action: Creates a new administrator account with granular permissions.
- * Access Control: Checks session role === 'super_admin'.
- * Validations:
- * 1. Checks if email already exists -> returns error: 'Admin already exists'
- * 2. Hashes password with bcrypt before saving to DB
- * 3. Sets role to 'admin' or 'manager' according to input.
- * 4. Assigns department for 'manager' roles.
- * 5. Logs audit entry: console.log('AUDIT:', ...)
- * Strict TypeScript: ZERO `any`. No fetch(), no UserRole enum.
+ * Server Action: Creates a new administrator (ADMIN or MANAGER) account with granular permissions.
+ * Persists account creation and durable AuditLog record atomically in a MongoDB transaction.
  */
 export async function createAdmin(
-  data: CreateAdminInput
+  data: Omit<CreateAdminInput, 'role'> & { role?: UserRole }
 ): Promise<{ success: boolean; error?: string }> {
   try {
     // 1. Access Control: Live check for super_admin clearance
@@ -127,8 +221,15 @@ export async function createAdmin(
         error: auth.error || 'Unauthorized: Only super_admin can create admin accounts.',
       };
     }
+    if (!auth.userId || !Types.ObjectId.isValid(auth.userId)) {
+      return {
+        success: false,
+        error: 'Unauthorized: Valid administrator identifier required for audit logging.',
+      };
+    }
+    const actorObjectId = new Types.ObjectId(auth.userId);
 
-    // 2. Validate input schema with Zod
+    // 2. Validate input schema with Zod (strictly allows ADMIN and MANAGER only)
     const parsedResult = CreateAdminSchema.safeParse(data);
     if (!parsedResult.success) {
       const firstIssue = parsedResult.error.issues[0];
@@ -139,12 +240,17 @@ export async function createAdmin(
     }
     const { name, email, password, role, department, permissions } = parsedResult.data;
 
-    // 2.5 Security: Prevent non-super_admin from assigning privileged roles or promoting themselves.
-    // (Already checked sessionRole === 'super_admin' above, but good to be explicit about target role)
-    if (role === UserRole.SUPER_ADMIN) {
+    // 2.5 Server-side role defense-in-depth
+    if (role === (UserRole.SUPER_ADMIN as string)) {
       return {
         success: false,
         error: 'Unauthorized: Cannot create additional super_admin accounts via this interface.',
+      };
+    }
+    if (role !== UserRole.ADMIN && role !== UserRole.MANAGER) {
+      return {
+        success: false,
+        error: 'Only admin and manager accounts can be created via this interface.',
       };
     }
 
@@ -173,32 +279,68 @@ export async function createAdmin(
     // 4. Hash password with bcrypt before saving to DB
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
+    const trimmedName = name.trim();
+    const resolvedDepartment = role === UserRole.MANAGER ? department : null;
 
-    // 5. Set role and department according to input (Strictly validated by Zod)
-    const newAdmin = await User.create({
-      name: name.trim(),
-      email: normalizedEmail,
-      password: hashedPassword,
-      role: role,
-      department: role === UserRole.MANAGER ? department : null,
-      permissions: permissions,
+    // 5. Create admin account and durable AuditLog record atomically
+    const txResult = await runInAdminAuditTransaction(async (session) => {
+      const createdDocs = await User.create(
+        [
+          {
+            name: trimmedName,
+            email: normalizedEmail,
+            password: hashedPassword,
+            role,
+            department: resolvedDepartment,
+            permissions,
+            isActive: true,
+            isDeleted: false,
+            deletedAt: null,
+            tokenVersion: 0,
+          },
+        ],
+        { session }
+      );
+      const newAdmin = createdDocs[0];
+      if (!newAdmin || !newAdmin._id) {
+        throw new Error('Failed to create administrator account.');
+      }
+
+      const auditDocs = await AuditLog.create(
+        [
+          {
+            adminId: actorObjectId,
+            action: 'CREATE_ADMIN',
+            entity: 'User',
+            entityId: new Types.ObjectId(String(newAdmin._id)),
+            changes: {
+              before: {},
+              after: {
+                name: trimmedName,
+                email: normalizedEmail,
+                role: newAdmin.role || role,
+                department: resolvedDepartment,
+                permissions,
+                isActive: true,
+                isDeleted: false,
+              },
+            },
+          },
+        ],
+        { session }
+      );
+      if (!auditDocs || auditDocs.length === 0) {
+        throw new Error('Failed to persist administrator creation audit log.');
+      }
+
+      return { success: true };
     });
 
-    // 6. Save action to Audit Log (console.log('AUDIT:', ...) until model is implemented)
-    console.log(
-      'AUDIT:',
-      JSON.stringify({
-        action: 'CREATE_ADMIN',
-        performedBy: auth.userId || 'super_admin',
-        targetAdminId: String(newAdmin._id),
-        targetAdminEmail: normalizedEmail,
-        targetRole: newAdmin.role || role,
-        assignedPermissions: permissions,
-        timestamp: new Date().toISOString(),
-      })
-    );
+    if (!txResult.success) {
+      return txResult;
+    }
 
-    // 7. Revalidate admin management route
+    // 6. Revalidate admin management route
     revalidatePath('/admin/manage-admins');
 
     return {
@@ -227,17 +369,10 @@ export async function createAdmin(
 }
 
 /**
- * Server Action: Deletes an administrator account.
- * Access Control: Checks session for 'super_admin' role.
- * Validations & Safeguards:
- * 1. Validates adminId with Zod.
- * 2. Fetches target user to ensure existence and verifies role is NOT super_admin.
- * 3. CRITICAL: Super Admin accounts can NEVER be deleted.
- * 4. Prevents administrators from deleting their own account.
- * 5. Removes user from DB via User.findByIdAndDelete.
- * 6. Writes to AuditLog: action: 'DELETE_ADMIN', actorEmail: session.user.email, targetId: adminId, oldState: { email: targetUser.email }.
- * 7. Calls revalidatePath('/admin/manage-admins') to refresh UI.
- * Strict TypeScript: ZERO `any`.
+ * Server Action: Safely soft-deletes an administrator (ADMIN or MANAGER) account.
+ * Never hard-deletes accounts. Revokes active sessions by setting isActive=false,
+ * isDeleted=true, deletedAt=now, and incrementing tokenVersion atomically together
+ * with a durable AuditLog record inside a MongoDB transaction.
  */
 export async function deleteAdmin(
   adminId: string
@@ -251,7 +386,14 @@ export async function deleteAdmin(
         error: auth.error || 'Unauthorized: Only super_admin can delete administrator accounts.',
       };
     }
+    if (!auth.userId || !Types.ObjectId.isValid(auth.userId)) {
+      return {
+        success: false,
+        error: 'Unauthorized: Valid administrator identifier required for audit logging.',
+      };
+    }
     const sessionUserId = auth.userId;
+    const actorObjectId = new Types.ObjectId(sessionUserId);
 
     // 2. Validate adminId using Zod
     const parsedResult = DeleteAdminSchema.safeParse(adminId);
@@ -279,6 +421,14 @@ export async function deleteAdmin(
       };
     }
 
+    // Prevent administrators from deleting their own account
+    if (sessionUserId === validAdminId) {
+      return {
+        success: false,
+        error: 'Administrators cannot delete their own account.',
+      };
+    }
+
     await connectToDatabase();
 
     if (!isDatabaseConnected()) {
@@ -288,9 +438,11 @@ export async function deleteAdmin(
       };
     }
 
-    // 3. Fetch target user to ensure they exist
-    const targetUser = await User.findById(validAdminId).select('_id email role name');
-    if (!targetUser) {
+    // 3. Initial existence & role validation for clear error messages
+    const targetUser = await User.findById(validAdminId)
+      .select('_id email role name department permissions isActive isDeleted tokenVersion')
+      .lean();
+    if (!targetUser || targetUser.isDeleted) {
       return {
         success: false,
         error: 'Administrator not found.',
@@ -298,37 +450,109 @@ export async function deleteAdmin(
     }
 
     // Role-based protection: Super Admin accounts can NEVER be deleted
-    if (targetUser.role === 'super_admin') {
+    if (targetUser.role === UserRole.SUPER_ADMIN) {
       return {
         success: false,
         error: 'Super Admin accounts are permanently protected and cannot be deleted.',
       };
     }
 
-    // Prevent administrators from deleting their own account
-    if (sessionUserId && sessionUserId === validAdminId) {
+    // Only ADMIN and MANAGER targets may be soft-deleted
+    if (targetUser.role !== UserRole.ADMIN && targetUser.role !== UserRole.MANAGER) {
       return {
         success: false,
-        error: 'Administrators cannot delete their own account.',
+        error: 'Only admin and manager accounts can be deleted via this interface.',
       };
     }
 
-    // 4. Delete the user from the DB
-    await User.findByIdAndDelete(validAdminId);
+    const targetObjectId = new Types.ObjectId(validAdminId);
+    const deletedAt = new Date();
 
-    // 5. Write to AuditLog
-    console.log(
-      'AUDIT:',
-      JSON.stringify({
-        action: 'DELETE_ADMIN',
-        actorEmail: auth.userId || 'super_admin',
-        targetId: validAdminId,
-        oldState: { email: targetUser.email },
-        timestamp: new Date().toISOString(),
-      })
-    );
+    // 4. Atomic conditional soft-delete and durable AuditLog record inside a transaction
+    const txResult = await runInAdminAuditTransaction(async (session) => {
+      const prevUser = await User.findOneAndUpdate(
+        {
+          $and: [{ _id: targetObjectId }, { _id: { $ne: actorObjectId } }],
+          role: { $in: [...MANAGEABLE_ADMIN_ROLES] },
+          isDeleted: { $ne: true },
+        },
+        {
+          $set: {
+            isDeleted: true,
+            deletedAt,
+            isActive: false,
+          },
+          $inc: {
+            tokenVersion: 1,
+          },
+        },
+        {
+          returnDocument: 'before',
+          session,
+        }
+      ).lean();
 
-    // 6. Call revalidatePath to refresh the UI
+      if (!prevUser) {
+        return {
+          success: false,
+          error:
+            'Administrator could not be deleted because the account no longer exists or is no longer eligible.',
+        };
+      }
+
+      const prevTokenVersion =
+        typeof prevUser.tokenVersion === 'number' ? prevUser.tokenVersion : 0;
+      const prevPermissions = Array.isArray(prevUser.permissions)
+        ? prevUser.permissions
+        : [];
+      const prevDepartment = prevUser.department ?? null;
+
+      const auditDocs = await AuditLog.create(
+        [
+          {
+            adminId: actorObjectId,
+            action: 'DELETE_ADMIN',
+            entity: 'User',
+            entityId: targetObjectId,
+            changes: {
+              before: {
+                name: prevUser.name,
+                email: prevUser.email,
+                role: prevUser.role,
+                department: prevDepartment,
+                permissions: prevPermissions,
+                isActive: prevUser.isActive !== false,
+                isDeleted: Boolean(prevUser.isDeleted),
+                tokenVersion: prevTokenVersion,
+              },
+              after: {
+                name: prevUser.name,
+                email: prevUser.email,
+                role: prevUser.role,
+                department: prevDepartment,
+                permissions: prevPermissions,
+                isActive: false,
+                isDeleted: true,
+                deletedAt: deletedAt.toISOString(),
+                tokenVersion: prevTokenVersion + 1,
+              },
+            },
+          },
+        ],
+        { session }
+      );
+      if (!auditDocs || auditDocs.length === 0) {
+        throw new Error('Failed to persist administrator deletion audit log.');
+      }
+
+      return { success: true };
+    });
+
+    if (!txResult.success) {
+      return txResult;
+    }
+
+    // 5. Call revalidatePath to refresh the UI
     revalidatePath('/admin/manage-admins');
 
     return {

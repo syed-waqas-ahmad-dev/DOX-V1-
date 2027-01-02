@@ -553,6 +553,13 @@ async function resolveWalletIdempotencyReplay(
   expectedAbsAmount: number,
   activeSession?: mongoose.ClientSession | null
 ): Promise<ActionResult<{ balance: number; balanceBefore: number; transaction: IWalletTransaction }>> {
+  if (existingTx.status !== TransactionStatus.COMPLETED) {
+    const refLabel = existingTx.referenceId ? ` (${existingTx.referenceId})` : '';
+    return errorResponse(
+      `Existing wallet transaction${refLabel} has non-completed status "${String(existingTx.status)}"; manual reconciliation required.`
+    );
+  }
+
   if (
     existingTx.type !== expectedType ||
     typeof existingTx.amount !== 'number' ||

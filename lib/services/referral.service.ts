@@ -1510,56 +1510,73 @@ export async function cancelReferralInternal(
       // This ensures that if the wallet write succeeds but the status flip fails,
       // a subsequent retry will detect the existing wallet transaction and proceed to flip the status.
       if (wasApproved) {
-        const referrerUser = await User.findById(referral.referrerId)
-          .select('walletBalance')
-          .session(currentSession || null)
-          .lean();
-        
-        const currentBal = referrerUser?.walletBalance || 0;
-        const targetReward = referral.rewardAmount || 200;
-        const actualDeduction = Math.min(currentBal, targetReward);
-        const uncollectedDeficit = targetReward - actualDeduction;
+        // Check for an existing REF-CANCEL debit BEFORE inspecting walletBalance or recalculating
+        // actualDeduction so standalone retries after partial/zero-amount writes never hit an
+        // amount-mismatch conflict if the referrer's balance changed in the interim.
+        const existingClawback = await WalletTransaction.findOne({
+          userId: referral.referrerId,
+          referenceId: refCancelReferenceId,
+          type: 'debit',
+        }).session(currentSession || null);
 
-        if (actualDeduction > 0) {
-          // addCreditInternal handles its own idempotency check via referenceId
-          const creditRes = await addCreditInternal(
-            referral.referrerId.toString(),
-            -actualDeduction,
-            `Referral Cancelled: Clawback PKR ${actualDeduction} for order ${cleanId}${actorInfo}${uncollectedDeficit > 0 ? ` (Uncollected spent reward deficit: PKR ${uncollectedDeficit})` : ''}`,
-            refCancelReferenceId,
-            TransactionStatus.COMPLETED,
-            currentSession
-          );
-          if (!creditRes.success) {
-            throw new Error(`Referral clawback failed: ${creditRes.error}`);
+        if (!existingClawback) {
+          const referrerUser = await User.findById(referral.referrerId)
+            .select('walletBalance')
+            .session(currentSession || null)
+            .lean();
+
+          if (!referrerUser) {
+            throw new Error(
+              `Referrer user not found for referral clawback (${referral.referrerId.toString()}).`
+            );
           }
-        } else if (uncollectedDeficit > 0) {
-          // Record audit ledger entry documenting uncollected spent reward deficit if not already done
-          const existingAudit = await WalletTransaction.findOne({
-            userId: referral.referrerId,
-            referenceId: refCancelReferenceId,
-            type: 'debit'
-          }).session(currentSession || null);
 
-          if (!existingAudit) {
-            try {
-              await WalletTransaction.create(
-                [
-                  {
-                    userId: referral.referrerId,
-                    amount: 0,
-                    type: 'debit',
-                    description: `Referral Cancelled for order ${cleanId}${actorInfo}: PKR ${uncollectedDeficit} uncollected deficit (reward already spent)`,
-                    referenceId: refCancelReferenceId,
-                    balanceAfter: currentBal,
-                    status: TransactionStatus.COMPLETED,
-                  },
-                ],
-                currentSession ? { session: currentSession } : {}
-              );
-            } catch (auditErr) {
-              console.warn('[Referral Audit] Failed to record zero-amount uncollected deficit ledger entry:', auditErr);
+          if (
+            typeof referrerUser.walletBalance !== 'number' ||
+            !Number.isFinite(referrerUser.walletBalance) ||
+            referrerUser.walletBalance < 0
+          ) {
+            throw new Error(
+              `Invalid referrer wallet balance for referral clawback (${referral.referrerId.toString()}).`
+            );
+          }
+
+          const currentBal = referrerUser.walletBalance;
+          const targetReward = referral.rewardAmount || 200;
+          const actualDeduction = Math.min(currentBal, targetReward);
+          const uncollectedDeficit = targetReward - actualDeduction;
+
+          if (actualDeduction > 0) {
+            // addCreditInternal handles its own idempotency check via referenceId
+            const creditRes = await addCreditInternal(
+              referral.referrerId.toString(),
+              -actualDeduction,
+              `Referral Cancelled: Clawback PKR ${actualDeduction} for order ${cleanId}${actorInfo}${uncollectedDeficit > 0 ? ` (Uncollected spent reward deficit: PKR ${uncollectedDeficit})` : ''}`,
+              refCancelReferenceId,
+              TransactionStatus.COMPLETED,
+              currentSession
+            );
+            if (!creditRes.success) {
+              throw new Error(`Referral clawback failed: ${creditRes.error}`);
             }
+          } else if (uncollectedDeficit > 0) {
+            // Record audit ledger entry documenting uncollected spent reward deficit.
+            // Errors must propagate so the surrounding transaction aborts instead of
+            // transitioning Referral.status to CANCELLED without the audit record.
+            await WalletTransaction.create(
+              [
+                {
+                  userId: referral.referrerId,
+                  amount: 0,
+                  type: 'debit',
+                  description: `Referral Cancelled for order ${cleanId}${actorInfo}: PKR ${uncollectedDeficit} uncollected deficit (reward already spent)`,
+                  referenceId: refCancelReferenceId,
+                  balanceAfter: currentBal,
+                  status: TransactionStatus.COMPLETED,
+                },
+              ],
+              currentSession ? { session: currentSession } : {}
+            );
           }
         }
       }

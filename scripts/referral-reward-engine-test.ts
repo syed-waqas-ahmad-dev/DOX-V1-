@@ -2808,6 +2808,195 @@ async function run(): Promise<void> {
     }
   }
 
+  // =========================================================================
+  // TEST 11: Referral Clawback Financial Integrity (cancelReferralInternal)
+  // =========================================================================
+  {
+    Object.defineProperty(mongoose.connection, 'readyState', {
+      configurable: true,
+      get: () => 1,
+    });
+
+    const seedApprovedCancellationCase = (referrerBalance: number | undefined | null) => {
+      resetDb();
+      const { referrerId, refereeId, adminId } = seedPair();
+      const orderId = new Types.ObjectId();
+      const refId = new Types.ObjectId();
+      const couponId = new Types.ObjectId();
+
+      const referrerRec = users.get(referrerId.toString())!;
+      (referrerRec as unknown as { walletBalance: unknown }).walletBalance = referrerBalance;
+
+      orders.set(orderId.toString(), {
+        _id: orderId,
+        orderNumber: 'OX-CLAWBACK-TEST',
+        userId: refereeId,
+        status: OrderStatus.CANCELLED,
+        paymentStatus: PaymentStatus.REFUNDED,
+        totalAmount: 4500,
+      });
+      referrals.push({
+        _id: refId,
+        referrerId,
+        refereeId,
+        orderId,
+        referredEmail: 'referee@oxshoes.pk',
+        code: 'KHAN200',
+        rewardAmount: 200,
+        status: ReferralStatus.APPROVED,
+        completedAt: new Date(),
+      });
+      coupons.push({
+        _id: couponId,
+        code: 'FRIEND10-CLAW',
+        type: CouponType.PERCENTAGE,
+        value: 10,
+        isReferralReward: true,
+        assignedUserId: refereeId,
+        isActive: true,
+      });
+
+      return { referrerId, refereeId, adminId, orderId, refId, couponId };
+    };
+
+    // 11.1: Partial balance (wallet PKR 50, reward PKR 200)
+    {
+      const { referrerId, orderId, refId, adminId } = seedApprovedCancellationCase(50);
+      const res = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+      const debits = walletTxs.filter((t) => t.type === 'debit');
+      assert(
+        res.success &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.CANCELLED &&
+          coupons[0].isActive === false &&
+          debits.length === 1 &&
+          debits[0].referenceId === `REF-CANCEL-${refId.toString()}` &&
+          debits[0].amount === 50 &&
+          debits[0].balanceAfter === 0 &&
+          debits[0].description.includes('Uncollected spent reward deficit: PKR 150'),
+        'Clawback partial balance (PKR 50 of 200) deducts 50, leaves balance 0, records PKR 150 deficit note, deactivates coupon, and cancels referral'
+      );
+    }
+
+    // 11.2: Zero balance (wallet PKR 0, reward PKR 200)
+    {
+      const { referrerId, orderId, refId, adminId } = seedApprovedCancellationCase(0);
+      const res = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+      const debits = walletTxs.filter((t) => t.type === 'debit');
+      assert(
+        res.success &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.CANCELLED &&
+          coupons[0].isActive === false &&
+          debits.length === 1 &&
+          debits[0].referenceId === `REF-CANCEL-${refId.toString()}` &&
+          debits[0].amount === 0 &&
+          debits[0].balanceAfter === 0 &&
+          debits[0].description.includes('PKR 200 uncollected deficit'),
+        'Clawback zero balance (PKR 0 of 200) records zero-amount deficit audit tx, deactivates coupon, and cancels referral'
+      );
+    }
+
+    // 11.3: Forced zero-amount audit WalletTransaction.create() failure aborts TX and keeps referral APPROVED
+    {
+      const { referrerId, orderId, adminId } = seedApprovedCancellationCase(0);
+      forceWalletTxCreateFailure = true;
+      restoreSnapshotOnAbort = true;
+      const res = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+      assert(
+        !res.success &&
+          users.get(referrerId.toString())!.walletBalance === 0 &&
+          referrals[0].status === ReferralStatus.APPROVED &&
+          coupons[0].isActive === true &&
+          walletTxs.filter((t) => t.type === 'debit').length === 0,
+        'Forced zero-amount audit WalletTransaction.create failure aborts cancellation and leaves referral APPROVED'
+      );
+
+      // Also verify parent-session caller receives thrown error so outer transaction aborts
+      let parentThrew = false;
+      const fakeParentSession = {
+        inTransaction: () => true,
+      } as unknown as mongoose.ClientSession;
+      try {
+        await cancelReferralInternal(orderId.toString(), fakeParentSession, adminId.toString());
+      } catch {
+        parentThrew = true;
+      }
+      assert(
+        parentThrew && referrals[0].status === ReferralStatus.APPROVED && coupons[0].isActive === true,
+        'Forced zero-amount audit failure rethrows to parent session so outer transaction aborts'
+      );
+      forceWalletTxCreateFailure = false;
+      restoreSnapshotOnAbort = false;
+    }
+
+    // 11.4: Existing REF-CANCEL debit followed by increased wallet balance (partial and zero-amount)
+    for (const priorAmount of [50, 0]) {
+      const { referrerId, orderId, refId, adminId } = seedApprovedCancellationCase(200);
+      walletTxs.push({
+        _id: new Types.ObjectId(),
+        userId: referrerId,
+        amount: priorAmount,
+        type: 'debit',
+        description: `Prior clawback attempt amount ${priorAmount}`,
+        referenceId: `REF-CANCEL-${refId.toString()}`,
+        balanceAfter: 0,
+        status: TransactionStatus.COMPLETED,
+      });
+
+      const res = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+      const debits = walletTxs.filter((t) => t.type === 'debit');
+      assert(
+        res.success &&
+          users.get(referrerId.toString())!.walletBalance === 200 &&
+          referrals[0].status === ReferralStatus.CANCELLED &&
+          coupons[0].isActive === false &&
+          debits.length === 1 &&
+          debits[0].amount === priorAmount,
+        `Retry with existing REF-CANCEL debit (amount ${priorAmount}) after balance rose to PKR 200 skips second deduction and finishes cancelling cleanly`
+      );
+    }
+
+    // 11.5: Missing referrer user fails explicitly without cancelling referral
+    {
+      const { referrerId, orderId, adminId } = seedApprovedCancellationCase(200);
+      users.delete(referrerId.toString());
+      const res = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+      assert(
+        !res.success &&
+          referrals[0].status === ReferralStatus.APPROVED &&
+          coupons[0].isActive === true &&
+          walletTxs.filter((t) => t.type === 'debit').length === 0,
+        'Missing referrer user aborts cancellation and leaves referral APPROVED'
+      );
+    }
+
+    // 11.6: Negative, NaN, Infinity, and missing (undefined) legacy walletBalance fail explicitly
+    const invalidBalances: Array<{ label: string; value: number | undefined }> = [
+      { label: 'negative (-25)', value: -25 },
+      { label: 'NaN', value: Number.NaN },
+      { label: 'Infinity', value: Number.POSITIVE_INFINITY },
+      { label: 'undefined', value: undefined },
+    ];
+    for (const invalid of invalidBalances) {
+      const { referrerId, orderId, adminId } = seedApprovedCancellationCase(invalid.value);
+      const res = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+      const persistedBalance = users.get(referrerId.toString())!.walletBalance;
+      const balanceUnchanged =
+        typeof invalid.value === 'number' && Number.isNaN(invalid.value)
+          ? Number.isNaN(persistedBalance)
+          : persistedBalance === invalid.value;
+      assert(
+        !res.success &&
+          balanceUnchanged &&
+          referrals[0].status === ReferralStatus.APPROVED &&
+          coupons[0].isActive === true &&
+          walletTxs.filter((t) => t.type === 'debit').length === 0,
+        `Invalid referrer walletBalance (${invalid.label}) aborts cancellation without coercing to zero`
+      );
+    }
+  }
+
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);
   if (failed > 0) {
     process.exit(1);

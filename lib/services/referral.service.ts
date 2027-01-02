@@ -1519,7 +1519,13 @@ export async function cancelReferralInternal(
           type: 'debit',
         }).session(currentSession || null);
 
-        if (!existingClawback) {
+        if (existingClawback) {
+          if (existingClawback.status !== TransactionStatus.COMPLETED) {
+            throw new Error(
+              `Existing referral clawback transaction (${refCancelReferenceId}) has non-completed status "${String(existingClawback.status)}"; manual reconciliation required.`
+            );
+          }
+        } else {
           const referrerUser = await User.findById(referral.referrerId)
             .select('walletBalance')
             .session(currentSession || null)

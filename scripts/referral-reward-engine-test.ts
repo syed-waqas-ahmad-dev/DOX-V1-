@@ -2957,6 +2957,63 @@ async function run(): Promise<void> {
       );
     }
 
+    // 11.4b: Existing REF-CANCEL debit with non-COMPLETED status fails closed
+    const invalidClawbackStatuses: Array<{
+      label: string;
+      status: TransactionStatus | string | undefined;
+    }> = [
+      { label: 'PENDING', status: TransactionStatus.PENDING },
+      { label: 'CANCELLED', status: TransactionStatus.CANCELLED },
+      { label: "unexpected ('failed')", status: 'failed' },
+      { label: 'missing (undefined)', status: undefined },
+    ];
+    for (const invalid of invalidClawbackStatuses) {
+      const { referrerId, orderId, refId, adminId } = seedApprovedCancellationCase(200);
+      walletTxs.push({
+        _id: new Types.ObjectId(),
+        userId: referrerId,
+        amount: 200,
+        type: 'debit',
+        description: `Non-completed prior clawback (${invalid.label})`,
+        referenceId: `REF-CANCEL-${refId.toString()}`,
+        balanceAfter: 0,
+        status: invalid.status as TransactionStatus,
+      });
+
+      const res = await cancelReferralInternal(orderId.toString(), undefined, adminId.toString());
+      const debits = walletTxs.filter((t) => t.type === 'debit');
+      assert(
+        !res.success &&
+          users.get(referrerId.toString())!.walletBalance === 200 &&
+          referrals[0].status === ReferralStatus.APPROVED &&
+          coupons[0].isActive === true &&
+          debits.length === 1 &&
+          debits[0].status === invalid.status,
+        `Existing REF-CANCEL debit with ${invalid.label} status fails closed without cancelling referral, deactivating coupon, changing balance, or adding debits`
+      );
+
+      let parentErr: unknown = null;
+      const fakeParentSession = {
+        inTransaction: () => true,
+      } as unknown as mongoose.ClientSession;
+      try {
+        await cancelReferralInternal(orderId.toString(), fakeParentSession, adminId.toString());
+      } catch (err) {
+        parentErr = err;
+      }
+      const debitsAfterParent = walletTxs.filter((t) => t.type === 'debit');
+      assert(
+        parentErr instanceof Error &&
+          parentErr.message.includes('manual reconciliation required') &&
+          users.get(referrerId.toString())!.walletBalance === 200 &&
+          referrals[0].status === ReferralStatus.APPROVED &&
+          coupons[0].isActive === true &&
+          debitsAfterParent.length === 1 &&
+          debitsAfterParent[0].status === invalid.status,
+        `Existing REF-CANCEL debit with ${invalid.label} status propagates reconciliation error to parent session`
+      );
+    }
+
     // 11.5: Missing referrer user fails explicitly without cancelling referral
     {
       const { referrerId, orderId, adminId } = seedApprovedCancellationCase(200);

@@ -60,12 +60,15 @@ async function supportsAdminTransactions(): Promise<boolean> {
   const description = client?.topology?.description;
   const rawType = description?.type;
 
+  const hasValidLogicalSessionTimeout = (timeout: unknown): boolean =>
+    typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0;
+
   if (
     rawType === 'ReplicaSetWithPrimary' ||
     rawType === 'Sharded' ||
     rawType === 'LoadBalanced'
   ) {
-    return description?.logicalSessionTimeoutMinutes !== null;
+    return hasValidLogicalSessionTimeout(description?.logicalSessionTimeoutMinutes);
   }
 
   if (rawType === 'ReplicaSetNoPrimary') {
@@ -79,9 +82,9 @@ async function supportsAdminTransactions(): Promise<boolean> {
     }
     const hello = (await admin.command({ hello: 1 })) as HelloCommandResponse;
     const isReplOrMongos = Boolean(hello?.setName || hello?.msg === 'isdbgrid');
-    const hasLogicalSessions =
-      hello?.logicalSessionTimeoutMinutes !== null &&
-      hello?.logicalSessionTimeoutMinutes !== undefined;
+    const hasLogicalSessions = hasValidLogicalSessionTimeout(
+      hello?.logicalSessionTimeoutMinutes
+    );
     const isWritable =
       hello?.isWritablePrimary === true ||
       hello?.ismaster === true ||

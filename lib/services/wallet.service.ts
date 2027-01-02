@@ -573,7 +573,10 @@ async function resolveWalletIdempotencyReplay(
     .select('walletBalance')
     .session(activeSession || null)
     .lean();
-  const currentBal = user?.walletBalance || 0;
+  if (!user) {
+    return errorResponse('User account not found.');
+  }
+  const currentBal = assertValidLegacyWalletBalance(user.walletBalance, cleanUserId);
   const balanceAfterTx =
     typeof existingTx.balanceAfter === 'number' ? existingTx.balanceAfter : currentBal;
   const signedDelta =

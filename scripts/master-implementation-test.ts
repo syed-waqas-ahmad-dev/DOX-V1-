@@ -3767,6 +3767,258 @@ async function run(): Promise<void> {
     }
   });
 
+  await test('B5: resolveWalletIdempotencyReplay rejects missing/soft-deleted users and invalid walletBalance while preserving legacy undefined/null -> 0 policy', async () => {
+    const origReadyDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+    const origClientDesc = Object.getOwnPropertyDescriptor(mongoose.connection, 'getClient');
+    const origStartSession = mongoose.startSession;
+    const origTxFindOne = WalletTransaction.findOne;
+    const origTxCreate = WalletTransaction.create;
+    const origUserFindById = User.findById;
+    const origUserFindOneAndUpdate = User.findOneAndUpdate;
+
+    const userId = new Types.ObjectId().toHexString();
+    const cases: Array<{
+      label: string;
+      userDoc: { _id: string; walletBalance?: unknown } | null;
+      expectedSuccess: boolean;
+      expectedBalance?: number;
+      expectedError?: RegExp;
+    }> = [
+      {
+        label: 'missing user (null)',
+        userDoc: null,
+        expectedSuccess: false,
+        expectedError: /User account not found/i,
+      },
+      {
+        label: 'soft-deleted user (pre-find returns null)',
+        userDoc: null,
+        expectedSuccess: false,
+        expectedError: /User account not found/i,
+      },
+      {
+        label: 'walletBalance NaN',
+        userDoc: { _id: userId, walletBalance: Number.NaN },
+        expectedSuccess: false,
+        expectedError: /Invalid persisted wallet balance/i,
+      },
+      {
+        label: 'walletBalance Infinity',
+        userDoc: { _id: userId, walletBalance: Number.POSITIVE_INFINITY },
+        expectedSuccess: false,
+        expectedError: /Invalid persisted wallet balance/i,
+      },
+      {
+        label: 'walletBalance -Infinity',
+        userDoc: { _id: userId, walletBalance: Number.NEGATIVE_INFINITY },
+        expectedSuccess: false,
+        expectedError: /Invalid persisted wallet balance/i,
+      },
+      {
+        label: 'negative walletBalance (-50)',
+        userDoc: { _id: userId, walletBalance: -50 },
+        expectedSuccess: false,
+        expectedError: /Invalid persisted wallet balance/i,
+      },
+      {
+        label: 'legacy undefined walletBalance',
+        userDoc: { _id: userId, walletBalance: undefined },
+        expectedSuccess: true,
+        expectedBalance: 0,
+      },
+      {
+        label: 'legacy null walletBalance',
+        userDoc: { _id: userId, walletBalance: null },
+        expectedSuccess: true,
+        expectedBalance: 0,
+      },
+      {
+        label: 'valid zero walletBalance (0)',
+        userDoc: { _id: userId, walletBalance: 0 },
+        expectedSuccess: true,
+        expectedBalance: 0,
+      },
+      {
+        label: 'valid positive walletBalance (500)',
+        userDoc: { _id: userId, walletBalance: 500 },
+        expectedSuccess: true,
+        expectedBalance: 500,
+      },
+    ];
+    const ops: Array<{
+      label: 'credit' | 'debit';
+      amountArg: number;
+      txAmount: number;
+      balanceAfter: number;
+      invoke: (refId: string, session?: mongoose.ClientSession) => ReturnType<typeof addCreditInternal>;
+    }> = [
+      {
+        label: 'credit',
+        amountArg: 150,
+        txAmount: 150,
+        balanceAfter: 650,
+        invoke: (refId, session) =>
+          addCreditInternal(userId, 150, 'Replay balance credit check', refId, TransactionStatus.COMPLETED, session),
+      },
+      {
+        label: 'debit',
+        amountArg: -120,
+        txAmount: 120,
+        balanceAfter: 380,
+        invoke: (refId, session) =>
+          deductCreditInternal(userId, 120, 'Replay balance debit check', refId, session),
+      },
+    ];
+
+    try {
+      Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+      Object.defineProperty(mongoose.connection, 'getClient', {
+        configurable: true,
+        value: () => ({
+          topology: {
+            description: { type: 'ReplicaSetWithPrimary', logicalSessionTimeoutMinutes: 30 },
+          },
+        }),
+      });
+      resetTransactionTopologyCache();
+
+      for (const op of ops) {
+        for (const c of cases) {
+          const refId = `B5-${op.label.toUpperCase()}-${c.label.replace(/[^A-Z0-9]+/gi, '_')}`;
+          const existingTx = {
+            _id: new Types.ObjectId(),
+            userId: new Types.ObjectId(userId),
+            type: op.label,
+            amount: op.txAmount,
+            description: 'Existing completed tx',
+            referenceId: refId,
+            balanceAfter: op.balanceAfter,
+            status: TransactionStatus.COMPLETED,
+          };
+          const ledgerDocs = [existingTx];
+
+          let persistedDelta = 0;
+          let pendingDelta = 0;
+          let userUpdateCalls = 0;
+          let txCreateCalls = 0;
+          let findOneCalls = 0;
+          let abortCalls = 0;
+
+          const mockSession = {
+            inTransaction: () => true,
+            startTransaction: () => undefined,
+            commitTransaction: async () => {
+              persistedDelta += pendingDelta;
+              pendingDelta = 0;
+            },
+            abortTransaction: async () => {
+              abortCalls++;
+              pendingDelta = 0;
+            },
+            endSession: async () => undefined,
+          } as unknown as mongoose.ClientSession;
+
+          mongoose.startSession = (async () => mockSession) as unknown as typeof mongoose.startSession;
+
+          User.findById = (() => ({
+            select: () => ({
+              session: () => ({
+                lean: async () => c.userDoc,
+              }),
+            }),
+          })) as unknown as typeof User.findById;
+
+          User.findOneAndUpdate = (async () => {
+            userUpdateCalls++;
+            pendingDelta += op.amountArg;
+            return { _id: userId, walletBalance: 500 };
+          }) as unknown as typeof User.findOneAndUpdate;
+
+          // --- Path 1: Initial / pre-check replay ---
+          WalletTransaction.findOne = (() => ({
+            session: async () => ledgerDocs[0],
+            lean: async () => ledgerDocs[0],
+          })) as unknown as typeof WalletTransaction.findOne;
+
+          WalletTransaction.create = (async () => {
+            txCreateCalls++;
+            throw new Error('WalletTransaction.create must not run on pre-check replay');
+          }) as unknown as typeof WalletTransaction.create;
+
+          const preRes = await op.invoke(refId, mockSession);
+          assert.equal(userUpdateCalls, 0, `${op.label}/${c.label} pre-check must not mutate balance`);
+          assert.equal(txCreateCalls, 0, `${op.label}/${c.label} pre-check must not create duplicate ledger row`);
+          assert.equal(ledgerDocs.length, 1);
+
+          if (c.expectedSuccess) {
+            assert.equal(preRes.success, true, `${op.label}/${c.label} pre-check should succeed`);
+            assert.equal(preRes.data?.balance, c.expectedBalance);
+          } else {
+            assert.equal(preRes.success, false, `${op.label}/${c.label} pre-check must fail closed`);
+            assert.match(preRes.error || '', c.expectedError!);
+          }
+
+          // --- Path 2: Post-abort E11000 recovery replay ---
+          persistedDelta = 0;
+          pendingDelta = 0;
+          userUpdateCalls = 0;
+          txCreateCalls = 0;
+          findOneCalls = 0;
+          abortCalls = 0;
+
+          WalletTransaction.findOne = (() => {
+            findOneCalls++;
+            const found = findOneCalls === 1 ? null : ledgerDocs[0];
+            return {
+              session: async () => found,
+              lean: async () => found,
+            };
+          }) as unknown as typeof WalletTransaction.findOne;
+
+          WalletTransaction.create = (async () => {
+            txCreateCalls++;
+            throw Object.assign(
+              new Error(
+                'E11000 duplicate key error collection: db.wallet_transactions index: userId_1_referenceId_1_type_1'
+              ),
+              {
+                code: 11000,
+                keyPattern: { userId: 1, referenceId: 1, type: 1 },
+                keyValue: { userId: new Types.ObjectId(userId), referenceId: refId, type: op.label },
+              }
+            );
+          }) as unknown as typeof WalletTransaction.create;
+
+          const recRes = await op.invoke(refId, undefined);
+          assert.equal(findOneCalls, 2, `${op.label}/${c.label} must run pre-check and post-abort recovery lookup`);
+          assert.equal(abortCalls, 1, `${op.label}/${c.label} must abort tx before E11000 recovery`);
+          assert.equal(persistedDelta, 0, `${op.label}/${c.label} recovery must leave persisted balance unmutated`);
+          assert.equal(txCreateCalls, 1, `${op.label}/${c.label} must not create duplicate ledger row`);
+          assert.equal(ledgerDocs.length, 1);
+
+          if (c.expectedSuccess) {
+            assert.equal(recRes.success, true, `${op.label}/${c.label} E11000 recovery should succeed`);
+            assert.equal(recRes.data?.balance, c.expectedBalance);
+          } else {
+            assert.equal(recRes.success, false, `${op.label}/${c.label} E11000 recovery must fail closed`);
+            assert.match(recRes.error || '', c.expectedError!);
+          }
+        }
+      }
+    } finally {
+      resetTransactionTopologyCache();
+      mongoose.startSession = origStartSession;
+      WalletTransaction.findOne = origTxFindOne;
+      WalletTransaction.create = origTxCreate;
+      User.findById = origUserFindById;
+      User.findOneAndUpdate = origUserFindOneAndUpdate;
+      if (origReadyDesc) Object.defineProperty(mongoose.connection, 'readyState', origReadyDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).readyState;
+      if (origClientDesc) Object.defineProperty(mongoose.connection, 'getClient', origClientDesc);
+      else delete (mongoose.connection as unknown as Record<string, unknown>).getClient;
+    }
+  });
+
   // -------------------------------------------------------------------------
   // WORKSTREAM C & D: Delivery Assignment Lifecycle & Q5/Q12/Q13/Q14 COD Rules
   // -------------------------------------------------------------------------
